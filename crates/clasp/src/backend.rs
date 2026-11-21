@@ -1,0 +1,486 @@
+use crate::protocol::{ClaspError, clamp_max_bytes};
+use std::env;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Clipboard backend selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackendKind {
+    Auto,
+    Termux,
+    Wayland,
+    X11,
+}
+
+/// Abstract clipboard provider (real OS backends or in-memory test double).
+pub trait ClipboardBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// Reads clipboard bytes up to `max_bytes`.
+    ///
+    /// # Errors
+    /// Returns [`ClaspError::PayloadTooLarge`] or [`ClaspError::ClipboardUnavailable`].
+    fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError>;
+
+    /// Writes `data` to the clipboard.
+    ///
+    /// # Errors
+    /// Returns [`ClaspError::ClipboardUnavailable`] or [`ClaspError::Io`].
+    fn set(&self, data: &[u8]) -> Result<(), ClaspError>;
+}
+
+/// Thread-safe in-memory clipboard for deterministic tests.
+#[derive(Debug, Default)]
+pub struct MemoryClipboard {
+    data: Mutex<Vec<u8>>,
+}
+
+impl MemoryClipboard {
+    #[must_use]
+    pub fn with_bytes(bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            data: Mutex::new(bytes.into()),
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.data
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl ClipboardBackend for MemoryClipboard {
+    fn name(&self) -> &'static str {
+        "memory"
+    }
+
+    fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+        let limit = clamp_max_bytes(max_bytes);
+        let guard = self
+            .data
+            .lock()
+            .map_err(|_| ClaspError::ClipboardUnavailable("memory lock poisoned".to_owned()))?;
+        if guard.len() > limit {
+            return Err(ClaspError::PayloadTooLarge {
+                size: guard.len(),
+                limit,
+            });
+        }
+        Ok(guard.clone())
+    }
+
+    fn set(&self, data: &[u8]) -> Result<(), ClaspError> {
+        let mut guard = self
+            .data
+            .lock()
+            .map_err(|_| ClaspError::ClipboardUnavailable("memory lock poisoned".to_owned()))?;
+        guard.clear();
+        guard.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+/// RAII child-process guard ensuring spawned helpers are ALWAYS killed and reaped on every
+/// early-return or error path (eliminating zombie processes).
+struct ChildReapGuard(Option<Child>);
+
+impl ChildReapGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn wait_until(&mut self, deadline: Instant) -> Result<ExitStatus, ClaspError> {
+        let Some(child) = self.0.as_mut() else {
+            return Err(ClaspError::ClipboardUnavailable(
+                "clipboard helper already reaped".to_owned(),
+            ));
+        };
+        loop {
+            if let Some(status) = child.try_wait()? {
+                self.0 = None;
+                return Ok(status);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.kill_and_reap();
+                return Err(ClaspError::ClipboardUnavailable(
+                    "clipboard helper timed out".to_owned(),
+                ));
+            }
+            thread::sleep(remaining.min(Duration::from_millis(15)));
+        }
+    }
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+/// Command-backed OS clipboard implementation with bounded execution deadline and zombie-free cleanup.
+struct CommandClipboard {
+    name: &'static str,
+    get_cmd: (&'static str, &'static [&'static str]),
+    set_cmd: (&'static str, &'static [&'static str]),
+    timeout: Duration,
+}
+
+impl ClipboardBackend for CommandClipboard {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+        let limit = clamp_max_bytes(max_bytes);
+        let deadline = Instant::now() + self.timeout;
+        let spawned = Command::new(self.get_cmd.0)
+            .args(self.get_cmd.1)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                ClaspError::ClipboardUnavailable(format!(
+                    "failed to spawn {}: {err}",
+                    self.get_cmd.0
+                ))
+            })?;
+        let mut guard = ChildReapGuard::new(spawned);
+        let stdout = guard
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .ok_or_else(|| {
+                ClaspError::ClipboardUnavailable("missing helper stdout pipe".to_owned())
+            })?;
+
+        let (tx, rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let cap = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
+            let res = stdout.take(cap).read_to_end(&mut buf).map(|_| buf);
+            let _ = tx.send(res);
+        });
+
+        let wait_time = deadline.saturating_duration_since(Instant::now());
+        let buf = match rx.recv_timeout(wait_time) {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) => {
+                guard.kill_and_reap();
+                let _ = reader.join();
+                return Err(ClaspError::Io(err));
+            }
+            Err(_) => {
+                guard.kill_and_reap();
+                let _ = reader.join();
+                return Err(ClaspError::ClipboardUnavailable(format!(
+                    "{} timed out reading clipboard",
+                    self.get_cmd.0
+                )));
+            }
+        };
+
+        if buf.len() > limit {
+            // Immediately kill & reap on oversize instead of waiting for helper exit.
+            guard.kill_and_reap();
+            let _ = reader.join();
+            return Err(ClaspError::PayloadTooLarge {
+                size: buf.len(),
+                limit,
+            });
+        }
+
+        let status = guard.wait_until(deadline)?;
+        let _ = reader.join();
+        if !status.success() {
+            return Err(ClaspError::ClipboardUnavailable(format!(
+                "{} exited with {status}",
+                self.get_cmd.0
+            )));
+        }
+        Ok(buf)
+    }
+
+    fn set(&self, data: &[u8]) -> Result<(), ClaspError> {
+        let deadline = Instant::now() + self.timeout;
+        let spawned = Command::new(self.set_cmd.0)
+            .args(self.set_cmd.1)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                ClaspError::ClipboardUnavailable(format!(
+                    "failed to spawn {}: {err}",
+                    self.set_cmd.0
+                ))
+            })?;
+        let mut guard = ChildReapGuard::new(spawned);
+        let mut stdin = guard.as_mut().and_then(|c| c.stdin.take()).ok_or_else(|| {
+            ClaspError::ClipboardUnavailable("missing helper stdin pipe".to_owned())
+        })?;
+
+        let payload = data.to_vec();
+        let (tx, rx) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
+            drop(stdin);
+            let _ = tx.send(res);
+        });
+
+        let wait_time = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait_time) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                guard.kill_and_reap();
+                let _ = writer.join();
+                return Err(ClaspError::Io(err));
+            }
+            Err(_) => {
+                guard.kill_and_reap();
+                let _ = writer.join();
+                return Err(ClaspError::ClipboardUnavailable(format!(
+                    "{} timed out writing clipboard",
+                    self.set_cmd.0
+                )));
+            }
+        }
+
+        let status = guard.wait_until(deadline)?;
+        let _ = writer.join();
+        if !status.success() {
+            return Err(ClaspError::ClipboardUnavailable(format!(
+                "{} exited with {status}",
+                self.set_cmd.0
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn command_exists(program: &str) -> bool {
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    env::var_os("PATH")
+        .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+}
+
+fn make_termux() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
+    if !command_exists("termux-clipboard-get") || !command_exists("termux-clipboard-set") {
+        return Err(ClaspError::ClipboardUnavailable(
+            "termux-clipboard-get/set not found in PATH (install termux-api)".to_owned(),
+        ));
+    }
+    Ok(Box::new(CommandClipboard {
+        name: "termux",
+        get_cmd: ("termux-clipboard-get", &[]),
+        set_cmd: ("termux-clipboard-set", &[]),
+        timeout: HELPER_TIMEOUT,
+    }))
+}
+
+fn make_wayland() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
+    if !command_exists("wl-paste") || !command_exists("wl-copy") {
+        return Err(ClaspError::ClipboardUnavailable(
+            "wl-paste/wl-copy not found in PATH (install wl-clipboard)".to_owned(),
+        ));
+    }
+    Ok(Box::new(CommandClipboard {
+        name: "wayland",
+        get_cmd: ("wl-paste", &["--no-newline"]),
+        set_cmd: ("wl-copy", &[]),
+        timeout: HELPER_TIMEOUT,
+    }))
+}
+
+fn make_x11() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
+    if command_exists("xclip") {
+        return Ok(Box::new(CommandClipboard {
+            name: "xclip",
+            get_cmd: ("xclip", &["-selection", "clipboard", "-o"]),
+            set_cmd: ("xclip", &["-selection", "clipboard", "-i"]),
+            timeout: HELPER_TIMEOUT,
+        }));
+    }
+    if command_exists("xsel") {
+        return Ok(Box::new(CommandClipboard {
+            name: "xsel",
+            get_cmd: ("xsel", &["--clipboard", "--output"]),
+            set_cmd: ("xsel", &["--clipboard", "--input"]),
+            timeout: HELPER_TIMEOUT,
+        }));
+    }
+    Err(ClaspError::ClipboardUnavailable(
+        "neither xclip nor xsel found in PATH".to_owned(),
+    ))
+}
+
+/// Detects and constructs the appropriate OS clipboard backend.
+///
+/// # Errors
+/// Returns [`ClaspError::ClipboardUnavailable`] when no matching backend is available.
+pub fn detect_backend(kind: BackendKind) -> Result<Box<dyn ClipboardBackend>, ClaspError> {
+    match kind {
+        BackendKind::Termux => make_termux(),
+        BackendKind::Wayland => make_wayland(),
+        BackendKind::X11 => make_x11(),
+        BackendKind::Auto => {
+            if env::var_os("TERMUX_VERSION").is_some()
+                && let Ok(backend) = make_termux()
+            {
+                return Ok(backend);
+            }
+            if env::var_os("WAYLAND_DISPLAY").is_some()
+                && let Ok(backend) = make_wayland()
+            {
+                return Ok(backend);
+            }
+            if env::var_os("DISPLAY").is_some()
+                && let Ok(backend) = make_x11()
+            {
+                return Ok(backend);
+            }
+            if let Ok(backend) = make_termux() {
+                return Ok(backend);
+            }
+            if let Ok(backend) = make_wayland() {
+                return Ok(backend);
+            }
+            if let Ok(backend) = make_x11() {
+                return Ok(backend);
+            }
+            Err(ClaspError::ClipboardUnavailable(
+                "no supported clipboard tool found (need termux-api, wl-clipboard, xclip, or xsel)"
+                    .to_owned(),
+            ))
+        }
+    }
+}
+
+/// Returns the detected backend name if any backend is available.
+#[must_use]
+pub fn detect_backend_name() -> Option<&'static str> {
+    detect_backend(BackendKind::Auto).ok().map(|b| b.name())
+}
+
+/// Encodes `data` into a standard OSC 52 escape sequence (`\x1b]52;c;<base64>\x07`)
+/// for remote-to-local clipboard writes in Termux, `WezTerm`, Kitty, and Zellij.
+///
+/// # Errors
+/// Returns [`ClaspError::PayloadTooLarge`] if `data.len()` exceeds `max_bytes`.
+pub fn osc52_sequence(data: &[u8], max_bytes: usize) -> Result<String, ClaspError> {
+    let limit = clamp_max_bytes(max_bytes);
+    if data.len() > limit {
+        return Err(ClaspError::PayloadTooLarge {
+            size: data.len(),
+            limit,
+        });
+    }
+    let encoded = base64_encode(data);
+    Ok(format!("\x1b]52;c;{encoded}\x07"))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
+        out.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((triple >> 6) & 0x3f) as usize]));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[(triple & 0x3f) as usize]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClipboardBackend, CommandClipboard, MemoryClipboard, osc52_sequence};
+    use crate::protocol::{ClaspError, DEFAULT_MAX_BYTES};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn memory_clipboard_enforces_limit() {
+        let clip = MemoryClipboard::default();
+        clip.set(b"abcdef").expect("set");
+        assert_eq!(clip.get(DEFAULT_MAX_BYTES).expect("get"), b"abcdef");
+        assert!(matches!(
+            clip.get(3),
+            Err(ClaspError::PayloadTooLarge { size: 6, limit: 3 })
+        ));
+    }
+
+    #[test]
+    fn command_clipboard_aborts_immediately_on_oversize_and_timeout() {
+        let fast_oversize = CommandClipboard {
+            name: "test-oversize",
+            get_cmd: ("bash", &["-c", "printf 'abcdef'; sleep 5"]),
+            set_cmd: ("true", &[]),
+            timeout: Duration::from_secs(2),
+        };
+        let started = Instant::now();
+        let err = fast_oversize.get(2).unwrap_err();
+        assert!(matches!(err, ClaspError::PayloadTooLarge { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "oversize read must terminate helper immediately instead of waiting"
+        );
+    }
+
+    #[test]
+    fn osc52_encodes_rfc4648_base64() {
+        assert_eq!(osc52_sequence(b"", 1024).unwrap(), "\x1b]52;c;\x07");
+        assert_eq!(osc52_sequence(b"f", 1024).unwrap(), "\x1b]52;c;Zg==\x07");
+        assert_eq!(osc52_sequence(b"fo", 1024).unwrap(), "\x1b]52;c;Zm8=\x07");
+        assert_eq!(osc52_sequence(b"foo", 1024).unwrap(), "\x1b]52;c;Zm9v\x07");
+        assert_eq!(
+            osc52_sequence(b"hello", 1024).unwrap(),
+            "\x1b]52;c;aGVsbG8=\x07"
+        );
+        assert!(matches!(
+            osc52_sequence(b"toolong", 4),
+            Err(ClaspError::PayloadTooLarge { size: 7, limit: 4 })
+        ));
+    }
+}

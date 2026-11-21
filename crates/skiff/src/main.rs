@@ -1,3 +1,887 @@
-fn main() {
-    println!("skiff: bootstrap build; implementation tracked in GitHub issues");
+use clap::{Args, Parser, Subcommand};
+use clasp::backend::{BackendKind, detect_backend, detect_backend_name};
+use serde::Serialize;
+use skiff::clip::{
+    ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, acquire_source, run_clip, status_to_exit_code,
+};
+use skiff::config::{
+    ConfigLoadError, ProfileConfig, SkiffConfig, SshConfig, default_config_path,
+    synthetic_config_template, validate_host_token,
+};
+use skiff::converge::{ConvergeOptions, converge};
+use skiff::probe::{NetworkProber, SystemProber};
+use skiff::ssh::{ClaspSession, build_interactive_ssh_command};
+use skiff::style::Renderer;
+use skiff::wol::UdpWolSender;
+use std::env;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "skiff",
+    version,
+    about = "Resilient remote-shell orchestration, Wake-on-LAN, and unified clipboard runner",
+    long_about = "Skiff converges from roaming networks to your persistent remote Zellij session, \
+                  wakes sleeping hosts over UDP WoL, bridges clipboards via Clasp, and unifies \
+                  local/SSH clipboard Bash execution (runclip + sshclip)."
+)]
+struct Cli {
+    /// Path to user configuration (defaults to ~/.config/skiff/config.toml).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// Emit machine-readable JSON on stdout (zero ANSI).
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Suppress semantic colors on TTY output.
+    #[arg(long, global = true)]
+    no_color: bool,
+
+    /// Show additional diagnostic detail.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Converge home path -> host/WoL -> SSH -> persistent Zellij session (default action).
+    Connect(ConnectArgs),
+    /// Wake a sleeping host via UDP Wake-on-LAN and wait for host + SSH readiness.
+    Wake(WakeArgs),
+    /// Execute Bash from clipboard/stdin/arg locally (runclip) or over SSH (sshclip) and copy transcript.
+    Clip(ClipArgs),
+    /// Probe home path, target host, and SSH banner readiness without waking or connecting.
+    Status(ProfileArg),
+    /// Run full local + remote diagnostic checks (config, ssh, zellij, clipboard, probes).
+    Doctor(ProfileArg),
+    /// Write a clean synthetic ~/.config/skiff/config.toml template (mode 0600).
+    Init(InitArgs),
+}
+
+#[derive(Args, Debug, Default)]
+struct ProfileArg {
+    /// Profile name from config.toml (defaults to `default_profile`).
+    profile: Option<String>,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Args, Debug, Default)]
+struct ConnectArgs {
+    /// Profile name from config.toml (defaults to `default_profile`).
+    profile: Option<String>,
+    /// Override remote Zellij session name.
+    #[arg(short, long)]
+    session: Option<String>,
+    /// Enable per-connection Clasp SSH Unix-socket clipboard bridge (set-only by default).
+    #[arg(long)]
+    clasp: bool,
+    /// Explicitly allow bounded remote `clasp get` reads (defaults to `--clasp-max-gets 1`).
+    #[arg(long)]
+    allow_clasp_get: bool,
+    /// Finite remote `clasp get` budget when `--allow-clasp-get` is active (must be >= 1).
+    #[arg(long)]
+    clasp_max_gets: Option<u32>,
+    /// Converge prerequisites and print the resolved SSH command without connecting.
+    #[arg(long)]
+    dry_run: bool,
+    /// Disable automatic transport-loss reconvergence on SSH exit 255.
+    #[arg(long)]
+    no_reconnect: bool,
+}
+
+#[derive(Args, Debug, Default)]
+struct WakeArgs {
+    /// Profile name from config.toml (defaults to `default_profile`).
+    profile: Option<String>,
+    /// Send Wake-on-LAN packets without waiting for host/SSH readiness.
+    #[arg(long)]
+    no_wait: bool,
+    /// Override wait timeout in seconds.
+    #[arg(long)]
+    timeout: Option<u64>,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Args, Debug)]
+struct ClipArgs {
+    /// Run Bash script locally (replaces `runclip`).
+    #[arg(long, conflicts_with = "ssh")]
+    local: bool,
+    /// Run Bash script remotely via SSH (replaces `sshclip`).
+    #[arg(long)]
+    ssh: bool,
+    /// Profile name or SSH host alias for `--ssh` (defaults to `default_profile` or `$SSHCLIP_HOST`).
+    #[arg(short, long)]
+    target: Option<String>,
+    /// Wake & converge target profile before running remote `--ssh` script.
+    #[arg(long)]
+    wake: bool,
+    /// Read script from a file instead of arg/stdin/clipboard.
+    #[arg(short, long)]
+    file: Option<PathBuf>,
+    /// Omit script source from the copied Markdown transcript.
+    #[arg(long)]
+    no_source: bool,
+    /// Defang http:// and https:// URLs inside the transcript only.
+    #[arg(long)]
+    sanitize_urls: bool,
+    /// Do not write the finished transcript to the system clipboard.
+    #[arg(long)]
+    no_clipboard: bool,
+    /// Explicitly include/print the formatted Markdown transcript (required to include transcript in `--json`).
+    #[arg(long)]
+    print_transcript: bool,
+    /// Maximum aggregate captured output size in bytes (default 2 MiB).
+    #[arg(long, default_value_t = DEFAULT_CLIP_MAX_BYTES)]
+    max_bytes: usize,
+    /// Optional inline Bash script argument.
+    script: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct InitArgs {
+    /// Target path (defaults to ~/.config/skiff/config.toml).
+    #[arg(long)]
+    path: Option<PathBuf>,
+    /// Overwrite an existing configuration file.
+    #[arg(long)]
+    force: bool,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Serialize)]
+struct StatusReport {
+    profile: String,
+    home_ok: bool,
+    host_reachable: bool,
+    ssh_ready: bool,
+    resolved_host: Option<String>,
+    ssh_destination: Option<String>,
+    wol_configured: bool,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Serialize)]
+struct DoctorReport {
+    config_path: String,
+    config_valid: bool,
+    ssh_binary: bool,
+    clasp_binary: bool,
+    zellij_binary: bool,
+    clipboard_backend: Option<String>,
+    status: Option<StatusReport>,
+}
+
+fn command_in_path(name: &str) -> bool {
+    env::var_os("PATH")
+        .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+fn load_profile_strict(
+    config_override: Option<&Path>,
+    profile_req: Option<&str>,
+) -> Result<(PathBuf, String, ProfileConfig), ConfigLoadError> {
+    let path = config_override.map_or_else(default_config_path, Path::to_path_buf);
+    let cfg = SkiffConfig::load_from_path(&path)?;
+    let (name, profile) = cfg
+        .resolve_profile(profile_req)
+        .map_err(ConfigLoadError::Invalid)?;
+    Ok((path, name, profile))
+}
+
+fn load_profile(
+    config_override: Option<&Path>,
+    profile_req: Option<&str>,
+) -> Result<(PathBuf, String, ProfileConfig), String> {
+    load_profile_strict(config_override, profile_req).map_err(|e| e.to_string())
+}
+
+fn probe_status(name: &str, profile: &ProfileConfig) -> StatusReport {
+    let prober = SystemProber;
+    let timeout = Duration::from_millis(profile.timeouts.probe_ms);
+    let home_ok = prober.probe_home(&profile.home, timeout);
+    let candidates = profile
+        .target
+        .candidate_hosts(profile.ssh.host.as_deref().or(profile.ssh.alias.as_deref()));
+    let ssh_port = profile.ssh.port;
+    let probe_port = profile.target.probe_port.unwrap_or(ssh_port);
+
+    let host_probe = if home_ok {
+        prober.probe_hosts(&candidates, probe_port, ssh_port, timeout)
+    } else {
+        None
+    };
+
+    let resolved_host = host_probe.as_ref().map(|r| r.host.clone());
+    let ssh_destination = profile.ssh.destination(resolved_host.as_deref());
+
+    StatusReport {
+        profile: name.to_owned(),
+        home_ok,
+        host_reachable: host_probe.as_ref().is_some_and(|r| r.host_reachable),
+        ssh_ready: host_probe.as_ref().is_some_and(|r| r.ssh_ready),
+        resolved_host,
+        ssh_destination,
+        wol_configured: profile.target.wake.is_some(),
+    }
+}
+
+fn cmd_init(args: &InitArgs, r: &Renderer, json: bool) -> Result<i32, String> {
+    let target = args.path.clone().unwrap_or_else(default_config_path);
+    if target.exists() && !args.force {
+        return Err(format!(
+            "{} already exists (pass --force to overwrite)",
+            target.display()
+        ));
+    }
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    fs::write(&target, synthetic_config_template())
+        .map_err(|err| format!("failed to write {}: {err}", target.display()))?;
+    let _ = fs::set_permissions(&target, Permissions::from_mode(0o600));
+
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "ok": true, "path": target.display().to_string() })
+        );
+    } else {
+        r.emit_stderr_block(&[
+            r.header("skiff init", &target.display().to_string()),
+            String::new(),
+            r.ok_line("synthetic config template created (mode 0600)"),
+            String::new(),
+            r.section("Next"),
+            r.next_line(&format!(
+                "edit {} with your real hosts/MAC, then run `skiff doctor`",
+                target.display()
+            )),
+        ]);
+    }
+    Ok(0)
+}
+
+fn cmd_status(
+    config: Option<&Path>,
+    args: &ProfileArg,
+    r: &Renderer,
+    json: bool,
+) -> Result<i32, String> {
+    let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
+    let report = probe_status(&name, &profile);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(i32::from(!report.ssh_ready));
+    }
+
+    let mut lines = vec![
+        r.header("skiff status", &format!("profile {name}")),
+        String::new(),
+        r.section("Readiness"),
+        if report.home_ok {
+            r.ok_line("home path reachable")
+        } else {
+            r.err_line("home path unreachable")
+        },
+        if report.host_reachable {
+            r.ok_line(&format!(
+                "host reachable ({})",
+                report.resolved_host.as_deref().unwrap_or("unknown")
+            ))
+        } else {
+            r.warn_line("host offline or unreachable")
+        },
+        if report.ssh_ready {
+            r.ok_line(&format!(
+                "SSH banner ready ({})",
+                report.ssh_destination.as_deref().unwrap_or("unknown")
+            ))
+        } else {
+            r.warn_line("SSH not ready")
+        },
+        String::new(),
+        r.section("Next"),
+    ];
+    if report.ssh_ready {
+        lines.push(r.next_line(&format!("skiff connect {name}")));
+    } else if report.wol_configured {
+        lines.push(r.next_line(&format!("skiff wake {name}")));
+    } else {
+        lines.push(r.next_line(&format!("skiff doctor {name}")));
+    }
+    r.emit_stderr_block(&lines);
+    Ok(i32::from(!report.ssh_ready))
+}
+
+fn cmd_doctor(
+    config: Option<&Path>,
+    args: &ProfileArg,
+    r: &Renderer,
+    json: bool,
+) -> Result<i32, String> {
+    let cfg_path = config.map_or_else(default_config_path, Path::to_path_buf);
+    let ssh_ok = command_in_path("ssh");
+    let clasp_ok = command_in_path("clasp");
+    let zellij_ok = command_in_path("zellij");
+    let clipboard = detect_backend_name().map(str::to_owned);
+
+    let (config_valid, status, cfg_err) = match load_profile(config, args.profile.as_deref()) {
+        Ok((_, name, profile)) => (true, Some(probe_status(&name, &profile)), None),
+        Err(err) => (false, None, Some(err)),
+    };
+
+    let report = DoctorReport {
+        config_path: cfg_path.display().to_string(),
+        config_valid,
+        ssh_binary: ssh_ok,
+        clasp_binary: clasp_ok,
+        zellij_binary: zellij_ok,
+        clipboard_backend: clipboard.clone(),
+        status,
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(i32::from(!(config_valid && ssh_ok)));
+    }
+
+    let mut lines = vec![
+        r.header("skiff doctor", &cfg_path.display().to_string()),
+        String::new(),
+        r.section("Local environment"),
+        if config_valid {
+            r.ok_line("config valid (write-trust verified)")
+        } else {
+            r.err_line(cfg_err.as_deref().unwrap_or("config invalid"))
+        },
+        if ssh_ok {
+            r.ok_line("ssh binary available")
+        } else {
+            r.err_line("ssh binary missing in PATH")
+        },
+        if zellij_ok {
+            r.ok_line("zellij binary available locally")
+        } else {
+            r.info_line("zellij not installed locally (only required on remote host)")
+        },
+        if clasp_ok {
+            r.ok_line("clasp binary available")
+        } else {
+            r.info_line("clasp binary not in PATH (optional clipboard bridge)")
+        },
+        match &clipboard {
+            Some(name) => r.ok_line(&format!("clipboard backend: {name}")),
+            None => {
+                r.warn_line("no clipboard backend detected (termux-api / wl-clipboard / xclip)")
+            }
+        },
+    ];
+
+    if let Some(st) = &report.status {
+        lines.push(String::new());
+        lines.push(r.section(&format!("Profile: {}", st.profile)));
+        lines.push(if st.home_ok {
+            r.ok_line("home path ok")
+        } else {
+            r.err_line("home path failed")
+        });
+        lines.push(if st.ssh_ready {
+            r.ok_line(&format!(
+                "target SSH ready ({})",
+                st.resolved_host.as_deref().unwrap_or("ok")
+            ))
+        } else if st.host_reachable {
+            r.warn_line("target host reachable, SSH not ready")
+        } else if st.wol_configured {
+            r.info_line("target offline (Wake-on-LAN configured)")
+        } else {
+            r.warn_line("target offline (no Wake-on-LAN configured)")
+        });
+    }
+
+    r.emit_stderr_block(&lines);
+    Ok(i32::from(!(config_valid && ssh_ok)))
+}
+
+fn cmd_wake(
+    config: Option<&Path>,
+    args: &WakeArgs,
+    r: &Renderer,
+    json: bool,
+) -> Result<i32, String> {
+    let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
+    let opts = ConvergeOptions {
+        no_wait: args.no_wait,
+        wait_timeout_override: args.timeout.map(Duration::from_secs),
+        poll_interval: Duration::from_secs(2),
+    };
+
+    let outcome = converge(&name, &profile, &SystemProber, &UdpWolSender, opts, |msg| {
+        if !json {
+            eprintln!("{}", r.info_line(msg));
+        }
+    })?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?
+        );
+    } else {
+        let state = if outcome.woke_host {
+            format!(
+                "woke {} ({} packets) · ready at {} ({}.{:03}s)",
+                name,
+                outcome.wol_packets_sent,
+                outcome.resolved_host,
+                outcome.elapsed_ms / 1000,
+                outcome.elapsed_ms % 1000
+            )
+        } else {
+            format!("already online · SSH ready at {}", outcome.resolved_host)
+        };
+        r.emit_stderr_block(&[
+            r.header("skiff wake", &name),
+            String::new(),
+            r.ok_line(&state),
+            String::new(),
+            r.section("Next"),
+            r.next_line(&format!("skiff connect {name}")),
+        ]);
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_lines)]
+fn cmd_connect(
+    config: Option<&Path>,
+    args: &ConnectArgs,
+    r: &Renderer,
+    json: bool,
+    verbose: bool,
+) -> Result<i32, String> {
+    let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
+    let use_clasp = args.clasp || profile.clasp.enabled;
+    let allow_get = args.allow_clasp_get || profile.clasp.allow_get;
+    let max_gets = if allow_get {
+        let budget = args.clasp_max_gets.or(profile.clasp.max_gets).unwrap_or(1);
+        if budget == 0 {
+            return Err("--clasp-max-gets must be >= 1 when --allow-clasp-get is set".to_owned());
+        }
+        Some(budget)
+    } else {
+        None
+    };
+
+    let mut attempt: u32 = 0;
+    let mut ever_connected = false;
+
+    loop {
+        let outcome = match converge(
+            &name,
+            &profile,
+            &SystemProber,
+            &UdpWolSender,
+            ConvergeOptions::default(),
+            |msg| {
+                if !json {
+                    eprintln!("{}", r.info_line(msg));
+                }
+            },
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) if ever_connected && !args.no_reconnect => {
+                attempt = attempt.saturating_add(1);
+                if profile.timeouts.max_reconnects > 0 && attempt > profile.timeouts.max_reconnects
+                {
+                    return Err(format!(
+                        "reconvergence failed after {attempt} attempts (last error: {err})"
+                    ));
+                }
+                let backoff = Duration::from_secs(profile.timeouts.reconnect_backoff_seconds);
+                if !json {
+                    eprintln!(
+                        "{}",
+                        r.warn_line(&format!(
+                            "reconvergence pending ({err}); retrying in {}s (attempt {attempt})...",
+                            backoff.as_secs()
+                        ))
+                    );
+                }
+                thread::sleep(backoff);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+
+        if args.dry_run {
+            let (cmd, dest) = build_interactive_ssh_command(
+                &profile,
+                &outcome.resolved_host,
+                args.session.as_deref(),
+                None,
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "dry_run": true,
+                        "outcome": outcome,
+                        "destination": dest,
+                        "clasp_enabled": use_clasp,
+                        "clasp_allow_get": allow_get,
+                        "clasp_max_gets": max_gets,
+                        "command": format!("{cmd:?}"),
+                    })
+                );
+            } else {
+                r.emit_stderr_block(&[
+                    r.header("skiff connect --dry-run", &name),
+                    String::new(),
+                    r.ok_line(&format!("destination: {dest}")),
+                    r.info_line(&format!("command: {cmd:?}")),
+                ]);
+            }
+            return Ok(0);
+        }
+
+        let clasp_session = if use_clasp {
+            let dest = profile
+                .ssh
+                .destination(Some(&outcome.resolved_host))
+                .ok_or_else(|| "cannot resolve SSH destination for Clasp".to_owned())?;
+            if !json && verbose {
+                eprintln!(
+                    "{}",
+                    r.info_line(&format!(
+                        "starting Clasp bridge (allow_get={allow_get}, max_gets={max_gets:?})"
+                    ))
+                );
+            }
+            Some(ClaspSession::start(
+                &profile.ssh,
+                &dest,
+                allow_get,
+                max_gets,
+                profile.clasp.max_bytes,
+            )?)
+        } else {
+            None
+        };
+
+        let (mut cmd, dest) = build_interactive_ssh_command(
+            &profile,
+            &outcome.resolved_host,
+            args.session.as_deref(),
+            clasp_session.as_ref(),
+        )?;
+
+        if !json {
+            eprintln!(
+                "{}",
+                r.ok_line(&format!(
+                    "connecting to {dest} (session: {})",
+                    args.session.as_deref().unwrap_or(&profile.zellij.session)
+                ))
+            );
+        }
+
+        ever_connected = true;
+        let status = cmd
+            .status()
+            .map_err(|err| format!("failed to launch ssh: {err}"))?;
+        drop(clasp_session);
+
+        let (code, _) = status_to_exit_code(status);
+        if code != 255 || args.no_reconnect {
+            return Ok(code);
+        }
+
+        attempt = attempt.saturating_add(1);
+        if profile.timeouts.max_reconnects > 0 && attempt > profile.timeouts.max_reconnects {
+            return Err(format!(
+                "SSH transport lost (exit 255) and max_reconnects ({}) reached",
+                profile.timeouts.max_reconnects
+            ));
+        }
+
+        let backoff = Duration::from_secs(profile.timeouts.reconnect_backoff_seconds);
+        if !json {
+            eprintln!(
+                "{}",
+                r.warn_line(&format!(
+                    "transport lost (exit 255); reconverging in {}s (attempt {attempt})...",
+                    backoff.as_secs()
+                ))
+            );
+        }
+        thread::sleep(backoff);
+    }
+}
+
+fn resolve_clip_remote_target(
+    config: Option<&Path>,
+    args: &ClipArgs,
+    r: &Renderer,
+    json: bool,
+) -> Result<ClipTarget, String> {
+    let target_req = args.target.as_deref();
+    match load_profile_strict(config, target_req) {
+        Ok((_, name, profile)) => {
+            let resolved_host = if args.wake {
+                let outcome = converge(
+                    &name,
+                    &profile,
+                    &SystemProber,
+                    &UdpWolSender,
+                    ConvergeOptions::default(),
+                    |msg| {
+                        if !json {
+                            eprintln!("{}", r.info_line(msg));
+                        }
+                    },
+                )?;
+                Some(outcome.resolved_host)
+            } else {
+                None
+            };
+            let destination = profile
+                .ssh
+                .destination(resolved_host.as_deref())
+                .ok_or_else(|| "cannot determine SSH destination from profile".to_owned())?;
+            Ok(ClipTarget::Remote {
+                ssh: profile.ssh,
+                destination,
+            })
+        }
+        // Only fall back to a raw SSH alias when NO explicit --config was passed AND default config is missing.
+        Err(ConfigLoadError::NotFound(_)) if config.is_none() => {
+            if args.wake {
+                return Err(
+                    "--wake requires a configured profile in ~/.config/skiff/config.toml"
+                        .to_owned(),
+                );
+            }
+            let raw_host = target_req
+                .map(str::to_owned)
+                .or_else(|| env::var("SSHCLIP_HOST").ok().filter(|v| !v.trim().is_empty()))
+                .ok_or_else(|| {
+                    "no config.toml found and no --target or SSHCLIP_HOST specified (run `skiff init` or set SSHCLIP_HOST)"
+                        .to_owned()
+                })?;
+            validate_host_token("SSH target", &raw_host)?;
+            Ok(ClipTarget::Remote {
+                ssh: SshConfig {
+                    alias: Some(raw_host.clone()),
+                    ..SshConfig::default()
+                },
+                destination: raw_host,
+            })
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn cmd_clip(
+    config: Option<&Path>,
+    args: &ClipArgs,
+    r: &Renderer,
+    json: bool,
+) -> Result<i32, String> {
+    let target = if args.ssh {
+        resolve_clip_remote_target(config, args, r, json)?
+    } else {
+        ClipTarget::Local
+    };
+
+    let clipboard_backend = detect_backend(BackendKind::Auto).ok();
+    let (source, _from_clipboard) = acquire_source(
+        args.script.as_deref(),
+        args.file.as_deref(),
+        clipboard_backend.as_deref(),
+        args.max_bytes,
+    )?;
+
+    let no_source = args.no_source || env::var("RUNCLIP_NO_SOURCE").is_ok_and(|v| v == "1");
+    let sanitize_urls =
+        args.sanitize_urls || env::var("RUNCLIP_SANITIZE_URLS").is_ok_and(|v| v == "1");
+
+    let opts = ClipOptions {
+        target,
+        no_source,
+        sanitize_urls,
+        copy_to_clipboard: !args.no_clipboard,
+        // Never leak raw command output onto stdout in --json mode!
+        live_stream: !json,
+        print_transcript: args.print_transcript && !json,
+        max_bytes: args.max_bytes,
+    };
+
+    let result = run_clip(&source, &opts, clipboard_backend.as_deref())?;
+
+    if json {
+        // Security hygiene: omit clipboard source/transcript from JSON unless --print-transcript is explicitly set.
+        let mut payload = serde_json::json!({
+            "exit_code": result.exit_code,
+            "signal": result.signal,
+            "duration_ms": result.duration_ms,
+            "truncated": result.truncated,
+            "copied": opts.copy_to_clipboard,
+        });
+        if args.print_transcript
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "transcript".to_owned(),
+                serde_json::Value::String(result.transcript),
+            );
+        }
+        println!("{payload}");
+    } else {
+        let mut msg = format!(
+            "exit {} · {}.{:03}s",
+            result.exit_code,
+            result.duration_ms / 1000,
+            result.duration_ms % 1000
+        );
+        if opts.copy_to_clipboard {
+            msg.push_str(" · transcript copied to clipboard");
+        }
+        if result.exit_code == 0 {
+            eprintln!("{}", r.ok_line(&msg));
+        } else {
+            eprintln!("{}", r.warn_line(&msg));
+        }
+    }
+
+    Ok(result.exit_code)
+}
+
+/// Multi-call argv0 dispatch so generic symlinks (`runclip`, `sshclip`, `skiff-wake`) work seamlessly.
+fn rewrite_multicall_args(raw: Vec<String>) -> Vec<String> {
+    let bin = raw
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("skiff");
+
+    match bin {
+        "runclip" => {
+            let mut out = vec!["skiff".to_owned(), "clip".to_owned(), "--local".to_owned()];
+            out.extend(raw.into_iter().skip(1));
+            out
+        }
+        "sshclip" => {
+            let mut out = vec!["skiff".to_owned(), "clip".to_owned(), "--ssh".to_owned()];
+            out.extend(raw.into_iter().skip(1));
+            out
+        }
+        "skiff-wake" => {
+            let mut out = vec!["skiff".to_owned(), "wake".to_owned()];
+            out.extend(raw.into_iter().skip(1));
+            out
+        }
+        _ => raw,
+    }
+}
+
+fn main() -> ExitCode {
+    let raw_argv = rewrite_multicall_args(env::args().collect());
+    let cli = Cli::parse_from(raw_argv);
+    let renderer = Renderer::for_stderr(cli.no_color);
+
+    let result = match cli
+        .command
+        .unwrap_or(Commands::Connect(ConnectArgs::default()))
+    {
+        Commands::Connect(sub) => cmd_connect(
+            cli.config.as_deref(),
+            &sub,
+            &renderer,
+            cli.json,
+            cli.verbose,
+        ),
+        Commands::Wake(sub) => cmd_wake(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Clip(sub) => cmd_clip(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Status(sub) => cmd_status(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Doctor(sub) => cmd_doctor(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Init(sub) => cmd_init(&sub, &renderer, cli.json),
+    };
+
+    match result {
+        Ok(code) => {
+            let byte = u8::try_from(code.clamp(0, 255)).unwrap_or(1);
+            ExitCode::from(byte)
+        }
+        Err(err) => {
+            if cli.json {
+                println!("{}", serde_json::json!({ "ok": false, "error": err }));
+            } else {
+                eprintln!("{}", renderer.err_line(&err));
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Commands, rewrite_multicall_args};
+    use clap::Parser;
+
+    #[test]
+    fn sshclip_multicall_keeps_inline_script_unambiguous() {
+        let argv = rewrite_multicall_args(vec![
+            "/usr/local/bin/sshclip".to_owned(),
+            "echo hi".to_owned(),
+        ]);
+        let cli = Cli::parse_from(argv);
+        match cli.command {
+            Some(Commands::Clip(clip)) => {
+                assert!(clip.ssh);
+                assert_eq!(clip.target, None);
+                assert_eq!(clip.script.as_deref(), Some("echo hi"));
+            }
+            other => panic!("expected Clip command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn skiff_clip_ssh_accepts_explicit_target_and_inline_script() {
+        let cli = Cli::parse_from([
+            "skiff",
+            "clip",
+            "--ssh",
+            "--target",
+            "workstation",
+            "hostname",
+        ]);
+        match cli.command {
+            Some(Commands::Clip(clip)) => {
+                assert!(clip.ssh);
+                assert_eq!(clip.target.as_deref(), Some("workstation"));
+                assert_eq!(clip.script.as_deref(), Some("hostname"));
+            }
+            other => panic!("expected Clip command, got {other:?}"),
+        }
+    }
 }
