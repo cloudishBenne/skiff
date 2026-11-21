@@ -1,4 +1,4 @@
-//! Skiff v1.0 — Resilient remote-shell orchestration, Wake-on-LAN, and unified clipboard runner.
+//! Skiff v1.1 — Resilient remote-shell orchestration, Wake-on-LAN, and unified clipboard runner.
 //!
 //! Architecture boundaries:
 //! - `config`: typed runtime configuration (`~/.config/skiff/config.toml`), never real topology in repo.
@@ -9,6 +9,7 @@
 //! - `style`: `docs/CLI_STYLE.md` + `~/.config/cloudishbenne/cli-style.toml` semantic terminal output.
 
 pub mod clip;
+pub mod completions;
 pub mod config;
 pub mod converge;
 pub mod probe;

@@ -1,16 +1,20 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use clasp::backend::{BackendKind, detect_backend, detect_backend_name};
 use serde::Serialize;
 use skiff::clip::{
     ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, acquire_source, run_clip, status_to_exit_code,
 };
+use skiff::completions::{CompletionShell, render_completions};
 use skiff::config::{
     ConfigLoadError, ProfileConfig, SkiffConfig, SshConfig, default_config_path,
     synthetic_config_template, validate_host_token,
 };
 use skiff::converge::{ConvergeOptions, converge};
 use skiff::probe::{NetworkProber, SystemProber};
-use skiff::ssh::{ClaspSession, build_interactive_ssh_command};
+use skiff::ssh::{
+    ClaspSession, build_exec_ssh_command, build_interactive_ssh_command,
+    build_list_sessions_ssh_command,
+};
 use skiff::style::Renderer;
 use skiff::wol::UdpWolSender;
 use std::env;
@@ -57,14 +61,23 @@ enum Commands {
     Connect(ConnectArgs),
     /// Wake a sleeping host via UDP Wake-on-LAN and wait for host + SSH readiness.
     Wake(WakeArgs),
+    /// Execute a single remote command over SSH (`skiff exec [PROFILE] -- <CMD...>`).
+    Exec(ExecArgs),
     /// Execute Bash from clipboard/stdin/arg locally (runclip) or over SSH (sshclip) and copy transcript.
     Clip(ClipArgs),
     /// Probe home path, target host, and SSH banner readiness without waking or connecting.
     Status(ProfileArg),
     /// Run full local + remote diagnostic checks (config, ssh, zellij, clipboard, probes).
     Doctor(ProfileArg),
+    /// List configured profiles from config.toml (optionally probing live reachability).
+    #[command(alias = "ls")]
+    Profiles(ProfilesArgs),
+    /// List active remote Zellij sessions on a configured profile.
+    Sessions(ProfileArg),
     /// Write a clean synthetic ~/.config/skiff/config.toml template (mode 0600).
     Init(InitArgs),
+    /// Generate shell completion script (bash, fish, zsh).
+    Completions(CompletionsArgs),
 }
 
 #[derive(Args, Debug, Default)]
@@ -155,6 +168,70 @@ struct InitArgs {
     /// Overwrite an existing configuration file.
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Args, Debug)]
+struct ExecArgs {
+    /// Profile name from config.toml (defaults to `default_profile`).
+    profile: Option<String>,
+    /// Wake and converge target host before executing the remote command.
+    #[arg(long)]
+    wake: bool,
+    /// Allocate an interactive remote pseudo-TTY (`ssh -t`).
+    #[arg(short, long)]
+    tty: bool,
+    /// Print the resolved SSH command without executing it.
+    #[arg(long)]
+    dry_run: bool,
+    /// Remote command and arguments (passed after `--`).
+    #[arg(required = true, last = true)]
+    command: Vec<String>,
+}
+
+#[derive(Args, Debug, Default)]
+struct ProfilesArgs {
+    /// Probe live reachability (home, host, SSH banner) for every configured profile.
+    #[arg(long)]
+    probe: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliShell {
+    Bash,
+    Fish,
+    Zsh,
+}
+
+impl From<CliShell> for CompletionShell {
+    fn from(value: CliShell) -> Self {
+        match value {
+            CliShell::Bash => Self::Bash,
+            CliShell::Fish => Self::Fish,
+            CliShell::Zsh => Self::Zsh,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct CompletionsArgs {
+    /// Target shell dialect.
+    #[arg(value_enum)]
+    shell: CliShell,
+}
+
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Serialize)]
+struct ProfileSummary {
+    name: String,
+    is_default: bool,
+    destination: Option<String>,
+    hosts: Vec<String>,
+    wol_configured: bool,
+    zellij_session: String,
+    clasp_enabled: bool,
+    clasp_allow_get: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<StatusReport>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -776,6 +853,261 @@ fn cmd_clip(
     Ok(result.exit_code)
 }
 
+fn cmd_exec(
+    config: Option<&Path>,
+    args: &ExecArgs,
+    r: &Renderer,
+    json: bool,
+) -> Result<i32, String> {
+    let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
+    let resolved_host = if args.wake {
+        let outcome = converge(
+            &name,
+            &profile,
+            &SystemProber,
+            &UdpWolSender,
+            ConvergeOptions::default(),
+            |msg| {
+                if !json {
+                    eprintln!("{}", r.info_line(msg));
+                }
+            },
+        )?;
+        Some(outcome.resolved_host)
+    } else if profile.ssh.alias.is_none() {
+        let report = probe_status(&name, &profile);
+        report.resolved_host
+    } else {
+        None
+    };
+
+    let (mut cmd, dest, remote_cmd) =
+        build_exec_ssh_command(&profile, resolved_host.as_deref(), args.tty, &args.command)?;
+
+    if args.dry_run {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "dry_run": true,
+                    "profile": name,
+                    "destination": dest,
+                    "tty": args.tty,
+                    "remote_command": remote_cmd,
+                    "command": format!("{cmd:?}"),
+                })
+            );
+        } else {
+            r.emit_stderr_block(&[
+                r.header("skiff exec --dry-run", &name),
+                String::new(),
+                r.ok_line(&format!("destination: {dest}")),
+                r.info_line(&format!("remote: {remote_cmd}")),
+            ]);
+        }
+        return Ok(0);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|err| format!("failed to launch ssh: {err}"))?;
+    let (code, _) = status_to_exit_code(status);
+    Ok(code)
+}
+
+fn cmd_profiles(
+    config: Option<&Path>,
+    args: &ProfilesArgs,
+    r: &Renderer,
+    json: bool,
+) -> Result<i32, String> {
+    let path = config.map_or_else(default_config_path, Path::to_path_buf);
+    let cfg = SkiffConfig::load_from_path(&path).map_err(|e| e.to_string())?;
+
+    let mut entries: Vec<(String, ProfileConfig)> = Vec::new();
+    let default_name = if cfg.profiles.is_empty() {
+        let (name, profile) = cfg.resolve_profile(None)?;
+        entries.push((name.clone(), profile));
+        Some(name)
+    } else {
+        let def = cfg
+            .default_profile
+            .clone()
+            .or_else(|| cfg.profiles.keys().next().cloned());
+        for (name, profile) in &cfg.profiles {
+            profile.validate(name)?;
+            entries.push((name.clone(), profile.clone()));
+        }
+        def
+    };
+
+    let summaries: Vec<ProfileSummary> = entries
+        .into_iter()
+        .map(|(name, profile)| {
+            let status = args.probe.then(|| probe_status(&name, &profile));
+            let hosts = profile
+                .target
+                .candidate_hosts(profile.ssh.host.as_deref().or(profile.ssh.alias.as_deref()));
+            let destination = profile.ssh.destination(
+                status
+                    .as_ref()
+                    .and_then(|s| s.resolved_host.as_deref())
+                    .or_else(|| hosts.first().map(String::as_str)),
+            );
+            ProfileSummary {
+                is_default: default_name.as_deref() == Some(name.as_str()),
+                name,
+                destination,
+                hosts,
+                wol_configured: profile.target.wake.is_some(),
+                zellij_session: profile.zellij.session,
+                clasp_enabled: profile.clasp.enabled,
+                clasp_allow_get: profile.clasp.allow_get,
+                status,
+            }
+        })
+        .collect();
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "config_path": path.display().to_string(),
+                "default_profile": default_name,
+                "profiles": summaries,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+
+    let mut lines = vec![
+        r.header("skiff profiles", &path.display().to_string()),
+        String::new(),
+        r.section("Configured profiles"),
+    ];
+    for p in &summaries {
+        let default_tag = if p.is_default { " (default)" } else { "" };
+        let wol_tag = if p.wol_configured { "WoL" } else { "no-WoL" };
+        let clasp_tag = if p.clasp_enabled {
+            if p.clasp_allow_get {
+                "clasp:rw"
+            } else {
+                "clasp:set-only"
+            }
+        } else {
+            "clasp:off"
+        };
+        let dest = p.destination.as_deref().unwrap_or("unset");
+        let summary = format!(
+            "{}{} · {} · zellij:{} · {} · {}",
+            p.name, default_tag, dest, p.zellij_session, wol_tag, clasp_tag
+        );
+        if let Some(st) = &p.status {
+            if st.ssh_ready {
+                lines.push(r.ok_line(&format!("{summary} · SSH ready")));
+            } else if st.host_reachable {
+                lines.push(r.warn_line(&format!("{summary} · host up, SSH pending")));
+            } else {
+                lines.push(r.warn_line(&format!("{summary} · offline")));
+            }
+        } else {
+            lines.push(r.info_line(&summary));
+        }
+    }
+    r.emit_stderr_block(&lines);
+    Ok(0)
+}
+
+fn cmd_sessions(
+    config: Option<&Path>,
+    args: &ProfileArg,
+    r: &Renderer,
+    json: bool,
+) -> Result<i32, String> {
+    let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
+    let resolved_host = if profile.ssh.alias.is_none() {
+        probe_status(&name, &profile).resolved_host
+    } else {
+        None
+    };
+    let (mut cmd, dest) = build_list_sessions_ssh_command(&profile, resolved_host.as_deref())?;
+    let output = cmd
+        .output()
+        .map_err(|err| format!("failed to run ssh: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if output.status.code() == Some(127) && stderr.contains("SKIFF_NO_ZELLIJ") {
+        return Err(format!("zellij is not installed on {dest}"));
+    }
+
+    let no_sessions = stdout.contains("No active zellij sessions")
+        || stderr.contains("No active zellij sessions");
+    if !output.status.success() && !no_sessions {
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!(
+                "failed to list remote Zellij sessions on {dest} ({})",
+                output.status
+            )
+        } else {
+            format!("failed to list remote Zellij sessions on {dest}: {detail}")
+        });
+    }
+
+    let sessions: Vec<String> = if no_sessions {
+        Vec::new()
+    } else {
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile": name,
+                "destination": dest,
+                "default_session": profile.zellij.session,
+                "sessions": sessions,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+
+    let mut lines = vec![
+        r.header("skiff sessions", &format!("{name} ({dest})")),
+        String::new(),
+        r.section("Active Zellij sessions"),
+    ];
+    if sessions.is_empty() {
+        lines.push(r.info_line("no active sessions"));
+    } else {
+        for s in &sessions {
+            lines.push(r.ok_line(s));
+        }
+    }
+    lines.push(String::new());
+    lines.push(r.section("Next"));
+    lines.push(r.next_line(&format!(
+        "skiff connect {name} -s {}",
+        profile.zellij.session
+    )));
+    r.emit_stderr_block(&lines);
+    Ok(0)
+}
+
+fn cmd_completions(args: &CompletionsArgs) -> i32 {
+    print!("{}", render_completions(args.shell.into()));
+    0
+}
+
 /// Multi-call argv0 dispatch so generic symlinks (`runclip`, `sshclip`, `skiff-wake`) work seamlessly.
 fn rewrite_multicall_args(raw: Vec<String>) -> Vec<String> {
     let bin = raw
@@ -821,10 +1153,14 @@ fn main() -> ExitCode {
             cli.verbose,
         ),
         Commands::Wake(sub) => cmd_wake(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Exec(sub) => cmd_exec(cli.config.as_deref(), &sub, &renderer, cli.json),
         Commands::Clip(sub) => cmd_clip(cli.config.as_deref(), &sub, &renderer, cli.json),
         Commands::Status(sub) => cmd_status(cli.config.as_deref(), &sub, &renderer, cli.json),
         Commands::Doctor(sub) => cmd_doctor(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Profiles(sub) => cmd_profiles(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Sessions(sub) => cmd_sessions(cli.config.as_deref(), &sub, &renderer, cli.json),
         Commands::Init(sub) => cmd_init(&sub, &renderer, cli.json),
+        Commands::Completions(sub) => Ok(cmd_completions(&sub)),
     };
 
     match result {
@@ -882,6 +1218,37 @@ mod tests {
                 assert_eq!(clip.script.as_deref(), Some("hostname"));
             }
             other => panic!("expected Clip command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn skiff_exec_parses_default_and_named_profile_unambiguously() {
+        let default_cli = Cli::parse_from(["skiff", "exec", "--wake", "--", "uname", "-a"]);
+        match default_cli.command {
+            Some(Commands::Exec(exec)) => {
+                assert_eq!(exec.profile, None);
+                assert!(exec.wake);
+                assert_eq!(exec.command, vec!["uname", "-a"]);
+            }
+            other => panic!("expected Exec command, got {other:?}"),
+        }
+
+        let named_cli = Cli::parse_from([
+            "skiff",
+            "exec",
+            "-t",
+            "workstation",
+            "--",
+            "agy-neon",
+            "--status",
+        ]);
+        match named_cli.command {
+            Some(Commands::Exec(exec)) => {
+                assert_eq!(exec.profile.as_deref(), Some("workstation"));
+                assert!(exec.tty);
+                assert_eq!(exec.command, vec!["agy-neon", "--status"]);
+            }
+            other => panic!("expected Exec command, got {other:?}"),
         }
     }
 }

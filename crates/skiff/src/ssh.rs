@@ -271,15 +271,98 @@ pub fn build_interactive_ssh_command(
     Ok((cmd, destination))
 }
 
+/// Safely joins an arbitrary argv slice into a single POSIX-quoted remote shell command.
+///
+/// # Errors
+/// Returns an error if `argv` is empty.
+pub fn quote_remote_argv(argv: &[String]) -> Result<String, String> {
+    if argv.is_empty() {
+        return Err("remote command must not be empty".to_owned());
+    }
+    let quoted: Vec<String> = argv.iter().map(|arg| shell_single_quote(arg)).collect();
+    Ok(quoted.join(" "))
+}
+
+/// Builds a non-interactive (or optional `-t` TTY) OpenSSH command to execute `argv` remotely.
+///
+/// # Errors
+/// Returns an error if destination cannot be determined or `argv` is empty.
+pub fn build_exec_ssh_command(
+    profile: &ProfileConfig,
+    resolved_host: Option<&str>,
+    allocate_tty: bool,
+    argv: &[String],
+) -> Result<(Command, String, String), String> {
+    let destination = profile
+        .ssh
+        .destination(resolved_host)
+        .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
+    let remote_cmd = quote_remote_argv(argv)?;
+    let mut cmd = Command::new("ssh");
+    append_base_ssh_args(&mut cmd, &profile.ssh, allocate_tty);
+    if allocate_tty {
+        cmd.arg("-t");
+    } else {
+        cmd.arg("-T");
+    }
+    cmd.arg("--").arg(&destination).arg(&remote_cmd);
+    Ok((cmd, destination, remote_cmd))
+}
+
+/// Builds an OpenSSH command that lists active remote Zellij sessions without ANSI formatting.
+///
+/// # Errors
+/// Returns an error if destination cannot be determined.
+pub fn build_list_sessions_ssh_command(
+    profile: &ProfileConfig,
+    resolved_host: Option<&str>,
+) -> Result<(Command, String), String> {
+    let destination = profile
+        .ssh
+        .destination(resolved_host)
+        .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
+    let mut cmd = Command::new("ssh");
+    append_base_ssh_args(&mut cmd, &profile.ssh, false);
+    cmd.arg("-T").arg("--").arg(&destination).arg(
+        "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; \
+             if ! command -v zellij >/dev/null 2>&1; then \
+               printf 'SKIFF_NO_ZELLIJ\\n' >&2; exit 127; \
+             fi; \
+             zellij list-sessions --no-formatting",
+    );
+    Ok((cmd, destination))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{build_remote_entrypoint, shell_single_quote};
+    use super::{
+        build_exec_ssh_command, build_remote_entrypoint, quote_remote_argv, shell_single_quote,
+    };
     use crate::config::{SkiffConfig, synthetic_config_template};
 
     #[test]
     fn shell_single_quote_neutralizes_quotes_and_expansions() {
         assert_eq!(shell_single_quote("work"), "'work'");
         assert_eq!(shell_single_quote("a'b$(rm)"), "'a'\\''b$(rm)'");
+    }
+
+    #[test]
+    fn quote_remote_argv_escapes_each_argument_individually() {
+        let args = vec![
+            "printf".to_owned(),
+            "%s\n".to_owned(),
+            "hello $USER; rm -rf /".to_owned(),
+        ];
+        let quoted = quote_remote_argv(&args).expect("quoted");
+        assert_eq!(quoted, "'printf' '%s\n' 'hello $USER; rm -rf /'");
+        assert!(quote_remote_argv(&[]).is_err());
+
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, profile) = cfg.resolve_profile(None).unwrap();
+        let (_, dest, remote) =
+            build_exec_ssh_command(&profile, Some("192.0.2.10"), false, &args).unwrap();
+        assert_eq!(dest, "workstation");
+        assert_eq!(remote, quoted);
     }
 
     #[test]

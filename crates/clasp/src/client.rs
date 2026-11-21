@@ -26,6 +26,13 @@ impl ClaspClient {
         }
     }
 
+    /// Overrides the per-request connect/read/write timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
     fn exchange(&self, op: RequestOp, payload: Vec<u8>) -> Result<Vec<u8>, ClaspError> {
         let mut stream = UnixStream::connect(&self.socket_path)?;
         stream.set_read_timeout(Some(self.io_timeout))?;

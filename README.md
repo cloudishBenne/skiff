@@ -1,8 +1,9 @@
-# Skiff v1.0
+# Skiff v1.1
 
 Skiff is a Rust workspace unifying resilient remote-shell orchestration (`skiff`), pure-Rust
-Wake-on-LAN (`skiff wake`), local/SSH clipboard Bash execution (`skiff clip`, replacing `runclip`
-and `sshclip`), and explicit bounded Android/remote clipboard bridging (`clasp`).
+Wake-on-LAN (`skiff wake`), safe remote command execution (`skiff exec`), local/SSH clipboard Bash
+execution (`skiff clip`, replacing `runclip` and `sshclip`), and explicit bounded Android/remote
+clipboard bridging (`clasp`).
 
 ## Highlights
 
@@ -12,13 +13,18 @@ and `sshclip`), and explicit bounded Android/remote clipboard bridging (`clasp`)
     with automatic transport-loss reconvergence (`exit 255`).
   - `skiff wake [PROFILE]` — pure-Rust multi-broadcast Wake-on-LAN with dual-boot multi-host
     probing.
+  - `skiff exec [PROFILE] [--wake] [-t] -- <CMD...>` — safely execute single remote commands over
+    SSH with POSIX per-arg quoting and exact exit-code passthrough.
   - `skiff clip [--local | --ssh] [--target PROFILE] [SCRIPT]` — unified local + remote Bash
     runner with live output streaming, collision-proof CommonMark tilde fences, `--no-source`,
     `--sanitize-urls`, local & remote nesting guards, and exact aggregate capture bounds (replaces
     both `runclip` and `sshclip`).
-  - `skiff status [PROFILE]` & `skiff doctor [PROFILE]` — structured human output (`CLI_STYLE.md` +
+  - `skiff profiles [--probe]` (`ls`), `skiff sessions [PROFILE]`, `skiff status [PROFILE]`,
+    `skiff doctor [PROFILE]` — structured human output (`CLI_STYLE.md` +
     `~/.config/cloudishbenne/cli-style.toml`) and strict `--json` machine output.
   - `skiff init` — generates a clean `0600` `~/.config/skiff/config.toml` from synthetic defaults.
+  - `skiff completions <bash|fish|zsh>` — zero-dependency shell completions with dynamic profile
+    lookup.
   - **Multi-call symlinks:** symlinks named `runclip`, `sshclip`, or `skiff-wake` pointing to
     `skiff` dispatch directly into the matching subcommand.
 - **Explicit Clipboard Bridge (`clasp`):**
@@ -28,6 +34,10 @@ and `sshclip`), and explicit bounded Android/remote clipboard bridging (`clasp`)
     passed in `argv`), authenticated before payload allocation, with bounded concurrent handlers.
   - Default **set-only** broker (`allow_get = false`); enabling reads (`--allow-get`) requires a
     positive finite `--max-gets` budget (default `1`).
+  - **`clasp copy` (Zellij `copy_command "clasp copy"`):** seamlessly routes copies to an active
+    Clasp broker (`$HOME/.cache/skiff/clasp-current.sock` / `$XDG_RUNTIME_DIR/skiff/...`) when
+    connected remotely, and falls back to the local OS clipboard (`wl-copy` / `xclip` /
+    `termux-clipboard-set`) when sitting at the host locally.
   - Hard 4 MiB ceiling, zero clipboard logging, plus `--osc52`.
 
 ## Public-repository safety
@@ -44,6 +54,7 @@ and `sshclip`), and explicit bounded Android/remote clipboard bridging (`clasp`)
 cargo build --release --workspace
 skiff init
 skiff doctor
+skiff profiles --probe
 skiff
 ```
 
