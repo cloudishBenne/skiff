@@ -513,6 +513,16 @@ impl SkiffConfig {
                 path.display()
             )));
         }
+        if let Ok(self_meta) = fs::metadata("/proc/self") {
+            let euid = self_meta.uid();
+            if meta.uid() != euid && meta.uid() != 0 {
+                return Err(ConfigLoadError::Untrusted(format!(
+                    "refusing config {} owned by unexpected uid {}",
+                    path.display(),
+                    meta.uid()
+                )));
+            }
+        }
 
         let mut raw = String::new();
         file.take(256 * 1024)
