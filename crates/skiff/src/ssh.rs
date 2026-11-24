@@ -27,9 +27,10 @@ pub fn shell_single_quote(input: &str) -> String {
     out
 }
 
-/// Standard POSIX `PATH` prefix prepended to remote commands so user-installed
-/// binaries in `~/.local/bin` and `~/.cargo/bin` resolve over non-interactive SSH.
-pub const REMOTE_PATH_EXPORT: &str = "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\";";
+/// Standard POSIX `PATH` suffix appended to remote commands so user-installed
+/// binaries in `~/.local/bin` and `~/.cargo/bin` resolve over non-interactive SSH
+/// without shadowing trusted system binaries in the inherited `PATH`.
+pub const REMOTE_PATH_EXPORT: &str = "export PATH=\"$PATH:$HOME/.local/bin:$HOME/.cargo/bin\";";
 
 /// Active per-connection Clasp tunnel context.
 ///
@@ -375,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn build_exec_ssh_command_prepends_user_path_and_preserves_safe_quoting() {
+    fn build_exec_ssh_command_appends_user_path_and_preserves_safe_quoting() {
         let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
         let (_, profile) = cfg.resolve_profile(None).unwrap();
         let args = vec![
@@ -387,10 +388,10 @@ mod tests {
         let (cmd, dest, remote) =
             build_exec_ssh_command(&profile, Some("192.0.2.10"), false, &args).unwrap();
         assert_eq!(dest, "workstation");
-        assert!(remote.starts_with("export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; "));
+        assert!(remote.starts_with("export PATH=\"$PATH:$HOME/.local/bin:$HOME/.cargo/bin\"; "));
         assert_eq!(
             remote,
-            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; 'usage-hub' '--note' 'it'\\''s $(id); `uname`'"
+            "export PATH=\"$PATH:$HOME/.local/bin:$HOME/.cargo/bin\"; 'usage-hub' '--note' 'it'\\''s $(id); `uname`'"
         );
 
         let ssh_args: Vec<String> = cmd
