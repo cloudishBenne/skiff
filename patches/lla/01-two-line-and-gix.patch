@@ -1,0 +1,4887 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4f3a8ce..809459f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -89,11 +89,20 @@ dependencies = [
+  "objc2",
+  "objc2-app-kit",
+  "objc2-foundation",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "windows-sys 0.48.0",
+  "x11rb",
+ ]
+ 
++[[package]]
++name = "arc-swap"
++version = "1.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
++dependencies = [
++ "rustversion",
++]
++
+ [[package]]
+ name = "arrayvec"
+ version = "0.5.2"
+@@ -108,7 +117,7 @@ checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -208,12 +217,13 @@ dependencies = [
+ 
+ [[package]]
+ name = "bstr"
+-version = "1.6.2"
++version = "1.14.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4c2f7349907b712260e64b0afe2f84692af14a454be26187d9df565c7f69266a"
++checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
+ dependencies = [
+  "memchr",
+- "serde",
++ "regex-automata",
++ "serde_core",
+ ]
+ 
+ [[package]]
+@@ -295,7 +305,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "serde",
+  "toml 0.8.19",
+@@ -314,9 +324,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "cfg-if"
+-version = "1.0.0"
++version = "1.0.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd"
++checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+ 
+ [[package]]
+ name = "chacha20"
+@@ -402,6 +412,15 @@ dependencies = [
+  "error-code",
+ ]
+ 
++[[package]]
++name = "clru"
++version = "0.6.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "197fd99cb113a8d5d9b6376f3aa817f32c1078f2343b714fff7d2ca44fdf67d5"
++dependencies = [
++ "hashbrown 0.16.1",
++]
++
+ [[package]]
+ name = "cobs"
+ version = "0.3.0"
+@@ -421,7 +440,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "rayon",
+  "serde",
+@@ -443,7 +462,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "ring",
+  "serde",
+  "serde_json",
+@@ -690,27 +709,27 @@ checksum = "f6977c2a71ab1e0d1e62f966b411a498aa04c4dce47d93d52f8a360a06058922"
+ 
+ [[package]]
+ name = "crc32fast"
+-version = "1.4.2"
++version = "1.5.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a97769d94ddab943e4510d138150169a2758b5ef3eb191a9ee688de3e23ef7b3"
++checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+ dependencies = [
+  "cfg-if",
+ ]
+ 
+ [[package]]
+ name = "crossbeam-channel"
+-version = "0.5.14"
++version = "0.5.17"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "06ba6d68e24814cb8de6bb986db8222d3a027d15872cabc0d18817bc3c0e4471"
++checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+ dependencies = [
+  "crossbeam-utils",
+ ]
+ 
+ [[package]]
+ name = "crossbeam-deque"
+-version = "0.8.5"
++version = "0.8.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "613f8cc01fe9cf1a3eb3d7f488fd2fa8388403e97039e2f73692932e291a770d"
++checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+ dependencies = [
+  "crossbeam-epoch",
+  "crossbeam-utils",
+@@ -740,7 +759,7 @@ dependencies = [
+  "bitflags 2.13.1",
+  "crossterm_winapi",
+  "mio",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "rustix 0.38.41",
+  "signal-hook",
+  "signal-hook-mio",
+@@ -795,9 +814,63 @@ checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
+ dependencies = [
+  "cfg-if",
+  "hashbrown 0.14.5",
+- "lock_api",
++ "lock_api 0.4.14",
+  "once_cell",
+- "parking_lot_core",
++ "parking_lot_core 0.9.12",
++]
++
++[[package]]
++name = "dashmap"
++version = "6.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c"
++dependencies = [
++ "cfg-if",
++ "crossbeam-utils",
++ "hashbrown 0.14.5",
++ "lock_api 0.4.14",
++ "once_cell",
++ "parking_lot_core 0.9.12",
++]
++
++[[package]]
++name = "defmt"
++version = "0.3.101"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4deef977660e373c458df605a913d4ab121db0ccd18d1ad6976dff7d37cddb53"
++dependencies = [
++ "defmt 1.2.0",
++]
++
++[[package]]
++name = "defmt"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e4a0795ac740cb54d7b3775c9c17345f6aaecf884c01733b39d6017738e0e3e1"
++dependencies = [
++ "bitflags 1.3.2",
++ "defmt-macros",
++]
++
++[[package]]
++name = "defmt-macros"
++version = "1.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "840bb056bd99c495c9188198a258ab787c79f306d864db3e6e8451442d6d8366"
++dependencies = [
++ "defmt-parser",
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "defmt-parser"
++version = "1.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
++dependencies = [
++ "thiserror 2.0.20",
+ ]
+ 
+ [[package]]
+@@ -894,7 +967,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "rayon",
+  "serde",
+@@ -913,6 +986,12 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "dunce"
++version = "1.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
++
+ [[package]]
+ name = "duplicate_file_detector"
+ version = "0.6.5"
+@@ -922,7 +1001,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "serde",
+  "sha2",
+@@ -984,11 +1063,21 @@ version = "3.3.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a5d9305ccc6942a704f4335694ecd3de2ea531b114ac2d51f5f843750787a92f"
+ 
++[[package]]
++name = "faster-hex"
++version = "2.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e4ede54fe330383a5de28c0a1f06668ff9dbf06c8094e1c5150c39488a5e911d"
++dependencies = [
++ "defmt 0.3.101",
++ "serde",
++]
++
+ [[package]]
+ name = "fastrand"
+-version = "2.2.0"
++version = "2.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "486f806e73c5707928240ddc295403b1b93c96a02038563881c4a2fd84b81ac4"
++checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+ 
+ [[package]]
+ name = "fdeflate"
+@@ -1009,7 +1098,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "serde",
+  "serde_json",
+ ]
+@@ -1037,7 +1126,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "serde",
+ ]
+@@ -1052,7 +1141,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "serde",
+  "serde_json",
+ ]
+@@ -1067,7 +1156,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "serde",
+  "toml 0.8.19",
+ ]
+@@ -1081,7 +1170,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "serde",
+  "serde_json",
+ ]
+@@ -1096,21 +1185,19 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "serde",
+ ]
+ 
+ [[package]]
+ name = "filetime"
+-version = "0.2.25"
++version = "0.2.30"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "35c0522e981e68cbfa8c3f978441a5f34b30b96e146b33cd3359176b50fe8586"
++checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+ dependencies = [
+  "cfg-if",
+  "libc",
+- "libredox",
+- "windows-sys 0.59.0",
+ ]
+ 
+ [[package]]
+@@ -1164,7 +1251,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "serde",
+  "serde_json",
+  "sha2",
+@@ -1216,169 +1303,1007 @@ dependencies = [
+ ]
+ 
+ [[package]]
+-name = "fs-set-times"
+-version = "0.20.3"
++name = "fs-set-times"
++version = "0.20.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
++dependencies = [
++ "io-lifetimes 2.0.4",
++ "rustix 1.1.4",
++ "windows-sys 0.59.0",
++]
++
++[[package]]
++name = "futures"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
++dependencies = [
++ "futures-channel",
++ "futures-core",
++ "futures-io",
++ "futures-sink",
++ "futures-task",
++ "futures-util",
++]
++
++[[package]]
++name = "futures-channel"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
++dependencies = [
++ "futures-core",
++ "futures-sink",
++]
++
++[[package]]
++name = "futures-core"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
++
++[[package]]
++name = "futures-io"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
++
++[[package]]
++name = "futures-sink"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
++
++[[package]]
++name = "futures-task"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
++
++[[package]]
++name = "futures-util"
++version = "0.3.34"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
++dependencies = [
++ "futures-channel",
++ "futures-core",
++ "futures-io",
++ "futures-sink",
++ "futures-task",
++ "memchr",
++ "pin-project-lite",
++ "slab",
++]
++
++[[package]]
++name = "fuzzy-matcher"
++version = "0.3.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "54614a3312934d066701a80f20f15fa3b56d67ac7722b39eea5b4c9dd1d66c94"
++dependencies = [
++ "thread_local",
++]
++
++[[package]]
++name = "generic-array"
++version = "0.14.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++dependencies = [
++ "typenum",
++ "version_check",
++]
++
++[[package]]
++name = "gethostname"
++version = "0.4.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0176e0459c2e4a1fe232f984bca6890e681076abb9934f6cea7c326f3fc47818"
++dependencies = [
++ "libc",
++ "windows-targets 0.48.5",
++]
++
++[[package]]
++name = "getrandom"
++version = "0.2.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c4567c8db10ae91089c99af84c68c38da3ec2f087c3f82960bcdbf3656b6f4d7"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "wasi",
++]
++
++[[package]]
++name = "getrandom"
++version = "0.3.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "r-efi 5.3.0",
++ "wasip2",
++]
++
++[[package]]
++name = "getrandom"
++version = "0.4.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "r-efi 6.0.0",
++ "rand_core 0.10.1",
++]
++
++[[package]]
++name = "gimli"
++version = "0.33.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c"
++dependencies = [
++ "fnv",
++ "hashbrown 0.16.1",
++ "indexmap 2.14.0",
++ "stable_deref_trait",
++]
++
++[[package]]
++name = "git_status"
++version = "0.6.5"
++dependencies = [
++ "bytes",
++ "colored",
++ "lazy_static",
++ "lla_plugin_sdk",
++ "lla_plugin_utils",
++ "parking_lot 0.12.3",
++ "prost",
++ "serde",
++ "tempfile",
++]
++
++[[package]]
++name = "gix"
++version = "0.91.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c55489aa5c697624ae3841c75c5817bc08e87c3f44743d2b9621920e21a9a4c5"
++dependencies = [
++ "gix-actor",
++ "gix-attributes",
++ "gix-command",
++ "gix-commitgraph",
++ "gix-config",
++ "gix-date",
++ "gix-diff",
++ "gix-dir",
++ "gix-discover",
++ "gix-error",
++ "gix-filter",
++ "gix-fs",
++ "gix-glob",
++ "gix-hash",
++ "gix-hashtable",
++ "gix-ignore",
++ "gix-index",
++ "gix-lock",
++ "gix-macros",
++ "gix-note",
++ "gix-object",
++ "gix-odb",
++ "gix-pack",
++ "gix-parallel",
++ "gix-path",
++ "gix-pathspec",
++ "gix-protocol",
++ "gix-quote",
++ "gix-ref",
++ "gix-refspec",
++ "gix-revision",
++ "gix-revwalk",
++ "gix-sec",
++ "gix-shallow",
++ "gix-status",
++ "gix-submodule",
++ "gix-tempfile",
++ "gix-trace",
++ "gix-traverse",
++ "gix-url",
++ "gix-utils",
++ "gix-validate",
++ "gix-worktree",
++ "gix-worktree-stream",
++ "gix-zlib",
++ "nonempty",
++ "smallvec",
++]
++
++[[package]]
++name = "gix-actor"
++version = "0.45.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "bb0ca2b29b2b0c1f13d83434f9e4344a4b7fe0c59eeb104fa68e3bb6e62415e7"
++dependencies = [
++ "bstr",
++ "gix-date",
++ "gix-error",
++ "gix-macros",
++]
++
++[[package]]
++name = "gix-attributes"
++version = "0.38.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d036e63be361bc5ec653cbf41c8cef56313a518082b0730cc41bfefccafca66d"
++dependencies = [
++ "bstr",
++ "gix-error",
++ "gix-glob",
++ "gix-parallel",
++ "gix-path",
++ "gix-quote",
++ "gix-trace",
++ "smallvec",
++ "unicode-bom",
++]
++
++[[package]]
++name = "gix-bitmap"
++version = "0.6.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9543567ee22142c81fdf75b2811160bec749a5b9f48665e4763f88b1789b8612"
++dependencies = [
++ "gix-error",
++]
++
++[[package]]
++name = "gix-chunk"
++version = "0.10.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "60cd5f0e47ffae98bad241ccbc031693765004fb4c2a419f7fda2963232af1e3"
++dependencies = [
++ "gix-error",
++]
++
++[[package]]
++name = "gix-command"
++version = "0.12.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2986e78ebad43510ccd7dd18bd9f22e9afd52f2de791e2979b9c715bacb6f0a8"
++dependencies = [
++ "bstr",
++ "gix-error",
++ "gix-path",
++ "gix-quote",
++ "gix-trace",
++]
++
++[[package]]
++name = "gix-commitgraph"
++version = "0.43.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cf9c1d5c9411f84b5e61edff9190542bec56e56d7643dd282c6c8befc9d7e80c"
++dependencies = [
++ "bstr",
++ "gix-chunk",
++ "gix-error",
++ "gix-hash",
++ "memmap2",
++ "nonempty",
++]
++
++[[package]]
++name = "gix-config"
++version = "0.63.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f06d363f95262db002209d4603a53fd5464101d37b4387698d6045e4d06745ea"
++dependencies = [
++ "bstr",
++ "gix-config-value",
++ "gix-error",
++ "gix-glob",
++ "gix-parallel",
++ "gix-path",
++ "gix-ref",
++ "gix-sec",
++ "gix-trace",
++ "gix-utils",
++ "smallvec",
++ "unicode-bom",
++]
++
++[[package]]
++name = "gix-config-value"
++version = "0.21.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d7666081ef0ecc5e1dc54bc6ce16dac9d7b9490780f6c130393ef9e50c909d4a"
++dependencies = [
++ "bitflags 2.13.1",
++ "bstr",
++ "gix-error",
++ "gix-path",
++ "gix-utils",
++ "libc",
++]
++
++[[package]]
++name = "gix-date"
++version = "0.19.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b44e409b7d777f1c9288adb02462a6c713e4837a182a8126f70d68cf280042f0"
++dependencies = [
++ "bstr",
++ "gix-error",
++ "gix-macros",
++ "itoa",
++ "jiff",
++]
++
++[[package]]
++name = "gix-diff"
++version = "0.71.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "23c3d75df24ec51259717e7fe7dc6ec39137fdd26c663683447084c27b67e0fd"
++dependencies = [
++ "bstr",
++ "gix-attributes",
++ "gix-command",
++ "gix-error",
++ "gix-filter",
++ "gix-fs",
++ "gix-hash",
++ "gix-imara-diff",
++ "gix-index",
++ "gix-object",
++ "gix-path",
++ "gix-pathspec",
++ "gix-tempfile",
++ "gix-trace",
++ "gix-traverse",
++ "gix-worktree",
++]
++
++[[package]]
++name = "gix-dir"
++version = "0.33.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f5b4e8eec61a38abda01405cdc2dc9ebb883f49bfc415cbed6eb93d8ac687ded"
++dependencies = [
++ "bstr",
++ "gix-discover",
++ "gix-error",
++ "gix-fs",
++ "gix-ignore",
++ "gix-index",
++ "gix-object",
++ "gix-path",
++ "gix-pathspec",
++ "gix-trace",
++ "gix-utils",
++ "gix-worktree",
++]
++
++[[package]]
++name = "gix-discover"
++version = "0.58.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cbcdeda976044272db7c6f57b8b987e2609825ea3a0ebbf1bde2053d88738ac0"
++dependencies = [
++ "bstr",
++ "dunce",
++ "gix-error",
++ "gix-fs",
++ "gix-path",
++ "gix-ref",
++ "gix-sec",
++]
++
++[[package]]
++name = "gix-encoding"
++version = "0.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9d1c46c06ae282ef913b650ed3d0003453bca0fffdbf0cc4d858c4682577f99f"
++dependencies = [
++ "gix-error",
++ "gix-zlib",
++]
++
++[[package]]
++name = "gix-error"
++version = "0.5.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "50ad6c42fa50280f382026ff838a8afa7ab2ad83e92349cab4392972baae69cd"
++dependencies = [
++ "bstr",
++]
++
++[[package]]
++name = "gix-filter"
++version = "0.37.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3e0be902515f7d8039eda97acc917c9080065ba57b385291a949df68d66b6c71"
++dependencies = [
++ "bstr",
++ "gix-attributes",
++ "gix-command",
++ "gix-encoding",
++ "gix-error",
++ "gix-hash",
++ "gix-object",
++ "gix-packetline",
++ "gix-path",
++ "gix-quote",
++ "gix-trace",
++ "gix-utils",
++ "smallvec",
++]
++
++[[package]]
++name = "gix-fs"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "516aec0f136bdfb26420ced8e43e1d5b36b967cd94aa1c763036208f25b8e888"
++dependencies = [
++ "bstr",
++ "gix-error",
++ "gix-macros",
++ "gix-parallel",
++ "gix-path",
++ "gix-utils",
++ "libc",
++ "walkdir",
++]
++
++[[package]]
++name = "gix-glob"
++version = "0.30.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "48b4b3c2353cc9f9709a49d8c3b9c7a7a0188d43eeb756ac9a5a36bc397b013c"
++dependencies = [
++ "bitflags 2.13.1",
++ "bstr",
++ "gix-fs",
++ "gix-path",
++ "gix-trace",
++ "gix-utils",
++]
++
++[[package]]
++name = "gix-hash"
++version = "0.29.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2b6253d384423a2240f1098c2fefe11d44191c1668e94546f6f727f4afc6b8b3"
++dependencies = [
++ "faster-hex",
++ "gix-error",
++ "gix-macros",
++ "gix-utils",
++ "sha1dc",
++]
++
++[[package]]
++name = "gix-hashtable"
++version = "0.19.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "647aa884e63e533c8f5dc32ee7f47a3ed3bc268abdb6ba0312168c238899cde0"
++dependencies = [
++ "gix-hash",
++ "hashbrown 0.17.1",
++ "parking_lot 0.13.0",
++]
++
++[[package]]
++name = "gix-ignore"
++version = "0.25.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b71efa44b3ec875f5180f44c1051f22816778f0889e43a2a68c0f016231cf7f2"
++dependencies = [
++ "bstr",
++ "gix-glob",
++ "gix-path",
++ "gix-trace",
++ "unicode-bom",
++]
++
++[[package]]
++name = "gix-imara-diff"
++version = "0.3.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
++dependencies = [
++ "bstr",
++ "hashbrown 0.17.1",
++]
++
++[[package]]
++name = "gix-index"
++version = "0.59.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0dd26a69f9f1dc3d41140472d1494cde938a34a5ace620c2945df99a4317b628"
++dependencies = [
++ "bitflags 2.13.1",
++ "bstr",
++ "filetime",
++ "fnv",
++ "gix-bitmap",
++ "gix-error",
++ "gix-fs",
++ "gix-hash",
++ "gix-lock",
++ "gix-object",
++ "gix-parallel",
++ "gix-trace",
++ "gix-traverse",
++ "gix-utils",
++ "gix-validate",
++ "hashbrown 0.17.1",
++ "itoa",
++ "libc",
++ "memmap2",
++ "rustix 1.1.4",
++ "smallvec",
++]
++
++[[package]]
++name = "gix-lock"
++version = "27.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9699276e6ce4321f42a648e6964615ac3e0c4efabf6644e8d7c044971817894d"
++dependencies = [
++ "gix-error",
++ "gix-fs",
++ "gix-macros",
++ "gix-tempfile",
++ "gix-utils",
++]
++
++[[package]]
++name = "gix-macros"
++version = "0.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "79ca2ec664aea06d549444f9cd35546dd1732b2ea188b48159cea4fbf2a05848"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "gix-note"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e6960a93c036a132802cc72824a8973327777ff291fdb16455db44cb18dcd1c5"
++dependencies = [
++ "gix-error",
++ "gix-hash",
++ "gix-object",
++]
++
++[[package]]
++name = "gix-object"
++version = "0.67.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "902209f89e8f90fb347bb34eaf79b5bd0f4f1d998e7996bfa87cf7efb9b00cb8"
++dependencies = [
++ "bstr",
++ "gix-actor",
++ "gix-command",
++ "gix-date",
++ "gix-error",
++ "gix-hash",
++ "gix-hashtable",
++ "gix-path",
++ "gix-tempfile",
++ "gix-utils",
++ "gix-validate",
++ "itoa",
++ "smallvec",
++]
++
++[[package]]
++name = "gix-odb"
++version = "0.88.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "aa609d917320d748466e5be7f65243cdbb42f94eedc3d041d5ee3549d42c6c8e"
++dependencies = [
++ "arc-swap",
++ "crc32fast",
++ "gix-error",
++ "gix-fs",
++ "gix-hash",
++ "gix-hashtable",
++ "gix-object",
++ "gix-pack",
++ "gix-parallel",
++ "gix-path",
++ "gix-quote",
++ "gix-trace",
++ "gix-utils",
++ "gix-zlib",
++ "memmap2",
++ "parking_lot 0.13.0",
++ "tempfile",
++]
++
++[[package]]
++name = "gix-pack"
++version = "0.78.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d73ec40dd101c3fd10f83037e354ee4ac200f81cd45c39e63d517d3fc03a186a"
++dependencies = [
++ "clru",
++ "crc32fast",
++ "crossbeam-deque",
++ "gix-chunk",
++ "gix-error",
++ "gix-hash",
++ "gix-hashtable",
++ "gix-object",
++ "gix-parallel",
++ "gix-path",
++ "gix-trace",
++ "gix-utils",
++ "gix-zlib",
++ "memmap2",
++ "smallvec",
++]
++
++[[package]]
++name = "gix-packetline"
++version = "0.24.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e198121152a397ad1007e3334931b04b393fa17f6af34f17b33e376b15bf5ea"
++dependencies = [
++ "bstr",
++ "faster-hex",
++ "gix-error",
++ "gix-trace",
++]
++
++[[package]]
++name = "gix-parallel"
++version = "0.50.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d3a5c86eeec0194a3444611b4762ba05cc5029408a617348b4f6a74a34c222cd"
++dependencies = [
++ "crossbeam-channel",
++ "gix-trace",
++ "once_cell",
++ "parking_lot 0.13.0",
++]
++
++[[package]]
++name = "gix-path"
++version = "0.14.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "615e3ff75800c67022ec8065b67e0846420a88c5f484e6c4fd81c78472e4c77a"
++dependencies = [
++ "bstr",
++ "gix-error",
++ "gix-trace",
++ "gix-validate",
++ "winreg 0.56.0",
++]
++
++[[package]]
++name = "gix-pathspec"
++version = "0.23.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "22f8e8267083ef4bbf074fa7e6f289aa9bb8ff9bc296ac05dbb4c8bfa335ff5c"
++dependencies = [
++ "bitflags 2.13.1",
++ "bstr",
++ "gix-attributes",
++ "gix-config-value",
++ "gix-error",
++ "gix-glob",
++ "gix-path",
++]
++
++[[package]]
++name = "gix-protocol"
++version = "0.69.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6faba99a4e1b831c6fe8500601cac3e8e167be548977adb800ab1cf709255253"
++dependencies = [
++ "bstr",
++ "gix-date",
++ "gix-error",
++ "gix-fs",
++ "gix-hash",
++ "gix-macros",
++ "gix-ref",
++ "gix-shallow",
++ "gix-transport",
++ "gix-utils",
++ "nonempty",
++]
++
++[[package]]
++name = "gix-quote"
++version = "0.10.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5069a7ec021bb47abe9f12dcc075d292e8cf4a9dff5fffd38595b39c6b419aaa"
++dependencies = [
++ "bstr",
++ "gix-error",
++ "gix-utils",
++]
++
++[[package]]
++name = "gix-ref"
++version = "0.70.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f83eab15f4e13abd04d85b9e1e90f42d6590bdac03e1c2fa244423549b93bee7"
++dependencies = [
++ "gix-actor",
++ "gix-error",
++ "gix-fs",
++ "gix-hash",
++ "gix-lock",
++ "gix-object",
++ "gix-parallel",
++ "gix-path",
++ "gix-utils",
++ "gix-validate",
++ "memmap2",
++]
++
++[[package]]
++name = "gix-refspec"
++version = "0.48.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "08952887f08278177edb42d7a6ee0d8f6dbdcca70bf8a2cf4403d4fdfa3d6a25"
++dependencies = [
++ "bstr",
++ "gix-error",
++ "gix-hash",
++ "gix-validate",
++ "smallvec",
++]
++
++[[package]]
++name = "gix-revision"
++version = "0.53.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
++checksum = "95fc3aab116a365eda6ceca976933f6883bed16ea6c578c367b7699dbb8a63b3"
+ dependencies = [
+- "io-lifetimes 2.0.4",
+- "rustix 1.1.4",
+- "windows-sys 0.59.0",
++ "bstr",
++ "gix-commitgraph",
++ "gix-date",
++ "gix-error",
++ "gix-hash",
++ "gix-object",
++ "gix-revwalk",
++ "nonempty",
+ ]
+ 
+ [[package]]
+-name = "futures"
+-version = "0.3.34"
++name = "gix-revwalk"
++version = "0.39.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
++checksum = "a076d96d648ef96da59488ecd73b00c9ced978df4b5d579d3c2876e4a249ee96"
+ dependencies = [
+- "futures-channel",
+- "futures-core",
+- "futures-io",
+- "futures-sink",
+- "futures-task",
+- "futures-util",
++ "gix-commitgraph",
++ "gix-date",
++ "gix-error",
++ "gix-hash",
++ "gix-hashtable",
++ "gix-object",
++ "smallvec",
+ ]
+ 
+ [[package]]
+-name = "futures-channel"
+-version = "0.3.34"
++name = "gix-sec"
++version = "0.17.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
++checksum = "7a5b38f169ca1d20c255d7e25d2d043bcf68765f30ba5ff7f6672af98284f528"
+ dependencies = [
+- "futures-core",
+- "futures-sink",
++ "bitflags 2.13.1",
++ "gix-path",
++ "libc",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+-name = "futures-core"
+-version = "0.3.34"
++name = "gix-shallow"
++version = "0.16.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
++checksum = "cc2e70667c3ef18153751b45636c34f6927358974bf0d6b909789ab53c724e1a"
++dependencies = [
++ "bstr",
++ "gix-error",
++ "gix-hash",
++ "gix-lock",
++ "nonempty",
++]
+ 
+ [[package]]
+-name = "futures-io"
+-version = "0.3.34"
++name = "gix-status"
++version = "0.38.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
++checksum = "7a18285b7f0da9b951dc07039f1baee038f593de30aa85ac8de9d4a4894516a8"
++dependencies = [
++ "bstr",
++ "filetime",
++ "gix-diff",
++ "gix-dir",
++ "gix-error",
++ "gix-filter",
++ "gix-fs",
++ "gix-hash",
++ "gix-index",
++ "gix-object",
++ "gix-parallel",
++ "gix-path",
++ "gix-pathspec",
++ "gix-trace",
++ "gix-utils",
++ "gix-worktree",
++ "hashbrown 0.17.1",
++ "portable-atomic",
++]
+ 
+ [[package]]
+-name = "futures-sink"
+-version = "0.3.34"
++name = "gix-submodule"
++version = "0.37.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
++checksum = "054540f0a5735dad94e5e311e7dabeddeb944e95e6b3fe6f3436c50bb82f3190"
++dependencies = [
++ "bstr",
++ "gix-config",
++ "gix-error",
++ "gix-path",
++ "gix-pathspec",
++ "gix-refspec",
++ "gix-url",
++]
+ 
+ [[package]]
+-name = "futures-task"
+-version = "0.3.34"
++name = "gix-tempfile"
++version = "27.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
++checksum = "2f8d5e0ff49e478166c5dfb46389f30ad143aea8735da32e554079e03b4de142"
++dependencies = [
++ "dashmap 6.2.1",
++ "gix-fs",
++ "libc",
++ "parking_lot 0.13.0",
++ "tempfile",
++ "windows-sys 0.61.2",
++]
+ 
+ [[package]]
+-name = "futures-util"
+-version = "0.3.34"
++name = "gix-trace"
++version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
+-dependencies = [
+- "futures-channel",
+- "futures-core",
+- "futures-io",
+- "futures-sink",
+- "futures-task",
+- "memchr",
+- "pin-project-lite",
+- "slab",
+-]
++checksum = "1c96f84d731a96780e6a7ad5ee70b4ecc398499946b62617945fbaeb6ab878f8"
+ 
+ [[package]]
+-name = "fuzzy-matcher"
+-version = "0.3.7"
++name = "gix-transport"
++version = "0.63.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "54614a3312934d066701a80f20f15fa3b56d67ac7722b39eea5b4c9dd1d66c94"
++checksum = "ca5b6ec3375166c8693d0768198106cfc241e67433b06de8736b025c5997241c"
+ dependencies = [
+- "thread_local",
++ "bstr",
++ "gix-command",
++ "gix-error",
++ "gix-packetline",
++ "gix-path",
++ "gix-quote",
++ "gix-sec",
++ "gix-trace",
++ "gix-url",
++ "gix-utils",
+ ]
+ 
+ [[package]]
+-name = "generic-array"
+-version = "0.14.7"
++name = "gix-traverse"
++version = "0.65.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
++checksum = "6add38e8233db45018e85ee540775fe6c26bbae16ca850aa96799364575826e9"
+ dependencies = [
+- "typenum",
+- "version_check",
++ "bitflags 2.13.1",
++ "gix-commitgraph",
++ "gix-date",
++ "gix-error",
++ "gix-hash",
++ "gix-hashtable",
++ "gix-object",
++ "gix-revwalk",
++ "smallvec",
+ ]
+ 
+ [[package]]
+-name = "gethostname"
+-version = "0.4.3"
++name = "gix-url"
++version = "0.41.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0176e0459c2e4a1fe232f984bca6890e681076abb9934f6cea7c326f3fc47818"
++checksum = "6c70991bc97388e98cba88fe98adb270fbd9bd1724c68836e58556d593829197"
+ dependencies = [
+- "libc",
+- "windows-targets 0.48.5",
++ "bstr",
++ "gix-error",
++ "gix-path",
++ "gix-utils",
++ "percent-encoding",
+ ]
+ 
+ [[package]]
+-name = "getrandom"
+-version = "0.2.15"
++name = "gix-utils"
++version = "0.5.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c4567c8db10ae91089c99af84c68c38da3ec2f087c3f82960bcdbf3656b6f4d7"
++checksum = "b5e6d46894c7a4fd9c5e26d233a0fa836002ba0af9a11aef58923d317c486e10"
+ dependencies = [
+- "cfg-if",
+- "libc",
+- "wasi",
++ "bstr",
++ "bytes",
++ "fastrand",
++ "getrandom 0.4.3",
++ "gix-error",
++ "prodash",
++ "unicode-normalization",
+ ]
+ 
+ [[package]]
+-name = "getrandom"
+-version = "0.3.4"
++name = "gix-validate"
++version = "0.13.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
++checksum = "5d6f293fd8abd9bd9bc1e0a23541f73607e932b5a2bde2246320da38edde5726"
+ dependencies = [
+- "cfg-if",
+- "libc",
+- "r-efi 5.3.0",
+- "wasip2",
++ "bstr",
++ "gix-error",
+ ]
+ 
+ [[package]]
+-name = "getrandom"
+-version = "0.4.3"
++name = "gix-worktree"
++version = "0.60.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
++checksum = "e807850d480b352b7eff5b6671eb51e41bb1a879e46add941a18b52a8a9671a8"
+ dependencies = [
+- "cfg-if",
+- "libc",
+- "r-efi 6.0.0",
+- "rand_core 0.10.1",
++ "bstr",
++ "gix-attributes",
++ "gix-error",
++ "gix-fs",
++ "gix-glob",
++ "gix-hash",
++ "gix-ignore",
++ "gix-index",
++ "gix-object",
++ "gix-path",
++ "gix-validate",
+ ]
+ 
+ [[package]]
+-name = "gimli"
+-version = "0.33.0"
++name = "gix-worktree-stream"
++version = "0.40.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c"
++checksum = "e5a4062dc780f7fad657ecf30c0fd5c4b7e555929b967345a8ba0f4a81e29ec0"
+ dependencies = [
+- "fnv",
+- "hashbrown 0.16.1",
+- "indexmap 2.14.0",
+- "stable_deref_trait",
++ "gix-attributes",
++ "gix-error",
++ "gix-filter",
++ "gix-fs",
++ "gix-hash",
++ "gix-object",
++ "gix-parallel",
++ "gix-path",
++ "gix-trace",
++ "gix-traverse",
++ "gix-utils",
++ "parking_lot 0.13.0",
+ ]
+ 
+ [[package]]
+-name = "git_status"
+-version = "0.6.5"
++name = "gix-zlib"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "81a49a8b263d2a140f1c178ff93375b8d4cc7b1d3252cd87ce1ca88bce62b9b9"
+ dependencies = [
+- "bytes",
+- "colored",
+- "lazy_static",
+- "lla_plugin_sdk",
+- "lla_plugin_utils",
+- "parking_lot",
+- "prost",
+- "serde",
+- "tempfile",
++ "gix-error",
++ "zlib-rs",
+ ]
+ 
+ [[package]]
+@@ -1518,6 +2443,11 @@ name = "hashbrown"
+ version = "0.16.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
++dependencies = [
++ "allocator-api2",
++ "equivalent",
++ "foldhash",
++]
+ 
+ [[package]]
+ name = "hashbrown"
+@@ -1525,6 +2455,8 @@ version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+ dependencies = [
++ "allocator-api2",
++ "equivalent",
+  "foldhash",
+  "serde",
+  "serde_core",
+@@ -1945,9 +2877,61 @@ dependencies = [
+ 
+ [[package]]
+ name = "itoa"
+-version = "1.0.14"
++version = "1.0.19"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
++
++[[package]]
++name = "jiff"
++version = "1.0.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
++dependencies = [
++ "jiff-core",
++ "jiff-static",
++ "jiff-tzdb-platform",
++ "log",
++ "portable-atomic",
++ "portable-atomic-util",
++ "serde_core",
++ "windows-link",
++]
++
++[[package]]
++name = "jiff-core"
++version = "1.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
++dependencies = [
++ "log",
++]
++
++[[package]]
++name = "jiff-static"
++version = "1.0.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
++dependencies = [
++ "jiff-core",
++ "proc-macro2",
++ "quote",
++ "syn 3.0.10",
++]
++
++[[package]]
++name = "jiff-tzdb"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
++
++[[package]]
++name = "jiff-tzdb-platform"
++version = "1.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d75a2a4b1b190afb6f5425f10f6a8f959d2ea0b9c2b1d79553551850539e4674"
++checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
++dependencies = [
++ "jiff-tzdb",
++]
+ 
+ [[package]]
+ name = "jobserver"
+@@ -2019,7 +3003,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "rayon",
+  "regex",
+@@ -2040,7 +3024,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "serde",
+  "serde_json",
+  "sysinfo",
+@@ -2055,7 +3039,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "serde",
+  "serde_json",
+@@ -2076,9 +3060,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
+ 
+ [[package]]
+ name = "libc"
+-version = "0.2.189"
++version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
++checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
+ [[package]]
+ name = "libloading"
+@@ -2104,7 +3088,6 @@ checksum = "c0ff37bd590ca25063e35af745c343cb7a0271906fb7b37e4813e8f79f00268d"
+ dependencies = [
+  "bitflags 2.13.1",
+  "libc",
+- "redox_syscall",
+ ]
+ 
+ [[package]]
+@@ -2146,11 +3129,12 @@ dependencies = [
+  "crossbeam-channel",
+  "crossterm",
+  "csv",
+- "dashmap",
++ "dashmap 5.5.3",
+  "dialoguer",
+  "dirs",
+  "flate2",
+  "fuzzy-matcher",
++ "gix",
+  "glob",
+  "hyper 1.11.0",
+  "ignore",
+@@ -2163,7 +3147,7 @@ dependencies = [
+  "object",
+  "once_cell",
+  "open",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "pathdiff",
+  "prost",
+  "rayon",
+@@ -2245,11 +3229,19 @@ dependencies = [
+ 
+ [[package]]
+ name = "lock_api"
+-version = "0.4.12"
++version = "0.4.14"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "07af8b9cdd281b7915f413fa73f29ebd5d55d0d3f0155584dade1ff18cea1b17"
++checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
++dependencies = [
++ "scopeguard",
++]
++
++[[package]]
++name = "lock_api"
++version = "0.5.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+ dependencies = [
+- "autocfg",
+  "scopeguard",
+ ]
+ 
+@@ -2290,7 +3282,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "rayon",
+  "serde",
+  "serde_json",
+@@ -2312,6 +3304,15 @@ dependencies = [
+  "rustix 1.1.4",
+ ]
+ 
++[[package]]
++name = "memmap2"
++version = "0.9.12"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "mime"
+ version = "0.3.17"
+@@ -2352,6 +3353,12 @@ version = "0.1.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
+ 
++[[package]]
++name = "nonempty"
++version = "0.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9737e026353e5cd0736f98eddae28665118eb6f6600902a7f50db585621fecb6"
++
+ [[package]]
+ name = "npm"
+ version = "0.6.5"
+@@ -2549,9 +3556,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "once_cell"
+-version = "1.20.2"
++version = "1.21.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1261fe7e33c73b354eab43b1273a57c8f967d0391e80353e51f764ac02cf6775"
++checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+ 
+ [[package]]
+ name = "onig"
+@@ -2603,21 +3610,43 @@ version = "0.12.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f1bf18183cf54e8d6059647fc3063646a1801cf30896933ec2311622cc4b9a27"
+ dependencies = [
+- "lock_api",
+- "parking_lot_core",
++ "lock_api 0.4.14",
++ "parking_lot_core 0.9.12",
++]
++
++[[package]]
++name = "parking_lot"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
++dependencies = [
++ "lock_api 0.5.0",
++ "parking_lot_core 0.10.0",
+ ]
+ 
+ [[package]]
+ name = "parking_lot_core"
+-version = "0.9.10"
++version = "0.9.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1e401f977ab385c9e4e3ab30627d6f26d00e2c73eef317493c4ec6d468726cf8"
++checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
+ dependencies = [
+  "cfg-if",
+  "libc",
+- "redox_syscall",
++ "redox_syscall 0.5.7",
+  "smallvec",
+- "windows-targets 0.52.6",
++ "windows-link",
++]
++
++[[package]]
++name = "parking_lot_core"
++version = "0.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
++dependencies = [
++ "libc",
++ "redox_syscall 0.9.5",
++ "smallvec",
++ "windows-link",
+ ]
+ 
+ [[package]]
+@@ -2686,6 +3715,15 @@ version = "1.10.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "280dc24453071f1b63954171985a0b0d30058d287960968b9b2aca264c8d4ee6"
+ 
++[[package]]
++name = "portable-atomic-util"
++version = "0.2.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
++dependencies = [
++ "portable-atomic",
++]
++
+ [[package]]
+ name = "postcard"
+ version = "1.1.3"
+@@ -2739,7 +3777,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "tempfile",
+ ]
+ 
+@@ -2761,6 +3799,15 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
++[[package]]
++name = "prodash"
++version = "31.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cf52d87428247c5aa3760ac8e7d8b13ec7b3579b955a8c3f311668b6860acba5"
++dependencies = [
++ "parking_lot 0.12.3",
++]
++
+ [[package]]
+ name = "project_context"
+ version = "0.6.5"
+@@ -2768,7 +3815,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "serde",
+  "tempfile",
+ ]
+@@ -3028,6 +4075,15 @@ dependencies = [
+  "bitflags 2.13.1",
+ ]
+ 
++[[package]]
++name = "redox_syscall"
++version = "0.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
++dependencies = [
++ "bitflags 2.13.1",
++]
++
+ [[package]]
+ name = "redox_users"
+ version = "0.4.6"
+@@ -3140,7 +4196,7 @@ dependencies = [
+  "wasm-bindgen-futures",
+  "web-sys",
+  "webpki-roots 0.25.4",
+- "winreg",
++ "winreg 0.50.0",
+ ]
+ 
+ [[package]]
+@@ -3325,7 +4381,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "tempfile",
+  "walkdir",
+ ]
+@@ -3378,7 +4434,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -3434,6 +4490,12 @@ dependencies = [
+  "digest",
+ ]
+ 
++[[package]]
++name = "sha1dc"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c5b0ebf6537e3e8db8bb7d21ecb6d7399738c953c757945c6b95e46c4e95df7b"
++
+ [[package]]
+ name = "sha2"
+ version = "0.10.8"
+@@ -3508,7 +4570,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+  "prost",
+  "serde",
+ ]
+@@ -3623,9 +4685,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "syn"
+-version = "3.0.3"
++version = "3.0.10"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "53e9bae58849f64dfa4f5d5ae372c8341f7305f82a3868709269343628b659a3"
++checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+@@ -3725,15 +4787,15 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+ 
+ [[package]]
+ name = "tempfile"
+-version = "3.14.0"
++version = "3.27.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "28cce251fcbc87fac86a866eeb0d6c2d536fc16d06f184bb61aeae11aa4cee0c"
++checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+ dependencies = [
+- "cfg-if",
+  "fastrand",
++ "getrandom 0.4.3",
+  "once_cell",
+- "rustix 0.38.41",
+- "windows-sys 0.59.0",
++ "rustix 1.1.4",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -3798,7 +4860,7 @@ checksum = "bc04cd3e1236dd4a98afca4569f2deb3f120e5422a4023be2cb683f8486292af"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "syn 3.0.3",
++ "syn 3.0.10",
+ ]
+ 
+ [[package]]
+@@ -4042,7 +5104,7 @@ dependencies = [
+  "lazy_static",
+  "lla_plugin_sdk",
+  "lla_plugin_utils",
+- "parking_lot",
++ "parking_lot 0.12.3",
+ ]
+ 
+ [[package]]
+@@ -4072,6 +5134,12 @@ version = "1.17.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "42ff0bf0c66b8238c6f3b578df37d0b7848e55df8577b3f74f92a69acceeb825"
+ 
++[[package]]
++name = "unicode-bom"
++version = "2.0.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7eec5d1121208364f6793f7d2e222bf75a915c19557537745b195b253dd64217"
++
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.24"
+@@ -4998,6 +6066,16 @@ dependencies = [
+  "windows-sys 0.48.0",
+ ]
+ 
++[[package]]
++name = "winreg"
++version = "0.56.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
++dependencies = [
++ "cfg-if",
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "winx"
+ version = "0.36.4"
+@@ -5309,6 +6387,12 @@ dependencies = [
+  "thiserror 1.0.69",
+ ]
+ 
++[[package]]
++name = "zlib-rs"
++version = "0.6.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
++
+ [[package]]
+ name = "zstd"
+ version = "0.13.3"
+diff --git a/lla/Cargo.toml b/lla/Cargo.toml
+index a2d2920..6a0aba0 100644
+--- a/lla/Cargo.toml
++++ b/lla/Cargo.toml
+@@ -71,6 +71,7 @@ ureq.workspace = true
+ sha2.workspace = true
+ similar = "2"
+ object = { version = "0.39", features = ["read"] }
++gix = { version = "0.91", default-features = false, features = ["status", "sha1", "parallel"] }
+ 
+ [target.'cfg(unix)'.dependencies]
+ users.workspace = true
+diff --git a/lla/src/commands/args.rs b/lla/src/commands/args.rs
+index ae683db..c342c17 100644
+--- a/lla/src/commands/args.rs
++++ b/lla/src/commands/args.rs
+@@ -10,6 +10,7 @@ pub struct Args {
+     pub directory: String,
+     pub depth: Option<usize>,
+     pub long_format: bool,
++    pub two_line_format: bool,
+     pub tree_format: bool,
+     pub table_format: bool,
+     pub grid_format: bool,
+@@ -309,6 +310,12 @@ impl Args {
+                     .long("long")
+                     .help("Use long listing format (overrides config format)"),
+             )
++            .arg(
++                Arg::with_name("two-line")
++                    .short('2')
++                    .long("two-line")
++                    .help("Use compact two-line listing format (overrides config format)"),
++            )
+             .arg(
+                 Arg::with_name("tree")
+                     .short('t')
+@@ -938,6 +945,7 @@ impl Args {
+                     directory: ".".to_string(),
+                     depth: config.default_depth,
+                     long_format: config.default_format == "long",
++                    two_line_format: config.default_format == "two-line",
+                     tree_format: config.default_format == "tree",
+                     table_format: config.default_format == "table",
+                     grid_format: config.default_format == "grid",
+@@ -1274,15 +1282,18 @@ impl Args {
+             || matches.is_present("mounts");
+ 
+         let has_view_format_flag = matches.is_present("long")
++            || matches.is_present("two-line")
+             || matches.is_present("tree")
+             || matches.is_present("table")
+             || matches.is_present("grid")
+             || matches.is_present("sizemap")
+             || matches.is_present("timeline")
+-            || matches.is_present("git")
+             || matches.is_present("fuzzy")
+             || matches.is_present("recursive");
+-        let has_format_flag = has_view_format_flag || has_long_metadata_flag;
++        let git_overrides_default = matches.is_present("git")
++            && !matches!(config.default_format.as_str(), "long" | "two-line");
++        let has_format_flag =
++            has_view_format_flag || has_long_metadata_flag || git_overrides_default;
+ 
+         let preset_names: Vec<String> = matches
+             .values_of("preset")
+@@ -1373,6 +1384,8 @@ impl Args {
+             long_format: matches.is_present("long")
+                 || (has_long_metadata_flag && !has_view_format_flag)
+                 || (!has_format_flag && config.default_format == "long"),
++            two_line_format: matches.is_present("two-line")
++                || (!has_format_flag && config.default_format == "two-line"),
+             tree_format: matches.is_present("tree")
+                 || (!has_format_flag && config.default_format == "tree"),
+             table_format: matches.is_present("table")
+@@ -1612,4 +1625,34 @@ mod rich_metadata_tests {
+         assert!(args.dereference_symlinks);
+         assert!(!args.show_symlink_target);
+     }
++
++    #[test]
++    fn two_line_and_git_flags_compose_cleanly() {
++        let config = Config::default();
++
++        let m_short = Args::build_cli(&config)
++            .try_get_matches_from(["lla", "-2", "-G"])
++            .unwrap();
++        let a_short = Args::from_matches(&m_short, &config).unwrap();
++        assert!(a_short.two_line_format);
++        assert!(a_short.git_format);
++        assert!(!a_short.long_format);
++
++        let m_long_git = Args::build_cli(&config)
++            .try_get_matches_from(["lla", "-l", "--git"])
++            .unwrap();
++        let a_long_git = Args::from_matches(&m_long_git, &config).unwrap();
++        assert!(a_long_git.long_format);
++        assert!(a_long_git.git_format);
++        assert!(!a_long_git.two_line_format);
++
++        let mut two_line_cfg = Config::default();
++        two_line_cfg.default_format = "two-line".to_string();
++        let m_cfg_git = Args::build_cli(&two_line_cfg)
++            .try_get_matches_from(["lla", "--git"])
++            .unwrap();
++        let a_cfg_git = Args::from_matches(&m_cfg_git, &two_line_cfg).unwrap();
++        assert!(a_cfg_git.two_line_format);
++        assert!(a_cfg_git.git_format);
++    }
+ }
+diff --git a/lla/src/commands/file_utils.rs b/lla/src/commands/file_utils.rs
+index 16d258f..ac3ecc1 100644
+--- a/lla/src/commands/file_utils.rs
++++ b/lla/src/commands/file_utils.rs
+@@ -10,6 +10,7 @@ use crate::formatter::{csv as csv_writer, json as json_writer};
+ use crate::formatter::{
+     DefaultFormatter, FileFormatter, FuzzyFormatter, GitFormatter, GridFormatter, LongFormatter,
+     RecursiveFormatter, SizeMapFormatter, TableFormatter, TimelineFormatter, TreeFormatter,
++    TwoLineFormatter,
+ };
+ use crate::lister::{
+     archive as archive_lister, BasicLister, FileLister, FuzzyLister, RecursiveLister,
+@@ -230,6 +231,8 @@ pub fn get_format(args: &Args) -> &'static str {
+         "fuzzy"
+     } else if args.long_format {
+         "long"
++    } else if args.two_line_format {
++        "two-line"
+     } else if args.tree_format {
+         "tree"
+     } else if args.table_format {
+@@ -352,6 +355,7 @@ fn needs_directory_sizes(args: &Args, config: &Config) -> bool {
+                     .columns
+                     .iter()
+                     .any(|column| column == "size")))
++        || args.two_line_format
+         || args.sizemap_format
+         || args.fuzzy_format
+         || args.sort_by == "size"
+@@ -903,12 +907,21 @@ pub fn create_formatter(args: &Args, config: &Config) -> Box<dyn FileFormatter>
+             add_requested_metadata_columns(parse_columns(&config.formatters.long.columns), args);
+         Box::new(LongFormatter::new(
+             args.show_icons,
++            args.git_format,
+             args.permission_format.clone(),
+             args.hide_group,
+             args.relative_dates,
+             args.date_format.clone(),
+             columns,
+         ))
++    } else if args.two_line_format {
++        Box::new(TwoLineFormatter::new(
++            args.show_icons,
++            args.git_format,
++            args.permission_format.clone(),
++            args.relative_dates,
++            args.date_format.clone(),
++        ))
+     } else if args.tree_format {
+         Box::new(TreeFormatter::new(args.show_icons))
+     } else if args.table_format {
+@@ -1130,6 +1143,7 @@ mod tests {
+             directory: ".".to_string(),
+             depth: None,
+             long_format: false,
++            two_line_format: false,
+             tree_format: false,
+             table_format: false,
+             grid_format: false,
+diff --git a/lla/src/config/mod.rs b/lla/src/config/mod.rs
+index 3dca30b..391a813 100644
+--- a/lla/src/config/mod.rs
++++ b/lla/src/config/mod.rs
+@@ -451,6 +451,7 @@ default_sort = "{}"
+ # Possible values:
+ #   - "default": Quick and clean directory listing
+ #   - "long": Detailed file information with metadata
++#   - "two-line": Compact two-line file listing with metadata
+ #   - "tree": Hierarchical directory visualization
+ #   - "fuzzy": Interactive fuzzy search
+ #   - "grid": Organized grid layout for better readability
+@@ -880,7 +881,8 @@ editor = {}"#,
+         }
+ 
+         let valid_formats = [
+-            "default", "long", "tree", "grid", "git", "timeline", "sizemap", "table", "fuzzy",
++            "default", "long", "two-line", "tree", "grid", "git", "timeline", "sizemap", "table",
++            "fuzzy",
+         ];
+         if !valid_formats.contains(&self.default_format.as_str()) {
+             return Err(LlaError::Config(ConfigErrorKind::InvalidValue(
+@@ -1067,8 +1069,8 @@ editor = {}"#,
+             }
+             ["default_format"] => {
+                 let valid_formats = [
+-                    "default", "long", "tree", "grid", "git", "timeline", "sizemap", "table",
+-                    "fuzzy",
++                    "default", "long", "two-line", "tree", "grid", "git", "timeline", "sizemap",
++                    "table", "fuzzy",
+                 ];
+                 if !valid_formats.contains(&value) {
+                     return Err(LlaError::Config(ConfigErrorKind::InvalidValue(
+diff --git a/lla/src/formatter/git.rs b/lla/src/formatter/git.rs
+index 6410c3f..58fbc3a 100644
+--- a/lla/src/formatter/git.rs
++++ b/lla/src/formatter/git.rs
+@@ -1,684 +1,70 @@
+ use super::FileFormatter;
+ use crate::error::Result;
+ use crate::plugin::PluginManager;
+-use crate::theme::{self, ColorValue};
+-use crate::utils::color::{self, colorize_file_name, colorize_file_name_with_icon};
++use crate::theme::{self, is_no_color};
++use crate::utils::color::{self, colorize_file_name};
++use crate::utils::git_status::GitStatusMap;
+ use crate::utils::hyperlink;
+-use crate::utils::icons::format_with_icon;
+-use colored::*;
+-use lla_plugin_interface::proto::DecoratedEntry;
+-use std::collections::HashMap;
++use crate::utils::icons::get_icon;
++use colored::Colorize;
++use lla_plugin_interface::proto::{DecoratedEntry, EntryMetadata};
+ use std::path::Path;
+-use std::process::Command;
+-use terminal_size::{terminal_size, Width};
+-use unicode_width::UnicodeWidthStr;
+-
+-const SUBJECT_MAX_LENGTH: usize = 48;
+-const SUBJECT_MIN_LENGTH: usize = 16;
+ 
++/// Compact per-entry Git-aware formatter backed by a single Rust-native `gix` status map.
++/// Places Git XY status before the icon on the filename line and intentionally omits
++/// repository-wide summaries (owned by Starship). Never spawns `git` subprocesses.
+ pub struct GitFormatter {
+     pub show_icons: bool,
++    #[cfg(test)]
++    git_map_override: Option<GitStatusMap>,
+ }
+ 
+ impl GitFormatter {
+     pub fn new(show_icons: bool) -> Self {
+-        Self { show_icons }
+-    }
+-
+-    fn strip_ansi(s: &str) -> String {
+-        String::from_utf8(strip_ansi_escapes::strip(s).unwrap_or_default()).unwrap_or_default()
+-    }
+-
+-    fn get_theme_color(value: &ColorValue) -> Color {
+-        theme::color_value_to_color(value)
+-    }
+-
+-    fn truncate_text(text: &str, max_length: usize) -> String {
+-        if text.chars().count() <= max_length {
+-            return text.to_string();
+-        }
+-
+-        if max_length <= 3 {
+-            return ".".repeat(max_length);
+-        }
+-
+-        let truncated: String = text.chars().take(max_length - 3).collect();
+-        format!("{}...", truncated)
+-    }
+-
+-    fn append_aligned(buffer: &mut String, content: &str, width: usize) {
+-        buffer.push_str(content);
+-        let visible_width = Self::strip_ansi(content).width();
+-        if visible_width < width {
+-            buffer.push_str(&" ".repeat(width - visible_width));
+-        }
+-    }
+-}
+-#[derive(Debug, Default)]
+-struct GitInfo {
+-    branch: String,
+-    head: String,
+-    upstream: Option<String>,
+-    ahead: usize,
+-    behind: usize,
+-    detached: bool,
+-}
+-
+-#[derive(Debug, Clone)]
+-struct CommitInfo {
+-    hash: String,
+-    subject: String,
+-    time: String,
+-    author: String,
+-}
+-
+-impl Default for CommitInfo {
+-    fn default() -> Self {
+         Self {
+-            hash: "-".to_string(),
+-            subject: "(uncommitted)".to_string(),
+-            time: "pending".to_string(),
+-            author: "-".to_string(),
+-        }
+-    }
+-}
+-
+-#[derive(Debug, Clone, Default)]
+-struct FileGitStatus {
+-    raw: String,
+-    staged: Option<char>,
+-    worktree: Option<char>,
+-}
+-
+-#[derive(Debug, Default)]
+-struct RepoStatus {
+-    entries: HashMap<String, FileGitStatus>,
+-    staged: usize,
+-    unstaged: usize,
+-    untracked: usize,
+-    conflicts: usize,
+-    ignored: usize,
+-}
+-
+-struct PreparedTable {
+-    rows: Vec<RowData>,
+-    max_status_width: usize,
+-    max_name_width: usize,
+-    max_commit_width: usize,
+-    max_subject_width: usize,
+-    max_time_width: usize,
+-    max_author_width: usize,
+-    max_plugin_width: usize,
+-}
+-
+-struct RowData {
+-    status: String,
+-    name: String,
+-    commit: String,
+-    subject: String,
+-    time: String,
+-    author: String,
+-    plugins: String,
+-}
+-
+-impl FileGitStatus {
+-    fn from_raw(raw: &str) -> Self {
+-        let (staged, worktree) = match raw {
+-            "??" => (None, Some('?')),
+-            "!!" => (None, Some('!')),
+-            _ if raw.len() >= 2 => {
+-                let mut chars = raw.chars();
+-                (chars.next(), chars.next())
+-            }
+-            _ => (None, None),
+-        };
+-
+-        Self {
+-            raw: raw.to_string(),
+-            staged,
+-            worktree,
+-        }
+-    }
+-
+-    fn clean() -> Self {
+-        Self::from_raw("..")
+-    }
+-
+-    fn is_untracked(&self) -> bool {
+-        self.raw == "??"
+-    }
+-
+-    fn is_ignored(&self) -> bool {
+-        self.raw == "!!"
+-    }
+-
+-    fn is_conflict(&self) -> bool {
+-        matches!(
+-            self.raw.as_str(),
+-            "DD" | "AA" | "UU" | "DU" | "UD" | "AU" | "UA"
+-        ) || self.raw.contains('U')
+-    }
+-
+-    fn has_staged_change(&self) -> bool {
+-        matches!(self.staged, Some(code) if Self::is_change_code(code))
+-    }
+-
+-    fn has_worktree_change(&self) -> bool {
+-        matches!(self.worktree, Some(code) if Self::is_change_code(code))
+-    }
+-
+-    fn is_change_code(code: char) -> bool {
+-        matches!(code, 'M' | 'A' | 'D' | 'R' | 'C' | 'T')
+-    }
+-}
+-
+-impl RepoStatus {
+-    fn status_for(&self, path: &str) -> FileGitStatus {
+-        self.entries
+-            .get(path)
+-            .cloned()
+-            .unwrap_or_else(FileGitStatus::clean)
+-    }
+-
+-    fn record(&mut self, path: &str, status: FileGitStatus) {
+-        self.update_counts(&status);
+-        self.entries.insert(path.to_string(), status);
+-    }
+-
+-    fn update_counts(&mut self, status: &FileGitStatus) {
+-        if status.is_untracked() {
+-            self.untracked += 1;
+-            return;
+-        }
+-
+-        if status.is_ignored() {
+-            self.ignored += 1;
+-            return;
+-        }
+-
+-        if status.has_staged_change() {
+-            self.staged += 1;
+-        }
+-
+-        if status.has_worktree_change() {
+-            self.unstaged += 1;
+-        }
+-
+-        if status.is_conflict() {
+-            self.conflicts += 1;
++            show_icons,
++            #[cfg(test)]
++            git_map_override: None,
+         }
+     }
+-}
+-
+-impl GitFormatter {
+-    fn get_git_info(path: &Path) -> Option<GitInfo> {
+-        let status = Command::new("git")
+-            .arg("rev-parse")
+-            .arg("--is-inside-work-tree")
+-            .current_dir(path)
+-            .output()
+-            .ok()?;
+ 
+-        if !status.status.success() {
+-            return None;
+-        }
+-
+-        let mut info = GitInfo::default();
+-
+-        if let Ok(output) = Command::new("git")
+-            .args(["status", "-b", "--porcelain=v2"])
+-            .current_dir(path)
+-            .output()
+-        {
+-            if output.status.success() {
+-                for line in String::from_utf8_lossy(&output.stdout).lines() {
+-                    if line.starts_with("# branch.head ") {
+-                        if let Some(value) = line.split_whitespace().nth(2) {
+-                            info.detached = value == "(detached)";
+-                            info.branch = if info.detached {
+-                                "DETACHED".to_string()
+-                            } else {
+-                                value.to_string()
+-                            };
+-                        }
+-                    } else if line.starts_with("# branch.oid ") {
+-                        if let Some(value) = line.split_whitespace().nth(2) {
+-                            info.head = value.to_string();
+-                        }
+-                    } else if line.starts_with("# branch.upstream ") {
+-                        if let Some(value) = line.split_whitespace().nth(2) {
+-                            info.upstream = Some(value.to_string());
+-                        }
+-                    } else if line.starts_with("# branch.ab ") {
+-                        let parts: Vec<&str> = line.split_whitespace().collect();
+-                        if parts.len() >= 4 {
+-                            info.ahead = parts[2].trim_start_matches('+').parse().unwrap_or(0);
+-                            info.behind = parts[3].trim_start_matches('-').parse().unwrap_or(0);
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-
+-        if info.branch.is_empty() {
+-            if let Ok(output) = Command::new("git")
+-                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+-                .current_dir(path)
+-                .output()
+-            {
+-                if output.status.success() {
+-                    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+-                    if branch == "HEAD" {
+-                        info.detached = true;
+-                        info.branch = "DETACHED".to_string();
+-                    } else {
+-                        info.branch = branch;
+-                    }
+-                }
+-            }
+-        }
+-
+-        if info.head.is_empty() {
+-            if let Ok(output) = Command::new("git")
+-                .args(["rev-parse", "--short", "HEAD"])
+-                .current_dir(path)
+-                .output()
+-            {
+-                if output.status.success() {
+-                    info.head = String::from_utf8_lossy(&output.stdout).trim().to_string();
+-                }
+-            }
+-        } else if info.head.len() > 8 {
+-            info.head.truncate(8);
+-        }
+-
+-        Some(info)
++    #[cfg(test)]
++    pub fn with_git_map(mut self, map: GitStatusMap) -> Self {
++        self.git_map_override = Some(map);
++        self
+     }
+ 
+-    fn format_file_status(status: &FileGitStatus, theme: &theme::Theme) -> String {
+-        let staged_color = Self::get_theme_color(&theme.colors.executable);
+-        let worktree_color = Self::get_theme_color(&theme.colors.date);
+-        let untracked_color = Self::get_theme_color(&theme.colors.permission_none);
+-        let conflict_color = Self::get_theme_color(&theme.colors.permission_exec);
+-
+-        if status.is_untracked() {
+-            return "[new]".to_string().color(untracked_color).to_string();
+-        }
+-
+-        if status.is_ignored() {
+-            return "[ignored]".to_string().color(untracked_color).to_string();
+-        }
+-
+-        let mut parts = Vec::new();
+-
+-        if status.has_staged_change() {
+-            if let Some(code) = status.staged {
+-                parts.push(
+-                    format!("[S:{}]", Self::describe_status_code(code))
+-                        .color(staged_color)
+-                        .to_string(),
+-                );
+-            }
+-        }
+-
+-        if status.has_worktree_change() {
+-            if let Some(code) = status.worktree {
+-                parts.push(
+-                    format!("[W:{}]", Self::describe_status_code(code))
+-                        .color(worktree_color)
+-                        .to_string(),
+-                );
+-            }
+-        }
+-
+-        if status.is_conflict() {
+-            parts.push("[conflict]".to_string().color(conflict_color).to_string());
+-        }
+-
+-        if parts.is_empty() {
+-            "[clean]".to_string().color(untracked_color).to_string()
+-        } else {
+-            parts.join(" ")
+-        }
+-    }
+-
+-    fn describe_status_code(code: char) -> &'static str {
+-        match code {
+-            'M' => "mod",
+-            'A' => "add",
+-            'D' => "del",
+-            'R' => "ren",
+-            'C' => "copy",
+-            'T' => "type",
+-            'U' => "conf",
+-            _ => "chg",
+-        }
+-    }
+-
+-    fn format_summary(status: &RepoStatus, theme: &theme::Theme) -> String {
+-        let staged_color = Self::get_theme_color(&theme.colors.executable);
+-        let worktree_color = Self::get_theme_color(&theme.colors.date);
+-        let untracked_color = Self::get_theme_color(&theme.colors.permission_none);
+-        let conflict_color = Self::get_theme_color(&theme.colors.permission_exec);
+-
+-        let mut parts = Vec::new();
+-
+-        if status.staged > 0 {
+-            parts.push(
+-                format!("stage {}", status.staged)
+-                    .color(staged_color)
+-                    .to_string(),
+-            );
+-        }
+-
+-        if status.unstaged > 0 {
+-            parts.push(
+-                format!("worktree {}", status.unstaged)
+-                    .color(worktree_color)
+-                    .to_string(),
+-            );
+-        }
+-
+-        if status.untracked > 0 {
+-            parts.push(
+-                format!("untracked {}", status.untracked)
+-                    .color(untracked_color)
+-                    .to_string(),
+-            );
+-        }
+-
+-        if status.conflicts > 0 {
+-            parts.push(
+-                format!("conflict {}", status.conflicts)
+-                    .color(conflict_color)
+-                    .to_string(),
+-            );
+-        }
+-
+-        if status.ignored > 0 {
+-            parts.push(
+-                format!("ignored {}", status.ignored)
+-                    .color(untracked_color)
+-                    .to_string(),
+-            );
+-        }
+-
+-        if parts.is_empty() {
+-            "clean working tree"
+-                .to_string()
+-                .color(untracked_color)
+-                .to_string()
+-        } else {
+-            parts.join("  ")
++    fn render_icon_prefix(&self, path: &Path, metadata: &EntryMetadata) -> String {
++        if !self.show_icons {
++            return String::new();
+         }
+-    }
+-
+-    fn format_branch_header(info: &GitInfo, theme: &theme::Theme) -> String {
+-        let branch_color = Self::get_theme_color(&theme.colors.executable);
+-        let upstream_color = Self::get_theme_color(&theme.colors.symlink);
+-        let hash_color = Self::get_theme_color(&theme.colors.symlink);
+-        let ahead_color = Self::get_theme_color(&ColorValue::Named("yellow".to_string()));
+-        let behind_color = Self::get_theme_color(&ColorValue::Named("red".to_string()));
+-
+-        let branch_label = if info.branch.is_empty() {
+-            "HEAD".to_string()
++        let icon = if metadata.is_dir && !path.exists() {
++            "\u{f07b}"
+         } else {
+-            info.branch.clone()
++            get_icon(path)
+         };
+-
+-        let mut header = format!(
+-            "{} {}",
+-            "⎇".color(branch_color),
+-            branch_label.color(branch_color).bold()
+-        );
+-
+-        if let Some(upstream) = info.upstream.as_ref() {
+-            header.push(' ');
+-            header.push_str(&format!("↥{}", upstream).color(upstream_color).to_string());
+-        }
+-
+-        if !info.head.is_empty() {
+-            header.push(' ');
+-            header.push_str(&format!("@{}", info.head).color(hash_color).to_string());
+-        }
+-
+-        if info.ahead > 0 {
+-            header.push(' ');
+-            header.push_str(&format!("↑{}", info.ahead).color(ahead_color).to_string());
+-        }
+-
+-        if info.behind > 0 {
+-            header.push(' ');
+-            header.push_str(&format!("↓{}", info.behind).color(behind_color).to_string());
+-        }
+-
+-        header
+-    }
+-
+-    fn render_row(columns: &[(String, usize)]) -> String {
+-        let mut row = String::new();
+-        for (index, (content, width)) in columns.iter().enumerate() {
+-            Self::append_aligned(&mut row, content, *width);
+-            if index < columns.len() - 1 {
+-                row.push_str("  ");
+-            }
+-        }
+-        row
+-    }
+-
+-    #[allow(clippy::too_many_arguments)]
+-    fn prepare_table(
+-        files: &[DecoratedEntry],
+-        plugin_manager: &mut PluginManager,
+-        workspace_root: &Path,
+-        repo_status: &RepoStatus,
+-        theme: &theme::Theme,
+-        hash_color: Color,
+-        time_color: Color,
+-        author_color: Color,
+-        subject_color: Color,
+-        subject_limit: usize,
+-        include_plugins: bool,
+-        show_icons: bool,
+-    ) -> PreparedTable {
+-        let mut rows: Vec<RowData> = Vec::with_capacity(files.len());
+-        let mut max_status_width: usize = 0;
+-        let mut max_name_width: usize = 0;
+-        let mut max_commit_width: usize = 0;
+-        let mut max_subject_width: usize = 0;
+-        let mut max_time_width: usize = 0;
+-        let mut max_author_width: usize = 0;
+-        let mut max_plugin_width: usize = 0;
+-
+-        for file in files {
+-            let path = Path::new(&file.path);
+-            let name = colorize_file_name(path);
+-            let name_with_icon = colorize_file_name_with_icon(
+-                path,
+-                format_with_icon(path, name.to_string(), show_icons),
+-            )
+-            .to_string();
+-            let name_with_icon = hyperlink::link_path(path, name_with_icon);
+-
+-            let name_width = Self::strip_ansi(&name_with_icon).width();
+-            max_name_width = max_name_width.max(name_width);
+-
+-            let relative_path = path.strip_prefix(workspace_root).unwrap_or(path);
+-            let relative_path_str = relative_path.to_string_lossy();
+-
+-            let file_status = repo_status.status_for(relative_path_str.as_ref());
+-            let status_display = GitFormatter::format_file_status(&file_status, theme);
+-            let status_width = Self::strip_ansi(&status_display).width();
+-            max_status_width = max_status_width.max(status_width);
+-
+-            let commit_info = GitFormatter::get_last_commit_info(workspace_root, relative_path)
+-                .unwrap_or_default();
+-            let hash = commit_info.hash;
+-            let subject_text = commit_info.subject;
+-            let time_text = commit_info.time;
+-            let author_text = commit_info.author;
+-
+-            let commit_display = if hash == "-" {
+-                "-".to_string()
+-            } else {
+-                format!("@{}", hash).color(hash_color).to_string()
+-            };
+-            let commit_width = Self::strip_ansi(&commit_display).width();
+-            max_commit_width = max_commit_width.max(commit_width);
+-
+-            let subject_truncated = GitFormatter::truncate_text(&subject_text, subject_limit);
+-            let subject_display = subject_truncated.color(subject_color).to_string();
+-            let subject_width = Self::strip_ansi(&subject_display).width();
+-            max_subject_width = max_subject_width.max(subject_width);
+-
+-            let time_display = time_text.color(time_color).to_string();
+-            let time_width = Self::strip_ansi(&time_display).width();
+-            max_time_width = max_time_width.max(time_width);
+-
+-            let author_display = if author_text == "-" {
+-                "-".to_string()
+-            } else {
+-                author_text.color(author_color).to_string()
+-            };
+-            let author_width = Self::strip_ansi(&author_display).width();
+-            max_author_width = max_author_width.max(author_width);
+-
+-            let plugin_fields = if include_plugins {
+-                plugin_manager.format_fields(file, "git").join(" ")
++        if is_no_color() {
++            format!("{} ", icon)
++        } else {
++            let t = color::get_theme();
++            let styled = if metadata.is_dir || path.is_dir() {
++                let c = theme::get_file_color(path)
++                    .unwrap_or_else(|| theme::color_value_to_color(&t.colors.directory));
++                icon.color(c).bold().to_string()
++            } else if metadata.is_symlink || path.is_symlink() {
++                icon.color(theme::color_value_to_color(&t.colors.symlink))
++                    .to_string()
++            } else if metadata.permissions & 0o111 != 0 {
++                icon.color(theme::color_value_to_color(&t.colors.executable))
++                    .bold()
++                    .to_string()
++            } else if let Some(c) = theme::get_file_color(path) {
++                icon.color(c).to_string()
+             } else {
+-                String::new()
++                icon.color(theme::color_value_to_color(&t.colors.file))
++                    .to_string()
+             };
+-
+-            if include_plugins && !plugin_fields.is_empty() {
+-                let plugin_width = Self::strip_ansi(&plugin_fields).width();
+-                max_plugin_width = max_plugin_width.max(plugin_width);
+-            }
+-
+-            rows.push(RowData {
+-                status: status_display,
+-                name: name_with_icon,
+-                commit: commit_display,
+-                subject: subject_display,
+-                time: time_display,
+-                author: author_display,
+-                plugins: plugin_fields,
+-            });
+-        }
+-
+-        PreparedTable {
+-            rows,
+-            max_status_width,
+-            max_name_width,
+-            max_commit_width,
+-            max_subject_width,
+-            max_time_width,
+-            max_author_width,
+-            max_plugin_width,
+-        }
+-    }
+-
+-    fn get_repo_status(workspace_root: &Path) -> RepoStatus {
+-        let mut repo_status = RepoStatus::default();
+-
+-        if let Ok(output) = Command::new("git")
+-            .args(["status", "--porcelain=v2", "--untracked-files=all"])
+-            .current_dir(workspace_root)
+-            .output()
+-        {
+-            if output.status.success() {
+-                for line in String::from_utf8_lossy(&output.stdout).lines() {
+-                    if line.is_empty() || line.starts_with('#') {
+-                        continue;
+-                    }
+-
+-                    let parts: Vec<&str> = line.split_whitespace().collect();
+-                    if parts.is_empty() {
+-                        continue;
+-                    }
+-
+-                    match parts[0] {
+-                        "1" | "2" if parts.len() >= 9 => {
+-                            let xy = parts[1];
+-                            let path_index = if parts[0] == "2" && parts.len() >= 10 {
+-                                parts.len().saturating_sub(2)
+-                            } else {
+-                                parts.len().saturating_sub(1)
+-                            };
+-
+-                            if let Some(path) = parts.get(path_index) {
+-                                let status = FileGitStatus::from_raw(xy);
+-                                repo_status.record(path, status);
+-                            }
+-                        }
+-                        "u" if parts.len() >= 10 => {
+-                            let xy = parts[1];
+-                            if let Some(path) = parts.last() {
+-                                let status = FileGitStatus::from_raw(xy);
+-                                repo_status.record(path, status);
+-                            }
+-                        }
+-                        "?" if parts.len() >= 2 => {
+-                            let path = parts[1];
+-                            let status = FileGitStatus::from_raw("??");
+-                            repo_status.record(path, status);
+-                        }
+-                        "!" if parts.len() >= 2 => {
+-                            let path = parts[1];
+-                            let status = FileGitStatus::from_raw("!!");
+-                            repo_status.record(path, status);
+-                        }
+-                        _ => {}
+-                    }
+-                }
+-            }
+-        }
+-
+-        if let Ok(output) = Command::new("git")
+-            .args(["ls-files"])
+-            .current_dir(workspace_root)
+-            .output()
+-        {
+-            if output.status.success() {
+-                for line in String::from_utf8_lossy(&output.stdout).lines() {
+-                    repo_status
+-                        .entries
+-                        .entry(line.to_string())
+-                        .or_insert_with(FileGitStatus::clean);
+-                }
+-            }
+-        }
+-
+-        repo_status
+-    }
+-
+-    fn get_last_commit_info(path: &Path, file_path: &Path) -> Option<CommitInfo> {
+-        let output = Command::new("git")
+-            .args([
+-                "log",
+-                "-1",
+-                "--format=%h|%s|%cr|%an",
+-                "--",
+-                file_path.to_str()?,
+-            ])
+-            .current_dir(path)
+-            .output()
+-            .ok()?;
+-
+-        if !output.status.success() {
+-            return None;
+-        }
+-
+-        let log = String::from_utf8_lossy(&output.stdout);
+-        let parts: Vec<&str> = log.trim().splitn(4, '|').collect();
+-        if parts.len() >= 4 {
+-            Some(CommitInfo {
+-                hash: parts[0].to_string(),
+-                subject: parts[1].to_string(),
+-                time: parts[2].to_string(),
+-                author: parts[3].to_string(),
+-            })
+-        } else {
+-            None
++            format!("{} ", styled)
+         }
+     }
+ }
+@@ -695,188 +81,99 @@ impl FileFormatter for GitFormatter {
+         }
+         plugin_manager.prepare_format_fields(files, "git");
+ 
+-        let theme = color::get_theme();
+-        let hash_color = Self::get_theme_color(&theme.colors.symlink);
+-        let time_color = Self::get_theme_color(&theme.colors.date);
+-        let author_color = Self::get_theme_color(&theme.colors.user);
+-        let subject_color = Self::get_theme_color(&theme.colors.file);
+-        let separator_color = Self::get_theme_color(&theme.colors.permission_none);
+-
+-        let workspace_root = Path::new(&files[0].path)
+-            .ancestors()
+-            .find(|p| p.join(".git").exists())
+-            .unwrap_or(Path::new("."));
+-
+-        let git_info = match GitFormatter::get_git_info(workspace_root) {
+-            Some(info) => info,
+-            None => return Ok("Not a git repository".red().to_string()),
++        #[cfg(test)]
++        let loaded_map = if self.git_map_override.is_some() {
++            None
++        } else {
++            GitStatusMap::load_for_entries(files)
+         };
+-
+-        let repo_status = GitFormatter::get_repo_status(workspace_root);
+-
+-        let branch_header = GitFormatter::format_branch_header(&git_info, theme);
+-        let summary_line = GitFormatter::format_summary(&repo_status, theme);
+-        let branch_width = Self::strip_ansi(&branch_header).width();
+-        let summary_width = Self::strip_ansi(&summary_line).width();
+-
+-        let mut subject_limit = SUBJECT_MAX_LENGTH;
+-        let mut include_plugins = true;
+-        let term_width = terminal_size()
+-            .map(|(Width(w), _)| w as usize)
+-            .unwrap_or(120);
+-
+-        let (prepared_rows, header_columns, separator_len, include_plugins_final) = loop {
+-            let prepared = GitFormatter::prepare_table(
+-                files,
+-                plugin_manager,
+-                workspace_root,
+-                &repo_status,
+-                theme,
+-                hash_color,
+-                time_color,
+-                author_color,
+-                subject_color,
+-                subject_limit,
+-                include_plugins,
+-                self.show_icons,
+-            );
+-
+-            let status_header = "Status".bold().to_string();
+-            let name_header = "Name".bold().to_string();
+-            let commit_header = "Commit".bold().to_string();
+-            let subject_header = "Subject".bold().to_string();
+-            let time_header = "Time".bold().to_string();
+-            let author_header = "Author".bold().to_string();
+-            let plugin_header = "Plugins".bold().to_string();
+-
+-            let status_width = prepared
+-                .max_status_width
+-                .max(Self::strip_ansi(&status_header).width());
+-            let name_width = prepared
+-                .max_name_width
+-                .max(Self::strip_ansi(&name_header).width());
+-            let commit_width = prepared
+-                .max_commit_width
+-                .max(Self::strip_ansi(&commit_header).width());
+-            let subject_width = prepared
+-                .max_subject_width
+-                .max(Self::strip_ansi(&subject_header).width());
+-            let time_width = prepared
+-                .max_time_width
+-                .max(Self::strip_ansi(&time_header).width());
+-            let author_width = prepared
+-                .max_author_width
+-                .max(Self::strip_ansi(&author_header).width());
+-
+-            let include_plugins_effective = include_plugins && prepared.max_plugin_width > 0;
+-            let plugin_width = if include_plugins_effective {
+-                prepared
+-                    .max_plugin_width
+-                    .max(Self::strip_ansi(&plugin_header).width())
+-            } else {
+-                0
+-            };
+-
+-            let mut columns = vec![
+-                (status_header, status_width),
+-                (name_header, name_width),
+-                (commit_header, commit_width),
+-                (subject_header, subject_width),
+-                (time_header, time_width),
+-                (author_header, author_width),
+-            ];
+-
+-            if include_plugins_effective {
+-                columns.push((plugin_header, plugin_width));
+-            }
+-
+-            let table_width = columns.iter().map(|(_, width)| *width).sum::<usize>()
+-                + columns.len().saturating_sub(1) * 2;
+-
+-            let current_separator_len = table_width.max(branch_width).max(summary_width).max(40);
+-
+-            let fits = term_width == 0 || table_width <= term_width;
+-            let subject_at_min = subject_limit <= SUBJECT_MIN_LENGTH;
+-
+-            if fits || (subject_at_min && !include_plugins_effective) {
+-                break (
+-                    prepared.rows,
+-                    columns,
+-                    current_separator_len,
+-                    include_plugins_effective,
+-                );
+-            }
+-
+-            if table_width > term_width && !subject_at_min {
+-                let overflow = table_width - term_width;
+-                let allowed_reduction = subject_limit - SUBJECT_MIN_LENGTH;
+-                let reduce_by = overflow.min(allowed_reduction);
+-                if reduce_by > 0 {
+-                    subject_limit -= reduce_by;
+-                    continue;
++        #[cfg(not(test))]
++        let loaded_map = GitStatusMap::load_for_entries(files);
++
++        #[cfg(test)]
++        let git_map: Option<&GitStatusMap> = self.git_map_override.as_ref().or(loaded_map.as_ref());
++        #[cfg(not(test))]
++        let git_map: Option<&GitStatusMap> = loaded_map.as_ref();
++
++        let mut lines = Vec::with_capacity(files.len());
++        for entry in files {
++            let path = Path::new(&entry.path);
++            let metadata = entry.metadata.as_ref().cloned().unwrap_or_default();
++
++            let git_prefix = match git_map {
++                Some(map) => {
++                    let xy = map.status_for(path, metadata.is_dir);
++                    format!("{} ", xy.format_colored())
+                 }
++                None => String::new(),
++            };
++            let icon_prefix = self.render_icon_prefix(path, &metadata);
++            let colored_name = colorize_file_name(path).to_string();
++            let linked_name = hyperlink::link_path(path, colored_name);
++            let plugin_fields = plugin_manager.format_fields(entry, "git").join(" ");
++
++            let mut line = format!("{}{}{}", git_prefix, icon_prefix, linked_name);
++            if !plugin_fields.is_empty() {
++                line.push(' ');
++                line.push_str(&plugin_fields);
+             }
++            lines.push(line);
++        }
+ 
+-            if include_plugins_effective {
+-                include_plugins = false;
+-                continue;
+-            }
+-
+-            break (
+-                prepared.rows,
+-                columns,
+-                current_separator_len,
+-                include_plugins_effective,
+-            );
+-        };
+-
+-        let separator_line = "─".repeat(separator_len).color(separator_color).to_string();
+-        let header_row = GitFormatter::render_row(&header_columns);
+-
+-        let mut output = String::new();
+-        output.push('\n');
+-        output.push_str(&branch_header);
+-        output.push('\n');
+-        output.push_str(&summary_line);
+-        output.push('\n');
+-        output.push_str(&separator_line);
+-        output.push('\n');
+-        output.push_str(&header_row);
+-        output.push('\n');
+-        output.push_str(&separator_line);
+-        output.push('\n');
+-
+-        let mut width_iter = header_columns.iter().map(|(_, width)| *width);
+-        let status_width = width_iter.next().unwrap_or(0);
+-        let name_width = width_iter.next().unwrap_or(0);
+-        let commit_width = width_iter.next().unwrap_or(0);
+-        let subject_width = width_iter.next().unwrap_or(0);
+-        let time_width = width_iter.next().unwrap_or(0);
+-        let author_width = width_iter.next().unwrap_or(0);
+-        let plugin_width = if include_plugins_final {
+-            width_iter.next().unwrap_or(0)
+-        } else {
+-            0
+-        };
+-
+-        for row in prepared_rows {
+-            let mut columns = vec![
+-                (row.status, status_width),
+-                (row.name, name_width),
+-                (row.commit, commit_width),
+-                (row.subject, subject_width),
+-                (row.time, time_width),
+-                (row.author, author_width),
+-            ];
++        Ok(lines.join("\n"))
++    }
++}
+ 
+-            if include_plugins_final {
+-                columns.push((row.plugins, plugin_width));
+-            }
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::config::Config;
++    use crate::utils::git_status::GitXy;
++
++    #[test]
++    fn git_formatter_places_xy_before_icon_without_repo_summary() {
++        theme::set_no_color(true);
++        let dir = tempfile::tempdir().unwrap();
++        let file_a = dir.path().join("Cargo.toml");
++        let file_b = dir.path().join("README.md");
++        std::fs::write(&file_a, "[package]\n").unwrap();
++        std::fs::write(&file_b, "# Hi\n").unwrap();
++
++        let entries = vec![
++            DecoratedEntry {
++                path: file_a.to_string_lossy().into_owned(),
++                metadata: Some(EntryMetadata {
++                    is_file: true,
++                    permissions: 0o100644,
++                    ..EntryMetadata::default()
++                }),
++                ..Default::default()
++            },
++            DecoratedEntry {
++                path: file_b.to_string_lossy().into_owned(),
++                metadata: Some(EntryMetadata {
++                    is_file: true,
++                    permissions: 0o100644,
++                    ..EntryMetadata::default()
++                }),
++                ..Default::default()
++            },
++        ];
++
++        let canon = std::fs::canonicalize(dir.path()).unwrap();
++        let map = GitStatusMap::from_test_entries(
++            canon,
++            &[("Cargo.toml", GitXy { x: 'M', y: 'M' })],
++        );
+ 
+-            output.push_str(&GitFormatter::render_row(&columns));
+-            output.push('\n');
+-        }
++        let formatter = GitFormatter::new(true).with_git_map(map);
++        let mut pm = PluginManager::new(Config::default());
++        let output = formatter.format_files(&entries, &mut pm, None).unwrap();
++        let lines: Vec<&str> = output.lines().collect();
+ 
+-        Ok(output)
++        // Exactly one line per entry: no branch header or repository summary.
++        assert_eq!(lines.len(), 2, "output:\n{}", output);
++        assert_eq!(lines[0], "MM \u{e7a8} Cargo.toml");
++        assert_eq!(lines[1], "-- \u{f48a} README.md");
+     }
+ }
+diff --git a/lla/src/formatter/long.rs b/lla/src/formatter/long.rs
+index 3b1a499..a2e6206 100644
+--- a/lla/src/formatter/long.rs
++++ b/lla/src/formatter/long.rs
+@@ -3,15 +3,18 @@ use super::FileFormatter;
+ use crate::config::DEFAULT_LONG_DATE_FORMAT;
+ use crate::error::Result;
+ use crate::plugin::PluginManager;
++use crate::theme::{self, is_no_color};
+ use crate::utils::color::*;
+-use crate::utils::icons::format_with_icon;
++use crate::utils::git_status::GitStatusMap;
++use crate::utils::icons::get_icon;
++use crate::utils::text_wrap::{resolve_terminal_width, visible_width, wrap_ansi_text};
+ use crate::utils::{fs_metadata, hyperlink};
+ use chrono::format::{Item, StrftimeItems};
+ use chrono::{DateTime, Local};
++use colored::Colorize;
+ use lla_plugin_interface::proto::{DecoratedEntry, EntryMetadata};
+ #[cfg(unix)]
+ use once_cell::sync::Lazy;
+-use unicode_width::UnicodeWidthStr;
+ 
+ #[cfg(unix)]
+ use std::collections::HashMap;
+@@ -27,19 +30,32 @@ static USER_CACHE: Lazy<Mutex<HashMap<u32, String>>> = Lazy::new(|| Mutex::new(H
+ #[cfg(unix)]
+ static GROUP_CACHE: Lazy<Mutex<HashMap<u32, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+ 
++const MIN_FILENAME_WRAP_WIDTH: usize = 4;
++
+ pub struct LongFormatter {
+     pub show_icons: bool,
++    pub show_git: bool,
+     pub permission_format: String,
+     pub hide_group: bool,
+     pub relative_dates: bool,
+     date_format_items: Vec<Item<'static>>,
+     columns: Vec<ColumnKey>,
+     has_plugins_column: bool,
++    width_override: Option<usize>,
++    #[cfg(test)]
++    git_map_override: Option<GitStatusMap>,
++}
++
++struct RenderedNameParts {
++    prefix: String,
++    prefix_width: usize,
++    body: String,
+ }
+ 
+ impl LongFormatter {
+     pub fn new(
+         show_icons: bool,
++        show_git: bool,
+         permission_format: String,
+         hide_group: bool,
+         relative_dates: bool,
+@@ -61,14 +77,31 @@ impl LongFormatter {
+ 
+         Self {
+             show_icons,
++            show_git,
+             permission_format,
+             hide_group,
+             relative_dates,
+             date_format_items,
+             columns: final_columns,
+             has_plugins_column,
++            width_override: None,
++            #[cfg(test)]
++            git_map_override: None,
+         }
+     }
++
++    #[cfg(test)]
++    pub fn with_width(mut self, width: usize) -> Self {
++        self.width_override = Some(width);
++        self
++    }
++
++    #[cfg(test)]
++    pub fn with_git_map(mut self, map: GitStatusMap) -> Self {
++        self.show_git = true;
++        self.git_map_override = Some(map);
++        self
++    }
+ }
+ 
+ impl FileFormatter for LongFormatter {
+@@ -83,39 +116,122 @@ impl FileFormatter for LongFormatter {
+         }
+         plugin_manager.prepare_format_fields(files, "long");
+ 
++        let max_width = resolve_terminal_width(self.width_override);
++
++        let loaded_git_map = if self.show_git {
++            #[cfg(test)]
++            let override_used = self.git_map_override.is_some();
++            #[cfg(not(test))]
++            let override_used = false;
++            if override_used {
++                None
++            } else {
++                GitStatusMap::load_for_entries(files)
++            }
++        } else {
++            None
++        };
++
++        #[cfg(test)]
++        let git_map: Option<&GitStatusMap> = self
++            .git_map_override
++            .as_ref()
++            .or(loaded_git_map.as_ref());
++        #[cfg(not(test))]
++        let git_map: Option<&GitStatusMap> = loaded_git_map.as_ref();
++
++        let last_is_name = matches!(self.columns.last(), Some(ColumnKey::Name));
+         let mut widths = vec![0usize; self.columns.len()];
+-        let mut rendered_rows: Vec<Vec<String>> = Vec::with_capacity(files.len());
++        let mut rendered_rows: Vec<(Vec<String>, Option<RenderedNameParts>)> =
++            Vec::with_capacity(files.len());
+ 
+         for entry in files {
+             let metadata = entry.metadata.as_ref().cloned().unwrap_or_default();
+             let plugin_text = plugin_manager.format_fields(entry, "long").join(" ");
+             let mut row = Vec::with_capacity(self.columns.len());
++            let mut name_parts: Option<RenderedNameParts> = None;
++
+             for (idx, column) in self.columns.iter().enumerate() {
+-                let value = self.render_column(entry, &metadata, column, &plugin_text);
+-                let width = visible_width(&value);
+-                if width > widths[idx] {
+-                    widths[idx] = width;
++                if matches!(column, ColumnKey::Name) {
++                    let parts = self.render_name_parts(entry, &metadata, &plugin_text, git_map);
++                    let combined = format!("{}{}", parts.prefix, parts.body);
++                    let width = visible_width(&combined);
++                    if width > widths[idx] {
++                        widths[idx] = width;
++                    }
++                    if last_is_name && idx + 1 == self.columns.len() {
++                        name_parts = Some(parts);
++                    }
++                    row.push(combined);
++                } else {
++                    let value = self.render_column(entry, &metadata, column, &plugin_text);
++                    let width = visible_width(&value);
++                    if width > widths[idx] {
++                        widths[idx] = width;
++                    }
++                    row.push(value);
+                 }
+-                row.push(value);
+             }
+-            rendered_rows.push(row);
++            rendered_rows.push((row, name_parts));
+         }
+ 
+         let mut output = String::new();
+-        for row in rendered_rows {
+-            let mut segments = Vec::with_capacity(row.len());
+-            for (idx, value) in row.into_iter().enumerate() {
+-                let segment = if self.columns[idx].align_right() {
+-                    pad_left(&value, widths[idx])
++        for (row, name_parts) in rendered_rows {
++            if let (true, Some(parts)) = (last_is_name, name_parts) {
++                let mut prefix_segments = Vec::with_capacity(row.len().saturating_sub(1));
++                for (idx, value) in row.into_iter().take(self.columns.len() - 1).enumerate() {
++                    let segment = if self.columns[idx].align_right() {
++                        pad_left(&value, widths[idx])
++                    } else {
++                        pad_right(&value, widths[idx])
++                    };
++                    prefix_segments.push(segment);
++                }
++                let leading_columns = if prefix_segments.is_empty() {
++                    String::new()
+                 } else {
+-                    pad_right(&value, widths[idx])
++                    format!("{} ", prefix_segments.join(" "))
+                 };
+-                segments.push(segment);
+-            }
+-            if !segments.is_empty() {
+-                output.push_str(segments.join(" ").trim_end());
++                let filename_start_col = visible_width(&leading_columns) + parts.prefix_width;
++
++                let should_wrap = max_width
++                    .filter(|&w| w >= filename_start_col + MIN_FILENAME_WRAP_WIDTH)
++                    .map(|w| w - filename_start_col)
++                    .filter(|&avail| visible_width(&parts.body) > avail);
++
++                if let Some(avail) = should_wrap {
++                    let wrapped = wrap_ansi_text(&parts.body, avail);
++                    let indent = " ".repeat(filename_start_col);
++                    for (line_idx, chunk) in wrapped.into_iter().enumerate() {
++                        if line_idx == 0 {
++                            let first = format!("{}{}{}", leading_columns, parts.prefix, chunk);
++                            output.push_str(first.trim_end());
++                        } else {
++                            let cont = format!("{}{}", indent, chunk);
++                            output.push_str(cont.trim_end());
++                        }
++                        output.push('\n');
++                    }
++                } else {
++                    let line = format!("{}{}{}", leading_columns, parts.prefix, parts.body);
++                    output.push_str(line.trim_end());
++                    output.push('\n');
++                }
++            } else {
++                let mut segments = Vec::with_capacity(row.len());
++                for (idx, value) in row.into_iter().enumerate() {
++                    let segment = if self.columns[idx].align_right() {
++                        pad_left(&value, widths[idx])
++                    } else {
++                        pad_right(&value, widths[idx])
++                    };
++                    segments.push(segment);
++                }
++                if !segments.is_empty() {
++                    output.push_str(segments.join(" ").trim_end());
++                }
++                output.push('\n');
+             }
+-            output.push('\n');
+         }
+ 
+         if output.ends_with('\n') {
+@@ -162,7 +278,7 @@ impl LongFormatter {
+             ColumnKey::Xattrs => fs_metadata::format_xattrs(metadata),
+             ColumnKey::Context => fs_metadata::format_context(metadata),
+             ColumnKey::Mount => fs_metadata::format_mount(metadata),
+-            ColumnKey::Name => self.render_name(entry, metadata, plugin_text),
++            ColumnKey::Name => unreachable!("handled via render_name_parts"),
+             ColumnKey::Path => entry.path.clone(),
+             ColumnKey::Plugins => plugin_text.to_string(),
+             ColumnKey::CustomField(field) => entry
+@@ -173,27 +289,80 @@ impl LongFormatter {
+         }
+     }
+ 
+-    fn render_name(
++    fn render_icon_prefix(&self, path: &Path, metadata: &EntryMetadata) -> String {
++        if !self.show_icons {
++            return String::new();
++        }
++        let icon = if metadata.is_dir && !path.exists() {
++            "\u{f07b}"
++        } else {
++            get_icon(path)
++        };
++        if is_no_color() {
++            format!("{} ", icon)
++        } else {
++            let t = get_theme();
++            let styled = if metadata.is_dir || path.is_dir() {
++                let c = theme::get_file_color(path)
++                    .unwrap_or_else(|| theme::color_value_to_color(&t.colors.directory));
++                icon.color(c).bold().to_string()
++            } else if metadata.is_symlink || path.is_symlink() {
++                icon.color(theme::color_value_to_color(&t.colors.symlink))
++                    .to_string()
++            } else if metadata.permissions & 0o111 != 0 {
++                icon.color(theme::color_value_to_color(&t.colors.executable))
++                    .bold()
++                    .to_string()
++            } else if let Some(c) = theme::get_file_color(path) {
++                icon.color(c).to_string()
++            } else {
++                icon.color(theme::color_value_to_color(&t.colors.file))
++                    .to_string()
++            };
++            format!("{} ", styled)
++        }
++    }
++
++    fn render_name_parts(
+         &self,
+         entry: &DecoratedEntry,
+         metadata: &EntryMetadata,
+         plugin_text: &str,
+-    ) -> String {
++        git_map: Option<&GitStatusMap>,
++    ) -> RenderedNameParts {
+         let path = Path::new(&entry.path);
+-        let colored_name = colorize_file_name(path).to_string();
+-        let base_name = colorize_file_name_with_icon(
+-            path,
+-            format_with_icon(path, colored_name, self.show_icons),
+-        )
+-        .to_string();
++        let git_prefix = match git_map {
++            Some(map) => {
++                let xy = map.status_for(path, metadata.is_dir);
++                format!("{} ", xy.format_colored())
++            }
++            None => String::new(),
++        };
++        let icon_prefix = self.render_icon_prefix(path, metadata);
++        let prefix = format!("{}{}", git_prefix, icon_prefix);
++        let prefix_width = visible_width(&prefix);
++
++        let base_name = if is_no_color() && metadata.is_dir && !path.exists() {
++            let name = path
++                .file_name()
++                .and_then(|n| n.to_str())
++                .unwrap_or(&entry.path);
++            format!("{}/", name)
++        } else {
++            colorize_file_name(path).to_string()
++        };
+         let base_name = hyperlink::link_path(path, base_name);
+ 
+         let with_target =
+             if metadata.is_symlink && !entry.custom_fields.contains_key("hide_symlink_target") {
+                 if let Some(target) = entry.custom_fields.get("symlink_target") {
+                     if entry.custom_fields.contains_key("invalid_symlink") {
+-                        let broken_target = console::style(target).red().bold();
+-                        format!("{} -> {} (broken)", base_name, broken_target)
++                        if is_no_color() {
++                            format!("{} -> {} (broken)", base_name, target)
++                        } else {
++                            let broken_target = console::style(target).red().bold();
++                            format!("{} -> {} (broken)", base_name, broken_target)
++                        }
+                     } else {
+                         let target_path = Path::new(target);
+                         let resolved_target = if target_path.is_absolute() {
+@@ -208,8 +377,12 @@ impl LongFormatter {
+                         format!("{} -> {}", base_name, target_label)
+                     }
+                 } else if entry.custom_fields.contains_key("invalid_symlink") {
+-                    let broken_indicator = console::style("(broken link)").red().bold();
+-                    format!("{} -> {}", base_name, broken_indicator)
++                    if is_no_color() {
++                        format!("{} -> (broken link)", base_name)
++                    } else {
++                        let broken_indicator = console::style("(broken link)").red().bold();
++                        format!("{} -> {}", base_name, broken_indicator)
++                    }
+                 } else {
+                     base_name
+                 }
+@@ -217,10 +390,16 @@ impl LongFormatter {
+                 base_name
+             };
+ 
+-        if self.has_plugins_column || plugin_text.is_empty() {
++        let body = if self.has_plugins_column || plugin_text.is_empty() {
+             with_target
+         } else {
+             format!("{} {}", with_target, plugin_text)
++        };
++
++        RenderedNameParts {
++            prefix,
++            prefix_width,
++            body,
+         }
+     }
+ 
+@@ -259,6 +438,7 @@ fn compile_date_format(format: &str) -> Vec<Item<'static>> {
+ impl Default for LongFormatter {
+     fn default() -> Self {
+         Self::new(
++            false,
+             false,
+             "symbolic".to_string(),
+             false,
+@@ -317,12 +497,6 @@ fn lookup_group(_gid: u32) -> String {
+     "-".to_string()
+ }
+ 
+-fn visible_width(value: &str) -> usize {
+-    let stripped = strip_ansi_escapes::strip(value).unwrap_or_default();
+-    let plain = String::from_utf8_lossy(&stripped);
+-    plain.width()
+-}
+-
+ fn pad_left(value: &str, width: usize) -> String {
+     let visible = visible_width(value);
+     if visible >= width {
+@@ -344,6 +518,8 @@ fn pad_right(value: &str, width: usize) -> String {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::config::Config;
++    use crate::utils::git_status::GitXy;
+     use chrono::{DateTime, Local};
+ 
+     fn plain(value: &str) -> String {
+@@ -406,4 +582,101 @@ mod tests {
+ 
+         assert_eq!(formatter.format_timestamp(0), "-");
+     }
++
++    #[test]
++    fn long_mode_wraps_filename_with_hanging_indent_and_icon_on_line_one() {
++        theme::set_no_color(true);
++        let dir = tempfile::tempdir().unwrap();
++        let long_file = dir.path().join("super_long_rust_module_implementation.rs");
++        std::fs::write(&long_file, "fn main() {}\n").unwrap();
++
++        let entry = DecoratedEntry {
++            path: long_file.to_string_lossy().into_owned(),
++            metadata: Some(EntryMetadata {
++                size: 13,
++                modified: 1_700_000_000,
++                is_file: true,
++                permissions: 0o100644,
++                uid: 1000,
++                gid: 1000,
++                ..EntryMetadata::default()
++            }),
++            ..Default::default()
++        };
++
++        let canon = std::fs::canonicalize(dir.path()).unwrap();
++        let map = GitStatusMap::from_test_entries(
++            canon,
++            &[(
++                "super_long_rust_module_implementation.rs",
++                GitXy { x: '-', y: 'M' },
++            )],
++        );
++
++        let formatter = LongFormatter::new(
++            true,
++            true,
++            "symbolic".to_string(),
++            true,
++            false,
++            "%b %d %H:%M".to_string(),
++            vec![
++                ColumnKey::Permissions,
++                ColumnKey::Size,
++                ColumnKey::Modified,
++                ColumnKey::Name,
++            ],
++        )
++        .with_width(50)
++        .with_git_map(map);
++
++        let mut pm = PluginManager::new(Config::default());
++        let output = formatter.format_files(&[entry], &mut pm, None).unwrap();
++        let lines: Vec<&str> = output.lines().collect();
++
++        assert!(lines.len() >= 2, "expected wrapped output, got:\n{}", output);
++
++        // Git XY precedes the Rust Nerd Font icon on line 1, and only line 1 contains the icon.
++        let icon = '\u{e7a8}';
++        let line0 = lines[0];
++        let xy_pos = line0.find("-M ").expect("git XY prefix missing on line 1");
++        let icon_pos = line0.find(icon).expect("icon missing on line 1");
++        assert!(xy_pos < icon_pos, "Git XY must precede icon: {:?}", line0);
++
++        let name_start_byte = line0
++            .find("super_long")
++            .expect("filename start missing on line 1");
++        let expected_indent_cols = visible_width(&line0[..name_start_byte]);
++
++        for (i, line) in lines.iter().enumerate() {
++            assert!(
++                visible_width(line) <= 50,
++                "line {} exceeds 50 cols ({}): {:?}",
++                i,
++                visible_width(line),
++                line
++            );
++            if i > 0 {
++                assert!(
++                    !line.contains(icon),
++                    "continuation line {} must not repeat icon: {:?}",
++                    i,
++                    line
++                );
++                let leading_spaces = line.chars().take_while(|&c| c == ' ').count();
++                assert_eq!(
++                    leading_spaces, expected_indent_cols,
++                    "continuation line {} hanging indent mismatch: {:?}",
++                    i, line
++                );
++            }
++        }
++
++        // Reassembling wrapped filename chunks reproduces the exact original filename.
++        let mut reassembled = line0[name_start_byte..].to_string();
++        for cont in &lines[1..] {
++            reassembled.push_str(cont.trim_start());
++        }
++        assert_eq!(reassembled, "super_long_rust_module_implementation.rs");
++    }
+ }
+diff --git a/lla/src/formatter/mod.rs b/lla/src/formatter/mod.rs
+index 8c6c362..24ac113 100644
+--- a/lla/src/formatter/mod.rs
++++ b/lla/src/formatter/mod.rs
+@@ -25,6 +25,7 @@ mod sizemap;
+ mod table;
+ mod timeline;
+ mod tree;
++mod two_line;
+ 
+ pub use default::DefaultFormatter;
+ pub use fuzzy::FuzzyFormatter;
+@@ -36,3 +37,4 @@ pub use sizemap::SizeMapFormatter;
+ pub use table::TableFormatter;
+ pub use timeline::TimelineFormatter;
+ pub use tree::TreeFormatter;
++pub use two_line::TwoLineFormatter;
+diff --git a/lla/src/formatter/two_line.rs b/lla/src/formatter/two_line.rs
+new file mode 100644
+index 0000000..08dbf1f
+--- /dev/null
++++ b/lla/src/formatter/two_line.rs
+@@ -0,0 +1,479 @@
++use super::FileFormatter;
++use crate::config::DEFAULT_LONG_DATE_FORMAT;
++use crate::error::Result;
++use crate::plugin::PluginManager;
++use crate::theme::{self, is_no_color};
++use crate::utils::color::{
++    self, colorize_date_relative, colorize_date_text, colorize_file_name, colorize_permissions,
++    colorize_size, colorize_symlink_target,
++};
++use crate::utils::git_status::GitStatusMap;
++use crate::utils::hyperlink;
++use crate::utils::icons::get_icon;
++use crate::utils::text_wrap::{resolve_terminal_width, truncate_to_width, visible_width};
++use chrono::format::{Item, StrftimeItems};
++use chrono::{DateTime, Local};
++use colored::Colorize;
++use lla_plugin_interface::proto::{DecoratedEntry, EntryMetadata};
++use std::path::Path;
++use std::time::{Duration, SystemTime};
++
++/// Compact strict two-line formatter:
++///   Line 1: [Git XY ]<icon ><filename>[ -> <target>]
++///   Line 2: <indent><permissions>  <size>  <date>
++///
++/// Guarantees exactly two physical lines per entry, including in narrow terminals (e.g. 45 cols).
++pub struct TwoLineFormatter {
++    pub show_icons: bool,
++    pub show_git: bool,
++    pub permission_format: String,
++    pub relative_dates: bool,
++    date_format_items: Vec<Item<'static>>,
++    width_override: Option<usize>,
++    #[cfg(test)]
++    git_map_override: Option<GitStatusMap>,
++}
++
++impl TwoLineFormatter {
++    pub fn new(
++        show_icons: bool,
++        show_git: bool,
++        permission_format: String,
++        relative_dates: bool,
++        date_format: String,
++    ) -> Self {
++        Self {
++            show_icons,
++            show_git,
++            permission_format,
++            relative_dates,
++            date_format_items: compile_date_format(&date_format),
++            width_override: None,
++            #[cfg(test)]
++            git_map_override: None,
++        }
++    }
++
++    #[cfg(test)]
++    pub fn with_width(mut self, width: usize) -> Self {
++        self.width_override = Some(width);
++        self
++    }
++
++    #[cfg(test)]
++    pub fn with_git_map(mut self, map: GitStatusMap) -> Self {
++        self.show_git = true;
++        self.git_map_override = Some(map);
++        self
++    }
++
++    fn format_timestamp(&self, seconds: u64) -> String {
++        if seconds == 0 {
++            return "-".to_string();
++        }
++        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
++        if self.relative_dates {
++            colorize_date_relative(&time).to_string()
++        } else {
++            let datetime: DateTime<Local> = time.into();
++            let formatted = datetime
++                .format_with_items(self.date_format_items.iter())
++                .to_string();
++            colorize_date_text(formatted).to_string()
++        }
++    }
++
++    fn render_icon_prefix(&self, path: &Path, metadata: &EntryMetadata) -> String {
++        if !self.show_icons {
++            return String::new();
++        }
++        let icon = if metadata.is_dir && !path.exists() {
++            "\u{f07b}"
++        } else {
++            get_icon(path)
++        };
++        if is_no_color() {
++            format!("{} ", icon)
++        } else {
++            let styled_icon = style_for_path(path, metadata, icon);
++            format!("{} ", styled_icon)
++        }
++    }
++
++    fn render_name_body(&self, entry: &DecoratedEntry, metadata: &EntryMetadata) -> String {
++        let path = Path::new(&entry.path);
++        let base_name = if is_no_color() && metadata.is_dir && !path.exists() {
++            let name = path
++                .file_name()
++                .and_then(|n| n.to_str())
++                .unwrap_or(&entry.path);
++            format!("{}/", name)
++        } else {
++            colorize_file_name(path).to_string()
++        };
++        let base_name = hyperlink::link_path(path, base_name);
++
++        if metadata.is_symlink && !entry.custom_fields.contains_key("hide_symlink_target") {
++            if let Some(target) = entry.custom_fields.get("symlink_target") {
++                if entry.custom_fields.contains_key("invalid_symlink") {
++                    if is_no_color() {
++                        format!("{} -> {} (broken)", base_name, target)
++                    } else {
++                        let broken_target = console::style(target).red().bold();
++                        format!("{} -> {} (broken)", base_name, broken_target)
++                    }
++                } else {
++                    let target_path = Path::new(target);
++                    let resolved_target = if target_path.is_absolute() {
++                        target_path.to_path_buf()
++                    } else {
++                        path.parent()
++                            .unwrap_or_else(|| Path::new("."))
++                            .join(target_path)
++                    };
++                    let target_label = colorize_symlink_target(target_path).to_string();
++                    let target_label = hyperlink::link_path(&resolved_target, target_label);
++                    format!("{} -> {}", base_name, target_label)
++                }
++            } else if entry.custom_fields.contains_key("invalid_symlink") {
++                if is_no_color() {
++                    format!("{} -> (broken link)", base_name)
++                } else {
++                    let broken_indicator = console::style("(broken link)").red().bold();
++                    format!("{} -> {}", base_name, broken_indicator)
++                }
++            } else {
++                base_name
++            }
++        } else {
++            base_name
++        }
++    }
++
++    fn render_line2(
++        &self,
++        indent: &str,
++        perms: &str,
++        size: &str,
++        size_width: usize,
++        date: &str,
++        max_width: Option<usize>,
++    ) -> String {
++        let padded_size = pad_left(size, size_width);
++        let wide = format!("{}{}  {}  {}", indent, perms, padded_size, date);
++        let Some(limit) = max_width else {
++            return wide;
++        };
++        if visible_width(&wide) <= limit {
++            return wide;
++        }
++        let tight = format!("{}{} {} {}", indent, perms, padded_size, date);
++        if visible_width(&tight) <= limit {
++            return tight;
++        }
++        let compact = format!("{}{} {} {}", indent, perms, size, date);
++        if visible_width(&compact) <= limit {
++            return compact;
++        }
++        truncate_to_width(&compact, limit)
++    }
++}
++
++impl FileFormatter for TwoLineFormatter {
++    fn format_files(
++        &self,
++        files: &[DecoratedEntry],
++        plugin_manager: &mut PluginManager,
++        _depth: Option<usize>,
++    ) -> Result<String> {
++        if files.is_empty() {
++            return Ok(String::new());
++        }
++        plugin_manager.prepare_format_fields(files, "two-line");
++
++        let max_width = resolve_terminal_width(self.width_override);
++
++        let loaded_git_map = if self.show_git {
++            #[cfg(test)]
++            let override_used = self.git_map_override.is_some();
++            #[cfg(not(test))]
++            let override_used = false;
++            if override_used {
++                None
++            } else {
++                GitStatusMap::load_for_entries(files)
++            }
++        } else {
++            None
++        };
++
++        #[cfg(test)]
++        let git_map: Option<&GitStatusMap> = self
++            .git_map_override
++            .as_ref()
++            .or(loaded_git_map.as_ref());
++        #[cfg(not(test))]
++        let git_map: Option<&GitStatusMap> = loaded_git_map.as_ref();
++
++        let indent = if git_map.is_some() { "   " } else { "  " };
++
++        let mut prepared = Vec::with_capacity(files.len());
++        let mut max_size_width = 0usize;
++
++        for entry in files {
++            let metadata = entry.metadata.as_ref().cloned().unwrap_or_default();
++            let mut perms =
++                colorize_permissions(metadata.permissions, Some(&self.permission_format));
++            if metadata.has_acl {
++                perms.push('+');
++            }
++            let size = colorize_size(metadata.size).to_string();
++            max_size_width = max_size_width.max(visible_width(&size));
++            let date = self.format_timestamp(metadata.modified);
++            prepared.push((entry, metadata, perms, size, date));
++        }
++
++        let mut lines = Vec::with_capacity(files.len() * 2);
++        for (entry, metadata, perms, size, date) in prepared {
++            let path = Path::new(&entry.path);
++            let git_prefix = match git_map {
++                Some(map) => {
++                    let xy = map.status_for(path, metadata.is_dir);
++                    format!("{} ", xy.format_colored())
++                }
++                None => String::new(),
++            };
++            let icon_prefix = self.render_icon_prefix(path, &metadata);
++            let name_body = self.render_name_body(entry, &metadata);
++            let raw_line1 = format!("{}{}{}", git_prefix, icon_prefix, name_body);
++            let line1 = match max_width {
++                Some(limit) => truncate_to_width(&raw_line1, limit),
++                None => raw_line1,
++            };
++            let line2 = self.render_line2(indent, &perms, &size, max_size_width, &date, max_width);
++            lines.push(line1);
++            lines.push(line2);
++        }
++
++        Ok(lines.join("\n"))
++    }
++}
++
++fn compile_date_format(format: &str) -> Vec<Item<'static>> {
++    StrftimeItems::new(format)
++        .parse_to_owned()
++        .unwrap_or_else(|_| {
++            StrftimeItems::new(DEFAULT_LONG_DATE_FORMAT)
++                .parse_to_owned()
++                .expect("default date format must be valid")
++        })
++}
++
++fn pad_left(value: &str, width: usize) -> String {
++    let visible = visible_width(value);
++    if visible >= width {
++        value.to_string()
++    } else {
++        format!("{}{}", " ".repeat(width - visible), value)
++    }
++}
++
++fn style_for_path(path: &Path, metadata: &EntryMetadata, text: &str) -> String {
++    let t = color::get_theme();
++    if metadata.is_dir || path.is_dir() {
++        let c = theme::get_file_color(path)
++            .unwrap_or_else(|| theme::color_value_to_color(&t.colors.directory));
++        text.color(c).bold().to_string()
++    } else if metadata.is_symlink || path.is_symlink() {
++        let c = theme::color_value_to_color(&t.colors.symlink);
++        text.color(c).to_string()
++    } else if metadata.permissions & 0o111 != 0 {
++        let c = theme::color_value_to_color(&t.colors.executable);
++        text.color(c).bold().to_string()
++    } else if let Some(c) = theme::get_file_color(path) {
++        text.color(c).to_string()
++    } else {
++        let c = theme::color_value_to_color(&t.colors.file);
++        text.color(c).to_string()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::config::Config;
++    use crate::utils::git_status::GitXy;
++
++    fn make_entry(path: &Path, is_dir: bool, size: u64, perms: u32, modified: u64) -> DecoratedEntry {
++        DecoratedEntry {
++            path: path.to_string_lossy().into_owned(),
++            metadata: Some(EntryMetadata {
++                size,
++                modified,
++                accessed: modified,
++                created: modified,
++                is_dir,
++                is_file: !is_dir,
++                is_symlink: false,
++                permissions: perms,
++                uid: 1000,
++                gid: 1000,
++                ..EntryMetadata::default()
++            }),
++            custom_fields: Default::default(),
++            typed_fields: Default::default(),
++        }
++    }
++
++    #[test]
++    fn strict_two_lines_per_entry_in_45_columns_with_git() {
++        theme::set_no_color(true);
++        let dir = tempfile::tempdir().unwrap();
++        let long_name = "extremely_long_configuration_and_deployment_manifest_file.toml";
++        let f1 = dir.path().join(long_name);
++        let f2 = dir.path().join("src");
++        std::fs::write(&f1, "hello").unwrap();
++        std::fs::create_dir(&f2).unwrap();
++
++        let entries = vec![
++            make_entry(&f2, true, 4096, 0o040755, 1_700_000_000),
++            make_entry(&f1, false, 1536, 0o100644, 1_700_000_000),
++        ];
++
++        let canon = std::fs::canonicalize(dir.path()).unwrap();
++        let git_map = GitStatusMap::from_test_entries(
++            canon,
++            &[
++                ("src/main.rs", GitXy { x: '-', y: 'M' }),
++                (long_name, GitXy { x: 'A', y: '-' }),
++            ],
++        );
++
++        let formatter = TwoLineFormatter::new(
++            true,
++            true,
++            "symbolic".to_string(),
++            false,
++            "%Y-%m-%d %H:%M".to_string(),
++        )
++        .with_width(45)
++        .with_git_map(git_map);
++
++        let mut pm = PluginManager::new(Config::default());
++        let output = formatter.format_files(&entries, &mut pm, None).unwrap();
++        let lines: Vec<&str> = output.lines().collect();
++
++        // Exactly 2 physical lines per entry (2 entries -> 4 lines).
++        assert_eq!(lines.len(), 4, "output was:\n{}", output);
++
++        // Every single line fits within 45 display columns.
++        for (idx, line) in lines.iter().enumerate() {
++            assert!(
++                visible_width(line) <= 45,
++                "line {} exceeded 45 cols ({}): {}",
++                idx,
++                visible_width(line),
++                line
++            );
++        }
++
++        // Entry 1: directory rolled-up status "-M" before icon and name.
++        assert!(lines[0].starts_with("-M \u{f121} src/"), "line 0: {:?}", lines[0]);
++        assert!(lines[1].starts_with("   drwxr-xr-x"), "line 1: {:?}", lines[1]);
++
++        // Entry 2: staged status "A-" before icon, long filename truncated cleanly to 45 cols.
++        assert!(lines[2].starts_with("A- \u{e60b} extremely_long"), "line 2: {:?}", lines[2]);
++        assert!(lines[2].ends_with('…'), "line 2 should end with ellipsis: {:?}", lines[2]);
++        assert!(lines[3].starts_with("   -rw-r--r--"), "line 3: {:?}", lines[3]);
++    }
++
++    #[test]
++    fn two_line_without_git_uses_two_space_indent_and_no_xy_prefix() {
++        theme::set_no_color(true);
++        let dir = tempfile::tempdir().unwrap();
++        let f1 = dir.path().join("notes.txt");
++        std::fs::write(&f1, "abc").unwrap();
++
++        let entries = vec![make_entry(&f1, false, 3, 0o100644, 1_700_000_000)];
++        let formatter = TwoLineFormatter::new(
++            true,
++            false,
++            "symbolic".to_string(),
++            false,
++            "%b %d %H:%M".to_string(),
++        )
++        .with_width(45);
++
++        let mut pm = PluginManager::new(Config::default());
++        let output = formatter.format_files(&entries, &mut pm, None).unwrap();
++        let lines: Vec<&str> = output.lines().collect();
++
++        assert_eq!(lines.len(), 2);
++        assert_eq!(lines[0], "\u{f0f6} notes.txt");
++        assert!(lines[1].starts_with("  -rw-r--r--  3B  "), "line 1: {:?}", lines[1]);
++        assert!(visible_width(lines[1]) <= 45);
++    }
++
++    #[test]
++    fn golden_two_line_output_exact_snapshot() {
++        theme::set_no_color(true);
++        let dir = tempfile::tempdir().unwrap();
++        let subdir = dir.path().join("docs");
++        let main_rs = dir.path().join("main.rs");
++        let very_long = dir
++            .path()
++            .join("a_very_long_filename_that_must_truncate_at_forty_five_columns.txt");
++        std::fs::create_dir(&subdir).unwrap();
++        std::fs::write(&main_rs, "fn main() {}\n").unwrap();
++        std::fs::write(&very_long, "x").unwrap();
++
++        let ts = 1_700_000_000u64;
++        let date_str: String = {
++            let dt: DateTime<Local> = (SystemTime::UNIX_EPOCH + Duration::from_secs(ts)).into();
++            dt.format("%b %d %H:%M").to_string()
++        };
++
++        let entries = vec![
++            make_entry(&subdir, true, 4096, 0o040755, ts),
++            make_entry(&main_rs, false, 2048, 0o100644, ts),
++            make_entry(&very_long, false, 1, 0o100644, ts),
++        ];
++
++        let canon = std::fs::canonicalize(dir.path()).unwrap();
++        let git_map = GitStatusMap::from_test_entries(
++            canon,
++            &[
++                ("main.rs", GitXy { x: '-', y: 'M' }),
++                (
++                    "a_very_long_filename_that_must_truncate_at_forty_five_columns.txt",
++                    GitXy::UNTRACKED,
++                ),
++            ],
++        );
++
++        let formatter = TwoLineFormatter::new(
++            true,
++            true,
++            "symbolic".to_string(),
++            false,
++            "%b %d %H:%M".to_string(),
++        )
++        .with_width(45)
++        .with_git_map(git_map);
++
++        let mut pm = PluginManager::new(Config::default());
++        let actual = formatter.format_files(&entries, &mut pm, None).unwrap();
++
++        let expected = [
++            "-- \u{f02d} docs/".to_string(),
++            format!("   drwxr-xr-x  4.0K  {}", date_str),
++            "-M \u{e7a8} main.rs".to_string(),
++            format!("   -rw-r--r--  2.0K  {}", date_str),
++            "?? \u{f0f6} a_very_long_filename_that_must_truncate…".to_string(),
++            format!("   -rw-r--r--    1B  {}", date_str),
++        ]
++        .join("\n");
++
++        assert_eq!(actual, expected);
++    }
++}
+diff --git a/lla/src/main.rs b/lla/src/main.rs
+index b1d3bb7..ed950f3 100644
+--- a/lla/src/main.rs
++++ b/lla/src/main.rs
+@@ -35,7 +35,9 @@ fn run() -> Result<()> {
+     set_theme(config.get_theme());
+ 
+     let args = Args::parse(&config)?;
+-    theme::set_no_color(args.no_color);
++    let env_no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
++        || std::env::var("TERM").is_ok_and(|t| t == "dumb");
++    theme::set_no_color(args.no_color || env_no_color);
+ 
+     if let Some(Command::Clean) = args.command {
+         if !DYNAMIC_PLUGINS_AVAILABLE {
+diff --git a/lla/src/utils/git_status.rs b/lla/src/utils/git_status.rs
+new file mode 100644
+index 0000000..2dfa1dc
+--- /dev/null
++++ b/lla/src/utils/git_status.rs
+@@ -0,0 +1,453 @@
++use crate::theme::{self, is_no_color};
++use crate::utils::color;
++use colored::{Color, Colorize};
++use gix::bstr::BString;
++use gix::diff::index::Change as TreeIndexChange;
++use gix::dir::entry::Status as DirEntryStatus;
++use gix::status::index_worktree::Item as IndexWorktreeItem;
++use gix::status::plumbing::index_as_worktree::{Change as WorktreeChange, EntryStatus};
++use gix::status::Item as StatusItem;
++use lla_plugin_interface::proto::DecoratedEntry;
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++
++/// Compact two-character Git XY status (X = index/staged, Y = worktree).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct GitXy {
++    pub x: char,
++    pub y: char,
++}
++
++impl GitXy {
++    pub const CLEAN: Self = Self { x: '-', y: '-' };
++    pub const UNTRACKED: Self = Self { x: '?', y: '?' };
++    pub const IGNORED: Self = Self { x: '!', y: '!' };
++    pub const CONFLICT: Self = Self { x: 'U', y: 'U' };
++
++    pub fn code(&self) -> String {
++        let mut s = String::with_capacity(2);
++        s.push(self.x);
++        s.push(self.y);
++        s
++    }
++
++    pub fn format_colored(&self) -> String {
++        if is_no_color() {
++            return self.code();
++        }
++        let theme = color::get_theme();
++        let dim = theme::color_value_to_color(&theme.colors.permission_none);
++        let staged_color = theme::color_value_to_color(&theme.colors.executable);
++        let worktree_color = theme::color_value_to_color(&theme.colors.date);
++        let conflict_color = Color::BrightRed;
++
++        if *self == Self::UNTRACKED {
++            return "??".color(Color::Yellow).to_string();
++        }
++        if *self == Self::IGNORED {
++            return "!!".color(dim).to_string();
++        }
++        if *self == Self::CLEAN {
++            return "--".color(dim).to_string();
++        }
++
++        let x_str = match self.x {
++            '-' => "-".color(dim).to_string(),
++            'U' => "U".color(conflict_color).bold().to_string(),
++            'D' => "D".color(Color::Red).to_string(),
++            '?' => "?".color(Color::Yellow).to_string(),
++            '!' => "!".color(dim).to_string(),
++            ch => ch.to_string().color(staged_color).to_string(),
++        };
++
++        let y_str = match self.y {
++            '-' => "-".color(dim).to_string(),
++            'U' => "U".color(conflict_color).bold().to_string(),
++            'D' => "D".color(Color::Red).to_string(),
++            '?' => "?".color(Color::Yellow).to_string(),
++            '!' => "!".color(dim).to_string(),
++            ch => ch.to_string().color(worktree_color).to_string(),
++        };
++
++        format!("{}{}", x_str, y_str)
++    }
++
++    fn merge(&mut self, other: GitXy) {
++        self.x = merge_code(self.x, other.x);
++        self.y = merge_code(self.y, other.y);
++    }
++
++    fn is_ignored(&self) -> bool {
++        *self == Self::IGNORED
++    }
++}
++
++fn code_priority(c: char) -> u8 {
++    match c {
++        'U' => 10,
++        'M' => 9,
++        'A' => 8,
++        'D' => 7,
++        'R' => 6,
++        'C' => 5,
++        'T' => 4,
++        '?' => 3,
++        '!' => 2,
++        '-' | ' ' => 1,
++        _ => 0,
++    }
++}
++
++fn merge_code(existing: char, incoming: char) -> char {
++    if code_priority(incoming) > code_priority(existing) {
++        incoming
++    } else {
++        existing
++    }
++}
++
++/// Single-pass, Rust-native (`gix`) Git status map for a repository listing.
++/// Never spawns external `git` subprocesses.
++#[derive(Debug, Default)]
++pub struct GitStatusMap {
++    workdir: PathBuf,
++    entries: HashMap<String, GitXy>,
++    dir_rollup: HashMap<String, GitXy>,
++}
++
++impl GitStatusMap {
++    /// Discover the enclosing Git repository once for the given listing entries and build a status map.
++    /// Returns `None` if the entries are not inside a Git worktree.
++    pub fn load_for_entries(files: &[DecoratedEntry]) -> Option<Self> {
++        let first = files.first()?;
++        let path = Path::new(&first.path);
++        let probe = resolve_probe_dir(path)?;
++        Self::load_for_path(&probe)
++    }
++
++    /// Build a one-shot Git status map for the repository containing `probe_path`.
++    pub fn load_for_path(probe_path: &Path) -> Option<Self> {
++        let repo = gix::discover(probe_path).ok()?;
++        let workdir = repo.workdir()?;
++        let canonical_workdir = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
++
++        let iter = repo
++            .status(gix::progress::Discard)
++            .ok()?
++            .untracked_files(gix::status::UntrackedFiles::Collapsed)
++            .dirwalk_options(|opts| {
++                opts.emit_ignored(Some(gix::dir::walk::EmissionMode::CollapseDirectory))
++                    .emit_untracked(gix::dir::walk::EmissionMode::CollapseDirectory)
++                    .emit_empty_directories(false)
++            })
++            .into_iter(Vec::<BString>::new())
++            .ok()?;
++
++        let mut map = Self {
++            workdir: canonical_workdir,
++            entries: HashMap::new(),
++            dir_rollup: HashMap::new(),
++        };
++
++        for item_res in iter {
++            let Ok(item) = item_res else {
++                continue;
++            };
++            match item {
++                StatusItem::TreeIndex(change) => {
++                    let (loc, x) = match change {
++                        TreeIndexChange::Addition { location, .. } => (location, 'A'),
++                        TreeIndexChange::Deletion { location, .. } => (location, 'D'),
++                        TreeIndexChange::Modification {
++                            location,
++                            previous_entry_mode,
++                            entry_mode,
++                            ..
++                        } => {
++                            let is_type_change = (previous_entry_mode
++                                == gix::index::entry::Mode::SYMLINK)
++                                != (entry_mode == gix::index::entry::Mode::SYMLINK)
++                                || previous_entry_mode.is_submodule() != entry_mode.is_submodule();
++                            let code = if is_type_change { 'T' } else { 'M' };
++                            (location, code)
++                        }
++                        TreeIndexChange::Rewrite { location, copy, .. } => {
++                            (location, if copy { 'C' } else { 'R' })
++                        }
++                    };
++                    let key = normalize_rela_path(&loc.to_string());
++                    map.record(&key, GitXy { x, y: '-' });
++                }
++                StatusItem::IndexWorktree(iw) => match iw {
++                    IndexWorktreeItem::Modification {
++                        rela_path, status, ..
++                    } => {
++                        let xy = match status {
++                            EntryStatus::Conflict { .. } => GitXy::CONFLICT,
++                            EntryStatus::Change(WorktreeChange::Removed) => GitXy { x: '-', y: 'D' },
++                            EntryStatus::Change(WorktreeChange::Type { .. }) => {
++                                GitXy { x: '-', y: 'T' }
++                            }
++                            EntryStatus::Change(
++                                WorktreeChange::Modification { .. }
++                                | WorktreeChange::SubmoduleModification(_),
++                            ) => GitXy { x: '-', y: 'M' },
++                            EntryStatus::IntentToAdd => GitXy { x: '-', y: 'A' },
++                            EntryStatus::NeedsUpdate(_) => continue,
++                        };
++                        let key = normalize_rela_path(&rela_path.to_string());
++                        map.record(&key, xy);
++                    }
++                    IndexWorktreeItem::DirectoryContents { entry, .. } => {
++                        let xy = match entry.status {
++                            DirEntryStatus::Untracked => GitXy::UNTRACKED,
++                            DirEntryStatus::Ignored(_) => GitXy::IGNORED,
++                            _ => continue,
++                        };
++                        let key = normalize_rela_path(&entry.rela_path.to_string());
++                        map.record(&key, xy);
++                    }
++                    IndexWorktreeItem::Rewrite {
++                        dirwalk_entry,
++                        copy,
++                        ..
++                    } => {
++                        let key = normalize_rela_path(&dirwalk_entry.rela_path.to_string());
++                        let y = if copy { 'C' } else { 'R' };
++                        map.record(&key, GitXy { x: '-', y });
++                    }
++                },
++            }
++        }
++
++        Some(map)
++    }
++
++    fn record(&mut self, rela_path: &str, xy: GitXy) {
++        if rela_path.is_empty() {
++            return;
++        }
++        self.entries
++            .entry(rela_path.to_string())
++            .and_modify(|existing| existing.merge(xy))
++            .or_insert(xy);
++
++        // Propagate non-ignored changes up to ancestor directories for directory listings.
++        if !xy.is_ignored() {
++            let mut current = rela_path;
++            while let Some(slash) = current.rfind('/') {
++                let parent = &current[..slash];
++                if parent.is_empty() {
++                    break;
++                }
++                self.dir_rollup
++                    .entry(parent.to_string())
++                    .and_modify(|existing| existing.merge(xy))
++                    .or_insert(xy);
++                current = parent;
++            }
++        }
++    }
++
++    /// Look up the Git XY status for an entry path.
++    pub fn status_for(&self, path: &Path, is_dir: bool) -> GitXy {
++        let Some(rela) = self.relative_path_key(path) else {
++            return GitXy::CLEAN;
++        };
++
++        if let Some(&xy) = self.entries.get(&rela) {
++            return xy;
++        }
++
++        if is_dir {
++            if let Some(&xy) = self.dir_rollup.get(&rela) {
++                return xy;
++            }
++        }
++
++        // Inherit collapsed untracked/ignored status from any ancestor directory.
++        let mut current = rela.as_str();
++        while let Some(slash) = current.rfind('/') {
++            let parent = &current[..slash];
++            if let Some(&xy) = self.entries.get(parent) {
++                if xy == GitXy::UNTRACKED || xy == GitXy::IGNORED {
++                    return xy;
++                }
++            }
++            current = parent;
++        }
++
++        GitXy::CLEAN
++    }
++
++    fn relative_path_key(&self, path: &Path) -> Option<String> {
++        let abs = if path.is_absolute() {
++            // Avoid resolving symlink targets so symlinks inside the repo keep their repo path.
++            canonicalize_preserving_leaf(path)
++        } else {
++            let cwd = std::env::current_dir().ok()?;
++            canonicalize_preserving_leaf(&cwd.join(path))
++        };
++
++        let rel = abs.strip_prefix(&self.workdir).ok()?;
++        let mut parts = Vec::new();
++        for comp in rel.components() {
++            if let std::path::Component::Normal(os) = comp {
++                parts.push(os.to_string_lossy().into_owned());
++            }
++        }
++        Some(parts.join("/"))
++    }
++}
++
++fn canonicalize_preserving_leaf(path: &Path) -> PathBuf {
++    let parent_canon = path
++        .parent()
++        .and_then(|p| {
++            if p.as_os_str().is_empty() {
++                std::env::current_dir().ok()
++            } else {
++                std::fs::canonicalize(p).ok()
++            }
++        });
++    match (parent_canon, path.file_name()) {
++        (Some(parent), Some(name)) => parent.join(name),
++        _ => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
++    }
++}
++
++fn resolve_probe_dir(path: &Path) -> Option<PathBuf> {
++    let abs = if path.is_absolute() {
++        path.to_path_buf()
++    } else {
++        std::env::current_dir().ok()?.join(path)
++    };
++    if let Some(parent) = abs.parent() {
++        if parent.exists() {
++            return Some(parent.to_path_buf());
++        }
++    }
++    if abs.is_dir() {
++        Some(abs)
++    } else {
++        None
++    }
++}
++
++fn normalize_rela_path(raw: &str) -> String {
++    raw.trim_matches('/').replace('\\', "/")
++}
++
++#[cfg(test)]
++impl GitStatusMap {
++    /// Construct a deterministic in-memory status map for unit/golden tests.
++    pub fn from_test_entries(workdir: PathBuf, items: &[(&str, GitXy)]) -> Self {
++        let mut map = Self {
++            workdir,
++            entries: HashMap::new(),
++            dir_rollup: HashMap::new(),
++        };
++        for (path, xy) in items {
++            map.record(&normalize_rela_path(path), *xy);
++        }
++        map
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::process::Command;
++
++    fn git(dir: &Path, args: &[&str]) {
++        let status = Command::new("git")
++            .args(args)
++            .current_dir(dir)
++            .env("GIT_AUTHOR_NAME", "Test")
++            .env("GIT_AUTHOR_EMAIL", "test@example.com")
++            .env("GIT_COMMITTER_NAME", "Test")
++            .env("GIT_COMMITTER_EMAIL", "test@example.com")
++            .status()
++            .expect("git command should execute in test setup");
++        assert!(status.success(), "git {:?} failed", args);
++    }
++
++    #[test]
++    fn non_git_directory_returns_none() {
++        let tmp = tempfile::tempdir().unwrap();
++        // Only run assertion if tempdir itself isn't nested inside a parent git repo.
++        if gix::discover(tmp.path()).is_err() {
++            assert!(GitStatusMap::load_for_path(tmp.path()).is_none());
++        }
++    }
++
++    #[test]
++    fn gix_status_map_reports_xy_states_and_directory_rollup() {
++        let repo_dir = tempfile::tempdir().unwrap();
++        let root = repo_dir.path();
++
++        git(root, &["init", "-q"]);
++        std::fs::write(root.join(".gitignore"), "ignored.log\nignored_dir/\n").unwrap();
++        std::fs::create_dir_all(root.join("src")).unwrap();
++        std::fs::write(root.join("clean.txt"), "v1\n").unwrap();
++        std::fs::write(root.join("modified.txt"), "v1\n").unwrap();
++        std::fs::write(root.join("both.txt"), "v1\n").unwrap();
++        std::fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
++        git(root, &["add", "."]);
++        git(root, &["commit", "-q", "-m", "initial"]);
++
++        // Worktree-only modification
++        std::fs::write(root.join("modified.txt"), "v2\n").unwrap();
++        // Staged + worktree modification (MM)
++        std::fs::write(root.join("both.txt"), "v2\n").unwrap();
++        git(root, &["add", "both.txt"]);
++        std::fs::write(root.join("both.txt"), "v3\n").unwrap();
++        // Staged new file (A-)
++        std::fs::write(root.join("staged_new.txt"), "hello\n").unwrap();
++        git(root, &["add", "staged_new.txt"]);
++        // Untracked file (??)
++        std::fs::write(root.join("untracked.txt"), "new\n").unwrap();
++        // Nested modification inside src/ (should roll up to src/)
++        std::fs::write(root.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
++        // Ignored file and ignored directory
++        std::fs::write(root.join("ignored.log"), "noise\n").unwrap();
++        std::fs::create_dir_all(root.join("ignored_dir")).unwrap();
++        std::fs::write(root.join("ignored_dir/cache.bin"), "bin\n").unwrap();
++
++        let map = GitStatusMap::load_for_path(root).expect("should load gix status map");
++
++        assert_eq!(map.status_for(&root.join("clean.txt"), false), GitXy::CLEAN);
++        assert_eq!(
++            map.status_for(&root.join("modified.txt"), false),
++            GitXy { x: '-', y: 'M' }
++        );
++        assert_eq!(
++            map.status_for(&root.join("both.txt"), false),
++            GitXy { x: 'M', y: 'M' }
++        );
++        assert_eq!(
++            map.status_for(&root.join("staged_new.txt"), false),
++            GitXy { x: 'A', y: '-' }
++        );
++        assert_eq!(
++            map.status_for(&root.join("untracked.txt"), false),
++            GitXy::UNTRACKED
++        );
++        assert_eq!(
++            map.status_for(&root.join("src"), true),
++            GitXy { x: '-', y: 'M' }
++        );
++        assert_eq!(
++            map.status_for(&root.join("ignored.log"), false),
++            GitXy::IGNORED
++        );
++        assert_eq!(
++            map.status_for(&root.join("ignored_dir"), true),
++            GitXy::IGNORED
++        );
++        assert_eq!(
++            map.status_for(&root.join("ignored_dir/cache.bin"), false),
++            GitXy::IGNORED
++        );
++    }
++}
+diff --git a/lla/src/utils/mod.rs b/lla/src/utils/mod.rs
+index 195b708..aeeed6e 100644
+--- a/lla/src/utils/mod.rs
++++ b/lla/src/utils/mod.rs
+@@ -1,5 +1,7 @@
+ pub mod cache;
+ pub mod color;
+ pub mod fs_metadata;
++pub mod git_status;
+ pub mod hyperlink;
+ pub mod icons;
++pub mod text_wrap;
+diff --git a/lla/src/utils/text_wrap.rs b/lla/src/utils/text_wrap.rs
+new file mode 100644
+index 0000000..01f0780
+--- /dev/null
++++ b/lla/src/utils/text_wrap.rs
+@@ -0,0 +1,244 @@
++use unicode_width::UnicodeWidthChar;
++
++#[derive(Clone, Debug)]
++enum Token<'a> {
++    Ansi(&'a str),
++    Char(char, usize),
++}
++
++fn tokenize(input: &str) -> Vec<Token<'_>> {
++    let mut tokens = Vec::new();
++    let bytes = input.as_bytes();
++    let mut i = 0;
++
++    while i < bytes.len() {
++        if bytes[i] == 0x1b {
++            let start = i;
++            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
++                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
++                i += 2;
++                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
++                    i += 1;
++                }
++                if i < bytes.len() {
++                    i += 1;
++                }
++                tokens.push(Token::Ansi(&input[start..i]));
++                continue;
++            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
++                // OSC sequence: ESC ] ... (BEL or ESC \)
++                i += 2;
++                while i < bytes.len() {
++                    if bytes[i] == 0x07 {
++                        i += 1;
++                        break;
++                    }
++                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
++                        i += 2;
++                        break;
++                    }
++                    i += 1;
++                }
++                tokens.push(Token::Ansi(&input[start..i]));
++                continue;
++            }
++        }
++
++        let ch = input[i..].chars().next().expect("valid UTF-8 char");
++        let ch_len = ch.len_utf8();
++        let width = ch.width().unwrap_or(0);
++        tokens.push(Token::Char(ch, width));
++        i += ch_len;
++    }
++
++    tokens
++}
++
++fn is_sgr_reset(seq: &str) -> bool {
++    seq == "\x1b[0m" || seq == "\x1b[m"
++}
++
++fn is_sgr(seq: &str) -> bool {
++    seq.starts_with("\x1b[") && seq.ends_with('m')
++}
++
++fn update_active_sgr(active_sgr: &mut String, seq: &str) {
++    if !is_sgr(seq) {
++        return;
++    }
++    if is_sgr_reset(seq) {
++        active_sgr.clear();
++    } else {
++        active_sgr.push_str(seq);
++    }
++}
++
++/// Returns the visible display width of a string, ignoring ANSI CSI and OSC sequences.
++pub fn visible_width(input: &str) -> usize {
++    tokenize(input)
++        .into_iter()
++        .map(|tok| match tok {
++            Token::Ansi(_) => 0,
++            Token::Char(_, w) => w,
++        })
++        .sum()
++}
++
++/// Truncates `input` so its visible display width is at most `max_width`, preserving ANSI styles
++/// and appending an ellipsis (`…`) when truncation occurs.
++pub fn truncate_to_width(input: &str, max_width: usize) -> String {
++    if visible_width(input) <= max_width {
++        return input.to_string();
++    }
++    if max_width == 0 {
++        return String::new();
++    }
++
++    let ellipsis = '…';
++    let ellipsis_width = 1;
++    let budget = max_width.saturating_sub(ellipsis_width);
++
++    let tokens = tokenize(input);
++    let mut out = String::new();
++    let mut active_sgr = String::new();
++    let mut open_osc8 = false;
++    let mut used = 0usize;
++
++    for token in tokens {
++        match token {
++            Token::Ansi(seq) => {
++                if seq.starts_with("\x1b]8;") {
++                    open_osc8 = !(seq == "\x1b]8;;\x1b\\" || seq == "\x1b]8;;\x07");
++                }
++                update_active_sgr(&mut active_sgr, seq);
++                out.push_str(seq);
++            }
++            Token::Char(ch, w) => {
++                if used + w > budget {
++                    break;
++                }
++                out.push(ch);
++                used += w;
++            }
++        }
++    }
++
++    if open_osc8 {
++        out.push_str("\x1b]8;;\x1b\\");
++    }
++    if !active_sgr.is_empty() {
++        out.push_str("\x1b[0m");
++    }
++    if max_width >= ellipsis_width {
++        out.push(ellipsis);
++    }
++    out
++}
++
++/// Wraps `input` into display lines each at most `max_width` columns wide, preserving active ANSI
++/// SGR styles across line breaks and cleanly closing/reopening styles at line boundaries.
++pub fn wrap_ansi_text(input: &str, max_width: usize) -> Vec<String> {
++    if max_width == 0 {
++        return vec![input.to_string()];
++    }
++
++    let tokens = tokenize(input);
++    let mut lines: Vec<String> = Vec::new();
++    let mut current = String::new();
++    let mut active_sgr = String::new();
++    let mut active_osc8: Option<String> = None;
++    let mut current_width = 0usize;
++
++    for token in tokens {
++        match token {
++            Token::Ansi(seq) => {
++                if seq.starts_with("\x1b]8;") {
++                    if seq == "\x1b]8;;\x1b\\" || seq == "\x1b]8;;\x07" {
++                        active_osc8 = None;
++                    } else {
++                        active_osc8 = Some(seq.to_string());
++                    }
++                }
++                update_active_sgr(&mut active_sgr, seq);
++                current.push_str(seq);
++            }
++            Token::Char(ch, w) => {
++                if current_width > 0 && current_width + w > max_width {
++                    if active_osc8.is_some() {
++                        current.push_str("\x1b]8;;\x1b\\");
++                    }
++                    if !active_sgr.is_empty() {
++                        current.push_str("\x1b[0m");
++                    }
++                    lines.push(current);
++
++                    current = String::new();
++                    if let Some(ref osc) = active_osc8 {
++                        current.push_str(osc);
++                    }
++                    if !active_sgr.is_empty() {
++                        current.push_str(&active_sgr);
++                    }
++                    current_width = 0;
++                }
++                current.push(ch);
++                current_width += w;
++            }
++        }
++    }
++
++    if !current.is_empty() || lines.is_empty() {
++        lines.push(current);
++    }
++
++    lines
++}
++
++/// Resolves the active terminal width: explicit override -> TTY terminal_size -> `$COLUMNS`.
++pub fn resolve_terminal_width(override_width: Option<usize>) -> Option<usize> {
++    if let Some(w) = override_width {
++        return (w > 0).then_some(w);
++    }
++    if let Some((terminal_size::Width(w), _)) = terminal_size::terminal_size() {
++        if w > 0 {
++            return Some(w as usize);
++        }
++    }
++    std::env::var("COLUMNS")
++        .ok()
++        .and_then(|v| v.parse::<usize>().ok())
++        .filter(|&w| w > 0)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn visible_width_ignores_csi_and_osc8() {
++        let styled = "\x1b]8;;file:///tmp/a\x1b\\\x1b[34mhello\x1b[0m\x1b]8;;\x1b\\";
++        assert_eq!(visible_width(styled), 5);
++    }
++
++    #[test]
++    fn truncate_to_width_respects_budget_and_closes_ansi() {
++        let styled = "\x1b[32mvery_long_filename.rs\x1b[0m";
++        let truncated = truncate_to_width(styled, 10);
++        assert_eq!(visible_width(&truncated), 10);
++        assert!(truncated.ends_with('…'));
++        assert!(truncated.contains("\x1b[0m"));
++    }
++
++    #[test]
++    fn wrap_ansi_text_preserves_style_across_lines() {
++        let styled = "\x1b[36mabcdefghij\x1b[0m";
++        let wrapped = wrap_ansi_text(styled, 4);
++        assert_eq!(wrapped.len(), 3);
++        assert_eq!(visible_width(&wrapped[0]), 4);
++        assert_eq!(visible_width(&wrapped[1]), 4);
++        assert_eq!(visible_width(&wrapped[2]), 2);
++        assert!(wrapped[0].ends_with("\x1b[0m"));
++        assert!(wrapped[1].starts_with("\x1b[36m"));
++        assert!(wrapped[2].starts_with("\x1b[36m"));
++    }
++}
