@@ -27,6 +27,10 @@ pub fn shell_single_quote(input: &str) -> String {
     out
 }
 
+/// Standard POSIX `PATH` prefix prepended to remote commands so user-installed
+/// binaries in `~/.local/bin` and `~/.cargo/bin` resolve over non-interactive SSH.
+pub const REMOTE_PATH_EXPORT: &str = "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\";";
+
 /// Active per-connection Clasp tunnel context.
 ///
 /// Uses an owner-only remote runtime directory (`$HOME/.cache/skiff`, mode `0700`) and updates
@@ -285,6 +289,9 @@ pub fn quote_remote_argv(argv: &[String]) -> Result<String, String> {
 
 /// Builds a non-interactive (or optional `-t` TTY) OpenSSH command to execute `argv` remotely.
 ///
+/// Prepends [`REMOTE_PATH_EXPORT`] so user tools in `~/.local/bin` and `~/.cargo/bin` are found
+/// even when OpenSSH invokes a non-login remote shell.
+///
 /// # Errors
 /// Returns an error if destination cannot be determined or `argv` is empty.
 pub fn build_exec_ssh_command(
@@ -297,7 +304,8 @@ pub fn build_exec_ssh_command(
         .ssh
         .destination(resolved_host)
         .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
-    let remote_cmd = quote_remote_argv(argv)?;
+    let quoted_argv = quote_remote_argv(argv)?;
+    let remote_cmd = format!("{REMOTE_PATH_EXPORT} {quoted_argv}");
     let mut cmd = Command::new("ssh");
     append_base_ssh_args(&mut cmd, &profile.ssh, allocate_tty);
     if allocate_tty {
@@ -336,7 +344,8 @@ pub fn build_list_sessions_ssh_command(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_exec_ssh_command, build_remote_entrypoint, quote_remote_argv, shell_single_quote,
+        REMOTE_PATH_EXPORT, build_exec_ssh_command, build_remote_entrypoint, quote_remote_argv,
+        shell_single_quote,
     };
     use crate::config::{SkiffConfig, synthetic_config_template};
 
@@ -362,7 +371,43 @@ mod tests {
         let (_, dest, remote) =
             build_exec_ssh_command(&profile, Some("192.0.2.10"), false, &args).unwrap();
         assert_eq!(dest, "workstation");
-        assert_eq!(remote, quoted);
+        assert_eq!(remote, format!("{REMOTE_PATH_EXPORT} {quoted}"));
+    }
+
+    #[test]
+    fn build_exec_ssh_command_prepends_user_path_and_preserves_safe_quoting() {
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, profile) = cfg.resolve_profile(None).unwrap();
+        let args = vec![
+            "usage-hub".to_owned(),
+            "--note".to_owned(),
+            "it's $(id); `uname`".to_owned(),
+        ];
+
+        let (cmd, dest, remote) =
+            build_exec_ssh_command(&profile, Some("192.0.2.10"), false, &args).unwrap();
+        assert_eq!(dest, "workstation");
+        assert!(remote.starts_with("export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; "));
+        assert_eq!(
+            remote,
+            "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; 'usage-hub' '--note' 'it'\\''s $(id); `uname`'"
+        );
+
+        let ssh_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(ssh_args.iter().any(|a| a == "-T"));
+        assert_eq!(ssh_args.last(), Some(&remote));
+
+        let (tty_cmd, _, _) =
+            build_exec_ssh_command(&profile, Some("192.0.2.10"), true, &args).unwrap();
+        let tty_args: Vec<String> = tty_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(tty_args.iter().any(|a| a == "-t"));
+        assert!(build_exec_ssh_command(&profile, Some("192.0.2.10"), false, &[]).is_err());
     }
 
     #[test]
