@@ -1,10 +1,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use clasp::backend::{BackendKind, detect_backend, osc52_sequence};
-use clasp::broker::{BrokerPolicy, serve_forever, verify_private_file_metadata};
+use clasp::broker::{BrokerPolicy, serve_forever_with_opener, verify_private_file_metadata};
 use clasp::client::ClaspClient;
+use clasp::opener::{UrlOpener, detect_opener, redact_url_for_log, validate_open_url};
 use clasp::protocol::{
-    ClaspError, DEFAULT_MAX_BYTES, TOKEN_LEN, clamp_max_bytes, decode_token_hex, encode_token_hex,
-    generate_token,
+    ClaspError, DEFAULT_MAX_BYTES, DEFAULT_MAX_OPENS, TOKEN_LEN, clamp_max_bytes, decode_token_hex,
+    encode_token_hex, generate_token,
 };
 use clasp::style::{Renderer, parse_cli_styled};
 use std::env;
@@ -58,8 +59,10 @@ impl From<CliBackend> for BackendKind {
 enum Commands {
     /// Run local clipboard socket broker
     #[command(
-        long_about = "Run a local Unix-socket clipboard broker (set-only by default). \
-                      Enabling reads (`--allow-get`) requires a positive finite `--max-gets` budget."
+        alias = "broker",
+        long_about = "Run a local Unix-socket clipboard/URL broker (set-only by default). \
+                      Enabling reads (`--allow-get`) or URL opens (`--allow-open`) requires a \
+                      positive finite budget."
     )]
     Serve {
         /// Unix socket path
@@ -86,6 +89,18 @@ enum Commands {
             long_help = "Finite maximum number of remote `clasp get` operations (defaults to 1 when `--allow-get` is set)."
         )]
         max_gets: Option<u32>,
+        /// Allow bounded remote `clasp open` URLs
+        #[arg(
+            long,
+            long_help = "Explicitly allow bounded remote `clasp open` URL dispatches (disabled by default)."
+        )]
+        allow_open: bool,
+        /// Finite max remote `clasp open` count
+        #[arg(
+            long,
+            long_help = "Finite maximum number of remote `clasp open` operations (defaults to 3 when `--allow-open` is set; requires `--allow-open`)."
+        )]
+        max_opens: Option<u32>,
         /// Max payload size in bytes (<= 4 MiB)
         #[arg(
             long,
@@ -167,6 +182,24 @@ enum Commands {
         /// Local fallback clipboard backend
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
+    },
+    /// Open URL on client via broker
+    #[command(
+        long_about = "Validate and dispatch an https:// or loopback http://<host>:<port> URL \
+                      to the local client's browser through the Clasp broker."
+    )]
+    Open {
+        /// URL to open (https/loopback http)
+        url: String,
+        /// Unix socket path
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Session token file
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Emit JSON on stdout (zero ANSI)
+        #[arg(long)]
+        json: bool,
     },
     /// Check broker reachability & auth
     #[command(long_about = "Verify Clasp broker reachability and session-token authentication.")]
@@ -399,6 +432,27 @@ fn copy_smart(
     ))
 }
 
+fn json_escape_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[allow(clippy::too_many_lines)]
 fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
     match cli.command {
         Commands::Serve {
@@ -406,13 +460,36 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
             token_file,
             allow_get,
             max_gets,
+            allow_open,
+            max_opens,
             max_bytes,
             backend,
         } => {
+            if max_opens.is_some() && !allow_open {
+                return Err(ClaspError::InvalidConfig(
+                    "--max-opens requires --allow-open".to_owned(),
+                ));
+            }
+            let opens_budget = if allow_open {
+                let n = max_opens.unwrap_or(DEFAULT_MAX_OPENS);
+                if n == 0 {
+                    return Err(ClaspError::InvalidConfig(
+                        "--max-opens must be >= 1 when --allow-open is set".to_owned(),
+                    ));
+                }
+                n
+            } else {
+                0
+            };
             let socket_path = resolve_server_socket(socket)?;
             let token = load_or_create_server_token(token_file.as_deref())?;
             let clip_backend: Arc<dyn clasp::backend::ClipboardBackend> =
                 Arc::from(detect_backend(backend.into())?);
+            let url_opener: Option<Arc<dyn UrlOpener>> = if allow_open {
+                Some(Arc::from(detect_opener()?))
+            } else {
+                None
+            };
             let mut policy = BrokerPolicy::set_only(token);
             policy.allow_get = allow_get;
             policy.max_gets = if allow_get {
@@ -420,6 +497,8 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
             } else {
                 None
             };
+            policy.allow_open = allow_open;
+            policy.max_opens = opens_budget;
             policy.max_bytes = clamp_max_bytes(max_bytes);
             policy.validate()?;
 
@@ -427,11 +506,15 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
                 renderer.header("clasp serve", clip_backend.name()),
                 renderer.info_line(&format!("socket: {}", socket_path.display())),
                 renderer.info_line(&format!(
-                    "policy: allow_get={} · max_gets={:?} · max_bytes={}",
-                    policy.allow_get, policy.max_gets, policy.max_bytes
+                    "policy: allow_get={} ({:?}) · allow_open={} ({}) · max_bytes={}",
+                    policy.allow_get,
+                    policy.max_gets,
+                    policy.allow_open,
+                    policy.max_opens,
+                    policy.max_bytes
                 )),
             ]);
-            serve_forever(&socket_path, policy, &clip_backend)
+            serve_forever_with_opener(&socket_path, policy, &clip_backend, url_opener)
         }
         Commands::Get {
             socket,
@@ -485,6 +568,25 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
                 backend.into(),
             )
         }
+        Commands::Open {
+            url,
+            socket,
+            token_file,
+            json,
+        } => {
+            validate_open_url(&url)?;
+            let redacted = redact_url_for_log(&url);
+            let socket_path = resolve_client_socket(socket)?;
+            let token = read_token_for_client(token_file.as_deref())?;
+            let client = ClaspClient::new(socket_path, token, DEFAULT_MAX_BYTES);
+            client.open(&url)?;
+            if json {
+                println!("{{\"ok\":true,\"url\":{}}}", json_escape_str(&redacted));
+            } else {
+                renderer.emit_stderr_line(&renderer.ok_line(&format!("opened {redacted}")));
+            }
+            Ok(())
+        }
         Commands::Ping { socket, token_file } => {
             let socket_path = resolve_client_socket(socket)?;
             let token = read_token_for_client(token_file.as_deref())?;
@@ -504,11 +606,20 @@ fn main() -> ExitCode {
             return ExitCode::from(byte);
         }
     };
+    let json_mode = matches!(cli.command, Commands::Open { json: true, .. });
     let renderer = Renderer::for_stderr(cli.no_color);
     match run(cli, &renderer) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            renderer.emit_stderr_line(&renderer.err_line(&format!("clasp: {err}")));
+            if json_mode {
+                println!(
+                    "{{\"ok\":false,\"code\":{},\"error\":{}}}",
+                    json_escape_str(err.error_code()),
+                    json_escape_str(&err.to_string())
+                );
+            } else {
+                renderer.emit_stderr_line(&renderer.err_line(&format!("clasp: {err}")));
+            }
             ExitCode::FAILURE
         }
     }
@@ -551,17 +662,24 @@ mod tests {
         assert!(render_clap_error(&color_err, true).contains("38;2;115;154;255"));
 
         // Verify wrap_help wraps every line within 47 columns for Termux.
-        let wrapped_err = style_clap_command(Cli::command(), &Palette::default(), false)
-            .term_width(47)
-            .try_get_matches_from(["clasp", "--help"])
-            .unwrap_err();
-        let wrapped = render_clap_error(&wrapped_err, false);
-        for line in wrapped.lines() {
-            assert!(
-                line.chars().count() <= 47,
-                "clasp --help line exceeds 47 cols ({} chars): {line:?}",
-                line.chars().count()
-            );
+        for argv in [
+            vec!["clasp", "-h"],
+            vec!["clasp", "--help"],
+            vec!["clasp", "serve", "-h"],
+            vec!["clasp", "open", "-h"],
+        ] {
+            let wrapped_err = style_clap_command(Cli::command(), &Palette::default(), false)
+                .term_width(47)
+                .try_get_matches_from(argv.clone())
+                .unwrap_err();
+            let wrapped = render_clap_error(&wrapped_err, false);
+            for line in wrapped.lines() {
+                assert!(
+                    line.chars().count() <= 47,
+                    "{argv:?} line exceeds 47 cols ({} chars): {line:?}",
+                    line.chars().count()
+                );
+            }
         }
     }
 
@@ -618,5 +736,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("no active Clasp broker"));
+    }
+
+    #[test]
+    fn serve_rejects_max_opens_without_allow_open_and_accepts_broker_alias() {
+        use super::{Commands, run};
+        use clap::Parser;
+        use clasp::protocol::ClaspError;
+        use clasp::style::Renderer;
+
+        let renderer = Renderer::with_caps(Palette::default(), false, true, true);
+        let bad = Cli::parse_from(["clasp", "serve", "--max-opens", "2"]);
+        assert!(matches!(
+            run(bad, &renderer),
+            Err(ClaspError::InvalidConfig(_))
+        ));
+
+        let bad_zero = Cli::parse_from(["clasp", "broker", "--allow-open", "--max-opens", "0"]);
+        assert!(matches!(
+            run(bad_zero, &renderer),
+            Err(ClaspError::InvalidConfig(_))
+        ));
+
+        let parsed_open = Cli::parse_from([
+            "clasp",
+            "open",
+            "--json",
+            "https://auth.example.com/oauth?code=secret",
+        ]);
+        assert!(matches!(
+            parsed_open.command,
+            Commands::Open { json: true, .. }
+        ));
     }
 }

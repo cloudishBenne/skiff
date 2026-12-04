@@ -1,7 +1,10 @@
 use crate::backend::ClipboardBackend;
+use crate::opener::{UrlOpener, detect_opener, validate_open_url};
 use crate::protocol::{
-    ClaspError, DEFAULT_MAX_BYTES, RequestOp, ResponseFrame, ResponseStatus, TOKEN_LEN,
-    clamp_max_bytes, ct_eq, read_request_header, read_request_payload, write_response,
+    ClaspError, DEFAULT_MAX_BYTES, MAX_OPEN_URL_BYTES, RequestOp, ResponseFrame, ResponseStatus,
+    TOKEN_LEN, WIRE_ERR_INVALID_URL, WIRE_ERR_OPEN_BUDGET_EXHAUSTED, WIRE_ERR_OPEN_DISABLED,
+    WIRE_ERR_OPENER_FAILED, clamp_max_bytes, ct_eq, read_request_header, read_request_payload,
+    write_response,
 };
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
@@ -23,6 +26,10 @@ pub struct BrokerPolicy {
     pub allow_get: bool,
     /// Mandatory positive finite budget whenever `allow_get == true`.
     pub max_gets: Option<u32>,
+    /// Whether remote `OPEN` URL requests are permitted. Defaults to `false`.
+    pub allow_open: bool,
+    /// Mandatory positive finite budget whenever `allow_open == true` (must be `0` when disabled).
+    pub max_opens: u32,
     /// Maximum payload size in bytes (clamped to `1..=HARD_MAX_BYTES`).
     pub max_bytes: usize,
     /// Per-session 32-byte shared authentication token.
@@ -38,16 +45,19 @@ impl BrokerPolicy {
         Self {
             allow_get: false,
             max_gets: None,
+            allow_open: false,
+            max_opens: 0,
             max_bytes: DEFAULT_MAX_BYTES,
             token,
             io_timeout: Duration::from_secs(5),
         }
     }
 
-    /// Validates security invariants: `allow_get` requires a positive finite `max_gets` budget.
+    /// Validates security invariants: `allow_get` requires a positive finite `max_gets` budget,
+    /// and `allow_open` requires a positive finite `max_opens` budget (`0` when disabled).
     ///
     /// # Errors
-    /// Returns [`ClaspError::InvalidConfig`] if `allow_get` is enabled without a positive `max_gets`.
+    /// Returns [`ClaspError::InvalidConfig`] if any policy invariant is violated.
     pub fn validate(&self) -> Result<(), ClaspError> {
         if self.allow_get {
             match self.max_gets {
@@ -59,6 +69,18 @@ impl BrokerPolicy {
                     ));
                 }
             }
+        }
+        if self.allow_open {
+            if self.max_opens == 0 {
+                return Err(ClaspError::InvalidConfig(
+                    "allow_open=true requires a positive finite max_opens budget (e.g. --max-opens 3)"
+                        .to_owned(),
+                ));
+            }
+        } else if self.max_opens != 0 {
+            return Err(ClaspError::InvalidConfig(
+                "max_opens must be 0 when allow_open=false".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -199,18 +221,22 @@ impl io::Read for DeadlineReader<'_> {
     }
 }
 
-fn handle_connection(
-    mut stream: UnixStream,
-    policy: &BrokerPolicy,
-    backend: &dyn ClipboardBackend,
-    gets_used: &AtomicU32,
-) {
+struct BrokerRuntime {
+    policy: BrokerPolicy,
+    backend: Arc<dyn ClipboardBackend>,
+    opener: Option<Arc<dyn UrlOpener>>,
+    gets_used: AtomicU32,
+    opens_used: AtomicU32,
+}
+
+fn handle_connection(mut stream: UnixStream, runtime: &BrokerRuntime) {
+    let policy = &runtime.policy;
     let started = Instant::now();
     let header_deadline = started + HEADER_DEADLINE.min(policy.io_timeout);
     let total_deadline = started + policy.io_timeout;
     let max_bytes = clamp_max_bytes(policy.max_bytes);
 
-    let response = {
+    let (response, extend_write_window) = {
         let mut hdr_reader = DeadlineReader {
             stream: &mut stream,
             deadline: header_deadline,
@@ -219,68 +245,203 @@ fn handle_connection(
             Ok(header) => {
                 if ct_eq(&header.token, &policy.token) {
                     match header.op {
-                        RequestOp::Ping => ResponseFrame {
-                            status: ResponseStatus::Ok,
-                            payload: Vec::new(),
-                        },
-                        RequestOp::Get => handle_get(policy, backend, gets_used, max_bytes),
-                        RequestOp::Set => {
-                            let mut body_reader = DeadlineReader {
-                                stream: &mut stream,
-                                deadline: total_deadline,
-                            };
-                            match read_request_payload(
-                                &mut body_reader,
-                                header.payload_len,
+                        RequestOp::Ping => (
+                            ResponseFrame {
+                                status: ResponseStatus::Ok,
+                                payload: Vec::new(),
+                            },
+                            false,
+                        ),
+                        RequestOp::Get => (
+                            handle_get(
+                                policy,
+                                runtime.backend.as_ref(),
+                                &runtime.gets_used,
                                 max_bytes,
-                            ) {
-                                Ok(payload) => match backend.set(&payload) {
-                                    Ok(()) => ResponseFrame {
-                                        status: ResponseStatus::Ok,
-                                        payload: Vec::new(),
-                                    },
-                                    Err(ClaspError::PayloadTooLarge { .. }) => ResponseFrame {
-                                        status: ResponseStatus::PayloadTooLarge,
-                                        payload: Vec::new(),
-                                    },
-                                    Err(_) => ResponseFrame {
-                                        status: ResponseStatus::BackendError,
-                                        payload: Vec::new(),
-                                    },
-                                },
-                                Err(ClaspError::PayloadTooLarge { .. }) => ResponseFrame {
-                                    status: ResponseStatus::PayloadTooLarge,
-                                    payload: Vec::new(),
-                                },
-                                Err(_) => ResponseFrame {
-                                    status: ResponseStatus::BadRequest,
-                                    payload: Vec::new(),
-                                },
-                            }
-                        }
+                            ),
+                            false,
+                        ),
+                        RequestOp::Set => (
+                            handle_set(
+                                &mut stream,
+                                total_deadline,
+                                header.payload_len,
+                                runtime.backend.as_ref(),
+                                max_bytes,
+                            ),
+                            false,
+                        ),
+                        RequestOp::Open => (
+                            handle_open(
+                                &mut stream,
+                                total_deadline,
+                                header.payload_len,
+                                policy,
+                                runtime.opener.as_deref(),
+                                &runtime.opens_used,
+                            ),
+                            true,
+                        ),
                     }
                 } else {
-                    ResponseFrame {
-                        status: ResponseStatus::Unauthorized,
-                        payload: Vec::new(),
-                    }
+                    (
+                        ResponseFrame {
+                            status: ResponseStatus::Unauthorized,
+                            payload: Vec::new(),
+                        },
+                        false,
+                    )
                 }
             }
+            Err(ClaspError::PayloadTooLarge { .. }) => (
+                ResponseFrame {
+                    status: ResponseStatus::PayloadTooLarge,
+                    payload: Vec::new(),
+                },
+                false,
+            ),
+            Err(_) => (
+                ResponseFrame {
+                    status: ResponseStatus::BadRequest,
+                    payload: Vec::new(),
+                },
+                false,
+            ),
+        }
+    };
+
+    let write_rem = if extend_write_window {
+        total_deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(2))
+    } else {
+        total_deadline.saturating_duration_since(Instant::now())
+    };
+    if !write_rem.is_zero() {
+        let _ = stream.set_write_timeout(Some(write_rem));
+        let _ = write_response(&mut stream, &response, max_bytes);
+    }
+}
+
+fn handle_set(
+    stream: &mut UnixStream,
+    body_deadline: Instant,
+    payload_len: usize,
+    backend: &dyn ClipboardBackend,
+    max_bytes: usize,
+) -> ResponseFrame {
+    let mut body_reader = DeadlineReader {
+        stream,
+        deadline: body_deadline,
+    };
+    match read_request_payload(&mut body_reader, payload_len, max_bytes) {
+        Ok(payload) => match backend.set(&payload) {
+            Ok(()) => ResponseFrame {
+                status: ResponseStatus::Ok,
+                payload: Vec::new(),
+            },
             Err(ClaspError::PayloadTooLarge { .. }) => ResponseFrame {
                 status: ResponseStatus::PayloadTooLarge,
                 payload: Vec::new(),
             },
             Err(_) => ResponseFrame {
-                status: ResponseStatus::BadRequest,
+                status: ResponseStatus::BackendError,
                 payload: Vec::new(),
             },
-        }
-    };
+        },
+        Err(ClaspError::PayloadTooLarge { .. }) => ResponseFrame {
+            status: ResponseStatus::PayloadTooLarge,
+            payload: Vec::new(),
+        },
+        Err(_) => ResponseFrame {
+            status: ResponseStatus::BadRequest,
+            payload: Vec::new(),
+        },
+    }
+}
 
-    let write_rem = total_deadline.saturating_duration_since(Instant::now());
-    if !write_rem.is_zero() {
-        let _ = stream.set_write_timeout(Some(write_rem));
-        let _ = write_response(&mut stream, &response, max_bytes);
+fn handle_open(
+    stream: &mut UnixStream,
+    body_deadline: Instant,
+    payload_len: usize,
+    policy: &BrokerPolicy,
+    opener: Option<&dyn UrlOpener>,
+    opens_used: &AtomicU32,
+) -> ResponseFrame {
+    if !policy.allow_open || policy.max_opens == 0 {
+        return ResponseFrame {
+            status: ResponseStatus::Denied,
+            payload: WIRE_ERR_OPEN_DISABLED.as_bytes().to_vec(),
+        };
+    }
+    let budget = policy.max_opens;
+    if opens_used.load(Ordering::SeqCst) >= budget {
+        return ResponseFrame {
+            status: ResponseStatus::Denied,
+            payload: WIRE_ERR_OPEN_BUDGET_EXHAUSTED.as_bytes().to_vec(),
+        };
+    }
+    if payload_len == 0 || payload_len > MAX_OPEN_URL_BYTES {
+        return ResponseFrame {
+            status: ResponseStatus::BadRequest,
+            payload: WIRE_ERR_INVALID_URL.as_bytes().to_vec(),
+        };
+    }
+
+    let mut body_reader = DeadlineReader {
+        stream,
+        deadline: body_deadline,
+    };
+    let Ok(payload) = read_request_payload(&mut body_reader, payload_len, MAX_OPEN_URL_BYTES)
+    else {
+        return ResponseFrame {
+            status: ResponseStatus::BadRequest,
+            payload: WIRE_ERR_INVALID_URL.as_bytes().to_vec(),
+        };
+    };
+    let Ok(url) = std::str::from_utf8(&payload) else {
+        return ResponseFrame {
+            status: ResponseStatus::BadRequest,
+            payload: WIRE_ERR_INVALID_URL.as_bytes().to_vec(),
+        };
+    };
+    if validate_open_url(url).is_err() {
+        return ResponseFrame {
+            status: ResponseStatus::BadRequest,
+            payload: WIRE_ERR_INVALID_URL.as_bytes().to_vec(),
+        };
+    }
+
+    let mut current = opens_used.load(Ordering::SeqCst);
+    loop {
+        if current >= budget {
+            return ResponseFrame {
+                status: ResponseStatus::Denied,
+                payload: WIRE_ERR_OPEN_BUDGET_EXHAUSTED.as_bytes().to_vec(),
+            };
+        }
+        match opens_used.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+
+    let Some(url_opener) = opener else {
+        return ResponseFrame {
+            status: ResponseStatus::BackendError,
+            payload: WIRE_ERR_OPENER_FAILED.as_bytes().to_vec(),
+        };
+    };
+    match url_opener.open(url) {
+        Ok(()) => ResponseFrame {
+            status: ResponseStatus::Ok,
+            payload: Vec::new(),
+        },
+        Err(_) => ResponseFrame {
+            status: ResponseStatus::BackendError,
+            payload: WIRE_ERR_OPENER_FAILED.as_bytes().to_vec(),
+        },
     }
 }
 
@@ -338,13 +499,7 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-fn dispatch_bounded(
-    stream: UnixStream,
-    policy: Arc<BrokerPolicy>,
-    backend: Arc<dyn ClipboardBackend>,
-    gets_used: Arc<AtomicU32>,
-    active: Arc<AtomicUsize>,
-) {
+fn dispatch_bounded(stream: UnixStream, runtime: Arc<BrokerRuntime>, active: Arc<AtomicUsize>) {
     let prev = active.fetch_add(1, Ordering::SeqCst);
     if prev >= MAX_CONCURRENT_HANDLERS {
         active.fetch_sub(1, Ordering::SeqCst);
@@ -355,27 +510,61 @@ fn dispatch_bounded(
     let _ = thread::spawn(move || {
         let _guard = guard;
         let _ = stream.set_nonblocking(false);
-        handle_connection(stream, &policy, backend.as_ref(), &gets_used);
+        handle_connection(stream, &runtime);
     });
 }
 
+fn resolve_policy_opener(
+    policy: &BrokerPolicy,
+    explicit: Option<Arc<dyn UrlOpener>>,
+) -> Result<Option<Arc<dyn UrlOpener>>, ClaspError> {
+    if !policy.allow_open {
+        return Ok(None);
+    }
+    if let Some(opener) = explicit {
+        return Ok(Some(opener));
+    }
+    Ok(Some(Arc::from(detect_opener()?)))
+}
+
 /// Starts a Clasp broker on a background thread with bounded concurrent request handlers
-/// and returns a RAII [`BrokerHandle`].
+/// and returns a RAII [`BrokerHandle`]. Auto-detects the OS URL opener if `policy.allow_open`
+/// is enabled.
 ///
 /// # Errors
-/// Returns [`ClaspError::InvalidConfig`] or [`ClaspError::Io`].
+/// Returns [`ClaspError::InvalidConfig`], [`ClaspError::OpenerFailed`], or [`ClaspError::Io`].
 pub fn start_background(
     socket_path: PathBuf,
     policy: BrokerPolicy,
     backend: Arc<dyn ClipboardBackend>,
 ) -> Result<BrokerHandle, ClaspError> {
+    start_background_with_opener(socket_path, policy, backend, None)
+}
+
+/// Starts a Clasp broker on a background thread with an optional explicit [`UrlOpener`]
+/// (useful for deterministic unit tests and custom opener injection).
+///
+/// # Errors
+/// Returns [`ClaspError::InvalidConfig`], [`ClaspError::OpenerFailed`], or [`ClaspError::Io`].
+pub fn start_background_with_opener(
+    socket_path: PathBuf,
+    policy: BrokerPolicy,
+    backend: Arc<dyn ClipboardBackend>,
+    opener: Option<Arc<dyn UrlOpener>>,
+) -> Result<BrokerHandle, ClaspError> {
     policy.validate()?;
+    let resolved_opener = resolve_policy_opener(&policy, opener)?;
     let listener = bind_secure_socket(&socket_path)?;
     listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
-    let policy = Arc::new(policy);
-    let gets_used = Arc::new(AtomicU32::new(0));
+    let runtime = Arc::new(BrokerRuntime {
+        policy,
+        backend,
+        opener: resolved_opener,
+        gets_used: AtomicU32::new(0),
+        opens_used: AtomicU32::new(0),
+    });
     let active = Arc::new(AtomicUsize::new(0));
 
     let thread = thread::spawn(move || {
@@ -385,13 +574,7 @@ pub fn start_background(
                     if stop_flag.load(Ordering::SeqCst) {
                         break;
                     }
-                    dispatch_bounded(
-                        stream,
-                        Arc::clone(&policy),
-                        Arc::clone(&backend),
-                        Arc::clone(&gets_used),
-                        Arc::clone(&active),
-                    );
+                    dispatch_bounded(stream, Arc::clone(&runtime), Arc::clone(&active));
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(15));
@@ -418,28 +601,41 @@ impl Drop for SocketCleanup<'_> {
 /// Runs a Clasp broker in the foreground with bounded concurrency until interrupted.
 ///
 /// # Errors
-/// Returns [`ClaspError::InvalidConfig`] or [`ClaspError::Io`].
+/// Returns [`ClaspError::InvalidConfig`], [`ClaspError::OpenerFailed`], or [`ClaspError::Io`].
 pub fn serve_forever(
     socket_path: &Path,
     policy: BrokerPolicy,
     backend: &Arc<dyn ClipboardBackend>,
 ) -> Result<(), ClaspError> {
+    serve_forever_with_opener(socket_path, policy, backend, None)
+}
+
+/// Runs a Clasp broker in the foreground with an explicit optional [`UrlOpener`].
+///
+/// # Errors
+/// Returns [`ClaspError::InvalidConfig`], [`ClaspError::OpenerFailed`], or [`ClaspError::Io`].
+pub fn serve_forever_with_opener(
+    socket_path: &Path,
+    policy: BrokerPolicy,
+    backend: &Arc<dyn ClipboardBackend>,
+    opener: Option<Arc<dyn UrlOpener>>,
+) -> Result<(), ClaspError> {
     policy.validate()?;
+    let resolved_opener = resolve_policy_opener(&policy, opener)?;
     let listener = bind_secure_socket(socket_path)?;
-    let policy = Arc::new(policy);
-    let gets_used = Arc::new(AtomicU32::new(0));
+    let runtime = Arc::new(BrokerRuntime {
+        policy,
+        backend: Arc::clone(backend),
+        opener: resolved_opener,
+        gets_used: AtomicU32::new(0),
+        opens_used: AtomicU32::new(0),
+    });
     let active = Arc::new(AtomicUsize::new(0));
     let _cleanup = SocketCleanup(socket_path);
 
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => dispatch_bounded(
-                stream,
-                Arc::clone(&policy),
-                Arc::clone(backend),
-                Arc::clone(&gets_used),
-                Arc::clone(&active),
-            ),
+            Ok(stream) => dispatch_bounded(stream, Arc::clone(&runtime), Arc::clone(&active)),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => break,
             Err(err) => return Err(ClaspError::Io(err)),
         }
@@ -479,10 +675,15 @@ pub fn verify_private_file_metadata(path: &Path, meta: &fs::Metadata) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{BrokerPolicy, start_background};
+    use super::{BrokerPolicy, start_background, start_background_with_opener};
     use crate::backend::MemoryClipboard;
     use crate::client::ClaspClient;
-    use crate::protocol::{ClaspError, DEFAULT_MAX_BYTES, generate_token};
+    use crate::opener::{RecordingUrlOpener, UrlOpener};
+    use crate::protocol::{
+        ClaspError, DEFAULT_MAX_BYTES, RequestFrame, RequestOp, ResponseStatus,
+        WIRE_ERR_INVALID_URL, WIRE_ERR_OPEN_BUDGET_EXHAUSTED, WIRE_ERR_OPEN_DISABLED,
+        WIRE_ERR_OPENER_FAILED, generate_token, read_response, write_request,
+    };
     use std::fs::{self, Permissions};
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -621,5 +822,115 @@ mod tests {
         .expect("must reject regular file");
         assert!(matches!(err, ClaspError::InvalidConfig(_)));
         assert_eq!(fs::read(&regular).unwrap(), b"do not delete");
+    }
+
+    #[test]
+    fn open_policy_validation_and_enforcement_are_fail_closed() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let tok = generate_token().expect("token");
+
+        // 1. allow_open=true with max_opens=0 -> InvalidConfig
+        let mut bad_zero = BrokerPolicy::set_only(tok);
+        bad_zero.allow_open = true;
+        bad_zero.max_opens = 0;
+        assert!(matches!(
+            start_background_with_opener(
+                dir.path().join("zero.sock"),
+                bad_zero,
+                Arc::new(MemoryClipboard::default()),
+                Some(Arc::new(RecordingUrlOpener::new())),
+            ),
+            Err(ClaspError::InvalidConfig(_))
+        ));
+
+        // 2. allow_open=false with max_opens>0 -> InvalidConfig
+        let mut bad_nonzero = BrokerPolicy::set_only(tok);
+        bad_nonzero.allow_open = false;
+        bad_nonzero.max_opens = 2;
+        assert!(matches!(
+            start_background_with_opener(
+                dir.path().join("nonzero.sock"),
+                bad_nonzero,
+                Arc::new(MemoryClipboard::default()),
+                None,
+            ),
+            Err(ClaspError::InvalidConfig(_))
+        ));
+
+        // 3. Default policy (allow_open=false) denies open with wire code `open_disabled`
+        let disabled_sock = dir.path().join("disabled.sock");
+        let disabled_handle = start_background_with_opener(
+            disabled_sock.clone(),
+            BrokerPolicy::set_only(tok),
+            Arc::new(MemoryClipboard::default()),
+            None,
+        )
+        .expect("start disabled broker");
+        let disabled_client = ClaspClient::new(disabled_sock, tok, DEFAULT_MAX_BYTES);
+        let err = disabled_client
+            .open("https://example.com/login")
+            .unwrap_err();
+        assert_eq!(err.error_code(), WIRE_ERR_OPEN_DISABLED);
+        disabled_handle.shutdown();
+
+        // 4. allow_open=true with max_opens=2 -> 2x ok (exact URL forwarded), 3rd denied (`open_budget_exhausted`)
+        let open_sock = dir.path().join("open.sock");
+        let opener = Arc::new(RecordingUrlOpener::new());
+        let mut open_policy = BrokerPolicy::set_only(tok);
+        open_policy.allow_open = true;
+        open_policy.max_opens = 2;
+        let open_handle = start_background_with_opener(
+            open_sock.clone(),
+            open_policy,
+            Arc::new(MemoryClipboard::default()),
+            Some(Arc::clone(&opener) as Arc<dyn UrlOpener>),
+        )
+        .expect("start open broker");
+
+        let client = ClaspClient::new(open_sock.clone(), tok, DEFAULT_MAX_BYTES);
+        let url1 = "https://auth.example.com/oauth?code=s3cr3t&state=abc";
+        let url2 = "http://127.0.0.1:53682/callback?code=42";
+        let url3 = "https://example.com/third";
+
+        // 4a. Bypass client validation and send raw dangerous URL directly over the wire:
+        // broker MUST reject fail-closed with `invalid_url` and MUST NOT consume open budget.
+        let mut raw_stream = UnixStream::connect(&open_sock).expect("raw connect");
+        let raw_req = RequestFrame {
+            op: RequestOp::Open,
+            token: tok,
+            payload: b"file:///etc/passwd".to_vec(),
+        };
+        write_request(&mut raw_stream, &raw_req, DEFAULT_MAX_BYTES).expect("write raw open");
+        let raw_resp = read_response(&mut raw_stream, DEFAULT_MAX_BYTES).expect("read raw resp");
+        assert_eq!(raw_resp.status, ResponseStatus::BadRequest);
+        assert_eq!(raw_resp.payload, WIRE_ERR_INVALID_URL.as_bytes());
+        assert_eq!(opener.snapshot(), Vec::<String>::new());
+
+        // 4b. Valid opens consume budget up to max_opens=2 and deliver exact URL to opener
+        client.open(url1).expect("first open ok");
+        client.open(url2).expect("second open ok");
+        let err3 = client.open(url3).unwrap_err();
+        assert_eq!(err3.error_code(), WIRE_ERR_OPEN_BUDGET_EXHAUSTED);
+        assert_eq!(opener.snapshot(), vec![url1.to_owned(), url2.to_owned()]);
+        open_handle.shutdown();
+
+        // 5. Failing opener returns wire code `opener_failed`
+        let fail_sock = dir.path().join("fail-open.sock");
+        let failing_opener = Arc::new(RecordingUrlOpener::failing("boom"));
+        let mut fail_policy = BrokerPolicy::set_only(tok);
+        fail_policy.allow_open = true;
+        fail_policy.max_opens = 1;
+        let fail_handle = start_background_with_opener(
+            fail_sock.clone(),
+            fail_policy,
+            Arc::new(MemoryClipboard::default()),
+            Some(failing_opener as Arc<dyn UrlOpener>),
+        )
+        .expect("start failing-opener broker");
+        let fail_client = ClaspClient::new(fail_sock, tok, DEFAULT_MAX_BYTES);
+        let fail_err = fail_client.open("https://example.com/").unwrap_err();
+        assert_eq!(fail_err.error_code(), WIRE_ERR_OPENER_FAILED);
+        fail_handle.shutdown();
     }
 }

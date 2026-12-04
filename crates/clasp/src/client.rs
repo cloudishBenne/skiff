@@ -1,6 +1,8 @@
+use crate::opener::validate_open_url;
 use crate::protocol::{
-    ClaspError, RequestFrame, RequestOp, ResponseStatus, TOKEN_LEN, clamp_max_bytes, read_response,
-    write_request,
+    ClaspError, RequestFrame, RequestOp, ResponseStatus, TOKEN_LEN, WIRE_ERR_INVALID_URL,
+    WIRE_ERR_OPEN_BUDGET_EXHAUSTED, WIRE_ERR_OPEN_DISABLED, WIRE_ERR_OPENER_FAILED,
+    clamp_max_bytes, read_response, write_request,
 };
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -125,11 +127,16 @@ impl ClaspClient {
         self
     }
 
-    fn exchange(&self, op: RequestOp, payload: Vec<u8>) -> Result<Vec<u8>, ClaspError> {
+    fn exchange_with_timeout(
+        &self,
+        op: RequestOp,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ClaspError> {
         verify_client_socket_trust(&self.socket_path)?;
         let mut stream = UnixStream::connect(&self.socket_path)?;
-        stream.set_read_timeout(Some(self.io_timeout))?;
-        stream.set_write_timeout(Some(self.io_timeout))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
 
         let req = RequestFrame {
             op,
@@ -142,21 +149,47 @@ impl ClaspClient {
         match resp.status {
             ResponseStatus::Ok => Ok(resp.payload),
             ResponseStatus::Unauthorized => Err(ClaspError::Unauthorized),
-            ResponseStatus::Denied => Err(ClaspError::Denied(
-                "broker denied this operation (start broker with --allow-get for explicit reads)"
-                    .to_owned(),
-            )),
+            ResponseStatus::Denied => match resp.payload.as_slice() {
+                b if b == WIRE_ERR_OPEN_DISABLED.as_bytes() => Err(ClaspError::Denied(format!(
+                    "{WIRE_ERR_OPEN_DISABLED}: broker denied URL open (start broker with --allow-open)"
+                ))),
+                b if b == WIRE_ERR_OPEN_BUDGET_EXHAUSTED.as_bytes() => Err(ClaspError::Denied(
+                    format!("{WIRE_ERR_OPEN_BUDGET_EXHAUSTED}: broker URL open budget exhausted"),
+                )),
+                _ => Err(ClaspError::Denied(
+                    "broker denied this operation (start broker with --allow-get for explicit reads)"
+                        .to_owned(),
+                )),
+            },
             ResponseStatus::PayloadTooLarge => Err(ClaspError::PayloadTooLarge {
                 size: self.max_bytes.saturating_add(1),
                 limit: self.max_bytes,
             }),
-            ResponseStatus::BackendError => Err(ClaspError::ClipboardUnavailable(
-                "broker clipboard backend failed".to_owned(),
-            )),
+            ResponseStatus::BackendError => {
+                if resp.payload.as_slice() == WIRE_ERR_OPENER_FAILED.as_bytes() {
+                    Err(ClaspError::OpenerFailed(format!(
+                        "{WIRE_ERR_OPENER_FAILED}: local OS URL opener failed"
+                    )))
+                } else {
+                    Err(ClaspError::ClipboardUnavailable(
+                        "broker clipboard backend failed".to_owned(),
+                    ))
+                }
+            }
             ResponseStatus::BadRequest => {
-                Err(ClaspError::Protocol("broker rejected request".to_owned()))
+                if resp.payload.as_slice() == WIRE_ERR_INVALID_URL.as_bytes() {
+                    Err(ClaspError::InvalidUrl(format!(
+                        "{WIRE_ERR_INVALID_URL}: broker rejected URL"
+                    )))
+                } else {
+                    Err(ClaspError::Protocol("broker rejected request".to_owned()))
+                }
             }
         }
+    }
+
+    fn exchange(&self, op: RequestOp, payload: Vec<u8>) -> Result<Vec<u8>, ClaspError> {
+        self.exchange_with_timeout(op, payload, self.io_timeout)
     }
 
     /// Checks broker reachability and authentication.
@@ -189,6 +222,19 @@ impl ClaspClient {
     /// Returns [`ClaspError::Denied`] if broker is set-only, or other [`ClaspError`].
     pub fn get(&self) -> Result<Vec<u8>, ClaspError> {
         self.exchange(RequestOp::Get, Vec::new())
+    }
+
+    /// Validates `url` locally and asks the broker to open it on the local client.
+    ///
+    /// # Errors
+    /// Returns [`ClaspError::InvalidUrl`], [`ClaspError::Denied`], [`ClaspError::OpenerFailed`],
+    /// or transport errors.
+    pub fn open(&self, url: &str) -> Result<(), ClaspError> {
+        validate_open_url(url)?;
+        let open_timeout = self.io_timeout.max(Duration::from_secs(12));
+        let _ =
+            self.exchange_with_timeout(RequestOp::Open, url.as_bytes().to_vec(), open_timeout)?;
+        Ok(())
     }
 }
 

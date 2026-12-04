@@ -7,6 +7,13 @@ pub const TOKEN_LEN: usize = 32;
 pub const HEADER_LEN: usize = 4 + 1 + 1 + TOKEN_LEN + 4;
 pub const DEFAULT_MAX_BYTES: usize = 1_048_576; // 1 MiB
 pub const HARD_MAX_BYTES: usize = 4_194_304; // 4 MiB
+pub const MAX_OPEN_URL_BYTES: usize = 4096;
+pub const DEFAULT_MAX_OPENS: u32 = 3;
+
+pub const WIRE_ERR_OPEN_DISABLED: &str = "open_disabled";
+pub const WIRE_ERR_OPEN_BUDGET_EXHAUSTED: &str = "open_budget_exhausted";
+pub const WIRE_ERR_INVALID_URL: &str = "invalid_url";
+pub const WIRE_ERR_OPENER_FAILED: &str = "opener_failed";
 
 /// Request opcodes (client -> broker).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,6 +22,7 @@ pub enum RequestOp {
     Ping = 1,
     Set = 2,
     Get = 3,
+    Open = 4,
 }
 
 impl RequestOp {
@@ -27,6 +35,7 @@ impl RequestOp {
             1 => Ok(Self::Ping),
             2 => Ok(Self::Set),
             3 => Ok(Self::Get),
+            4 => Ok(Self::Open),
             _ => Err(ClaspError::Protocol(format!(
                 "unknown request opcode {byte}"
             ))),
@@ -66,7 +75,7 @@ impl ResponseStatus {
     }
 }
 
-/// Structured error type for Clasp operations. Never includes clipboard payloads.
+/// Structured error type for Clasp operations. Never includes clipboard payloads or URL secrets.
 #[derive(Debug)]
 pub enum ClaspError {
     Io(io::Error),
@@ -76,6 +85,30 @@ pub enum ClaspError {
     PayloadTooLarge { size: usize, limit: usize },
     ClipboardUnavailable(String),
     InvalidConfig(String),
+    InvalidUrl(String),
+    OpenerFailed(String),
+}
+
+impl ClaspError {
+    /// Stable machine-readable error code for JSON and wire diagnostics.
+    #[must_use]
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io_error",
+            Self::Protocol(_) => "protocol_error",
+            Self::Unauthorized => "unauthorized",
+            Self::Denied(msg) if msg.starts_with(WIRE_ERR_OPEN_DISABLED) => WIRE_ERR_OPEN_DISABLED,
+            Self::Denied(msg) if msg.starts_with(WIRE_ERR_OPEN_BUDGET_EXHAUSTED) => {
+                WIRE_ERR_OPEN_BUDGET_EXHAUSTED
+            }
+            Self::Denied(_) => "denied",
+            Self::PayloadTooLarge { .. } => "payload_too_large",
+            Self::ClipboardUnavailable(_) => "clipboard_unavailable",
+            Self::InvalidConfig(_) => "invalid_config",
+            Self::InvalidUrl(_) => WIRE_ERR_INVALID_URL,
+            Self::OpenerFailed(_) => WIRE_ERR_OPENER_FAILED,
+        }
+    }
 }
 
 impl fmt::Display for ClaspError {
@@ -93,6 +126,8 @@ impl fmt::Display for ClaspError {
             }
             Self::ClipboardUnavailable(msg) => write!(f, "clipboard backend unavailable: {msg}"),
             Self::InvalidConfig(msg) => write!(f, "invalid configuration: {msg}"),
+            Self::InvalidUrl(msg) => write!(f, "invalid URL: {msg}"),
+            Self::OpenerFailed(msg) => write!(f, "URL opener failed: {msg}"),
         }
     }
 }
