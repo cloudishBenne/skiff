@@ -88,7 +88,7 @@ impl Palette {
                 "meta" if key == "theme" && !val.trim().is_empty() => {
                     file_theme = Some(val.trim().to_owned());
                 }
-                "symbols" => match key {
+                "symbols" if is_safe_symbol(&val) => match key {
                     "ok" => palette.sym_ok = val,
                     "next" => palette.sym_next = val,
                     "warn" => palette.sym_warn = val,
@@ -482,9 +482,13 @@ fn parse_kv_string(line: &str) -> Option<(&str, String)> {
     Some((key, inner.to_owned()))
 }
 
+fn is_safe_symbol(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(char::is_control)
+}
+
 fn parse_hex(raw: &str) -> Option<RgbColor> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -634,5 +638,20 @@ destructive = "#ffdedb"
 
         let override_pal = Palette::parse_toml_str(sample, Some("dark"));
         assert_eq!(override_pal.primary, RgbColor(0x73, 0x9a, 0xff));
+    }
+
+    #[test]
+    fn rejects_control_chars_in_symbols_and_non_ascii_6byte_hex_without_panic() {
+        let malicious = "[symbols]\nok = \"\x1b[31mEVIL\"\nfocus_bar = \"a\nb\"\n\n\
+                         [themes.dark]\nprimary = \"#äöü\"\nsecondary = \"äöü\"\n";
+        let pal = Palette::parse_toml_str(malicious, None);
+        assert_eq!(pal.sym_ok, "✓");
+        assert_eq!(pal.sym_focus_bar, "▎");
+        assert_eq!(pal.primary, Palette::default().primary);
+        assert_eq!(pal.secondary, Palette::default().secondary);
+
+        let r = Renderer::with_caps(pal, true, true, false);
+        assert!(!r.ok_line("safe").contains('\x1b'));
+        assert!(!r.header("skiff", "ws").contains('\x1b'));
     }
 }

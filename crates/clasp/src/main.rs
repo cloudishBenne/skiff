@@ -549,6 +549,20 @@ mod tests {
             .try_get_matches_from(["clasp", "-h"])
             .unwrap_err();
         assert!(render_clap_error(&color_err, true).contains("38;2;115;154;255"));
+
+        // Verify wrap_help wraps every line within 47 columns for Termux.
+        let wrapped_err = style_clap_command(Cli::command(), &Palette::default(), false)
+            .term_width(47)
+            .try_get_matches_from(["clasp", "--help"])
+            .unwrap_err();
+        let wrapped = render_clap_error(&wrapped_err, false);
+        for line in wrapped.lines() {
+            assert!(
+                line.chars().count() <= 47,
+                "clasp --help line exceeds 47 cols ({} chars): {line:?}",
+                line.chars().count()
+            );
+        }
     }
 
     #[test]

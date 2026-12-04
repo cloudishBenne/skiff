@@ -13,7 +13,7 @@ use skiff::converge::{ConvergeOptions, converge};
 use skiff::probe::{NetworkProber, SystemProber};
 use skiff::ssh::{
     ClaspSession, build_exec_ssh_command, build_interactive_ssh_command,
-    build_list_sessions_ssh_command, prepare_control_socket,
+    build_list_sessions_ssh_command, prepare_control_socket, validate_clasp_ssh_extra_args,
 };
 use skiff::style::{Renderer, parse_cli_styled};
 use skiff::wol::UdpWolSender;
@@ -649,6 +649,9 @@ fn cmd_connect(
 ) -> Result<i32, String> {
     let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
     let use_clasp = args.clasp || profile.clasp.enabled;
+    if use_clasp {
+        validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
+    }
     let allow_get = args.allow_clasp_get || profile.clasp.allow_get;
     let max_gets = if allow_get {
         let budget = args.clasp_max_gets.or(profile.clasp.max_gets).unwrap_or(1);
@@ -1350,6 +1353,26 @@ mod tests {
             .try_get_matches_from(["skiff", "-h"])
             .unwrap_err();
         assert!(render_clap_error(&color_err, true).contains("38;2;115;154;255"));
+
+        // Verify wrap_help wraps every line within 47 columns for Termux.
+        for argv in [
+            vec!["skiff", "-h"],
+            vec!["skiff", "--help"],
+            vec!["skiff", "clip", "-h"],
+        ] {
+            let wrapped_err = style_clap_command(Cli::command(), &Palette::default(), false)
+                .term_width(47)
+                .try_get_matches_from(argv.clone())
+                .unwrap_err();
+            let wrapped = render_clap_error(&wrapped_err, false);
+            for line in wrapped.lines() {
+                assert!(
+                    line.chars().count() <= 47,
+                    "{argv:?} line exceeds 47 cols ({} chars): {line:?}",
+                    line.chars().count()
+                );
+            }
+        }
     }
 
     #[test]

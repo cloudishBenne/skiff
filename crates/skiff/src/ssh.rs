@@ -4,14 +4,14 @@ use clasp::broker::{BrokerHandle, BrokerPolicy, start_background};
 use clasp::protocol::{clamp_max_bytes, encode_token_hex, generate_token};
 use std::env;
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, Permissions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 
 /// Safe upper bound for OpenSSH `ControlPath` length in bytes.
@@ -23,6 +23,28 @@ pub const MAX_CONTROL_PATH_BYTES: usize = 88;
 
 const CONTROL_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
+const CONTROL_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_LOCK_STALE_AGE: Duration = Duration::from_secs(15);
+const CLASP_PROVISION_TIMEOUT: Duration = Duration::from_secs(90);
+const CLASP_PROVISION_MAX_STDOUT_BYTES: usize = 4096;
+
+/// Result of a bounded OpenSSH `ControlMaster` liveness check (`ssh -O check`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlCheckStatus {
+    Live,
+    Dead,
+    Timeout,
+}
+
+/// Outcome of the race-safe control-socket check/eviction state machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvictOutcome {
+    Missing,
+    Live,
+    Evicted,
+    ReplacedByPeer,
+    TimedOut,
+}
 
 /// Safe POSIX single-quote escaping (`'` -> `'\''`).
 #[must_use]
@@ -53,8 +75,94 @@ pub struct ControlSocketSpec {
     pub persist_secs: u64,
 }
 
+/// Forward parameters needed by [`build_interactive_ssh_command`] when Clasp is active.
+#[derive(Clone, Debug)]
+struct ClaspForwardSpec<'a> {
+    remote: &'a str,
+    local: PathBuf,
+    control: Option<&'a ControlSocketSpec>,
+}
+
 fn current_euid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Validates that `extra_args` does not enable SSH agent forwarding (`-A` or `ForwardAgent != no`)
+/// while Clasp is active, protecting `SSH_AUTH_SOCK` (e.g. Signet) from remote exposure.
+///
+/// # Errors
+/// Returns a clear error if agent forwarding is requested in `extra_args`.
+pub fn validate_clasp_ssh_extra_args(extra_args: &[String]) -> Result<(), String> {
+    const VALUE_TAKING_FLAGS: &[u8] = b"bBcDEeFIiJLlmOpQRSWw";
+
+    let mut i = 0_usize;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-A" {
+            return Err(
+                "refusing `-A` (SSH agent forwarding) in ssh.extra_args while Clasp is active"
+                    .to_owned(),
+            );
+        }
+        if arg == "-o" {
+            if let Some(opt) = extra_args.get(i + 1) {
+                reject_forward_agent_option(opt)?;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(attached_opt) = arg.strip_prefix("-o")
+            && !attached_opt.is_empty()
+        {
+            reject_forward_agent_option(attached_opt)?;
+            i += 1;
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('-')
+            && !cluster.is_empty()
+            && !cluster.starts_with('-')
+        {
+            let bytes = cluster.as_bytes();
+            let first = bytes[0];
+            if VALUE_TAKING_FLAGS.contains(&first) {
+                // Either `-i value` (separate arg) or `-ivalue` (attached arg): never scan value as flags.
+                i += if bytes.len() == 1 { 2 } else { 1 };
+                continue;
+            }
+            if bytes.contains(&b'A') {
+                return Err(format!(
+                    "refusing `{arg}` (SSH agent forwarding) in ssh.extra_args while Clasp is active"
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn reject_forward_agent_option(raw_opt: &str) -> Result<(), String> {
+    let trimmed = raw_opt.trim();
+    let split = trimmed
+        .find(['=', ' ', '\t'])
+        .map(|idx| (&trimmed[..idx], trimmed[idx + 1..].trim()));
+    if let Some((key, raw_val)) = split
+        && key.eq_ignore_ascii_case("forwardagent")
+    {
+        let val = raw_val
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\''))
+            .trim();
+        if !val.eq_ignore_ascii_case("no") {
+            return Err(format!(
+                "refusing `ForwardAgent={raw_val}` in ssh.extra_args while Clasp is active \
+                 (Clasp is clipboard-only and disables remote SSH agent forwarding)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 digest (zero external dependencies, `#![forbid(unsafe_code)]`).
@@ -151,7 +259,8 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// Computes a deterministic short socket filename (`s-<16hex>.sock`, 23 bytes) from the SSH
-/// destination, port, config file, and identity file so `ControlPath` never overflows `sun_path`.
+/// destination, port, config file, identity file, and `extra_args` so distinct profiles
+/// (e.g. different `ProxyJump`/`IdentityAgent`) never collide and `ControlPath` fits `sun_path`.
 #[must_use]
 pub fn compute_control_socket_name(ssh: &SshConfig, destination: &str) -> String {
     let mut material = Vec::new();
@@ -166,6 +275,15 @@ pub fn compute_control_socket_name(ssh: &SshConfig, destination: &str) -> String
     if let Some(id) = &ssh.identity_file {
         material.extend_from_slice(id.trim().as_bytes());
     }
+    material.push(0);
+    let extra_count = u64::try_from(ssh.extra_args.len()).unwrap_or(u64::MAX);
+    material.extend_from_slice(&extra_count.to_be_bytes());
+    for extra in &ssh.extra_args {
+        let len = u64::try_from(extra.len()).unwrap_or(u64::MAX);
+        material.extend_from_slice(&len.to_be_bytes());
+        material.extend_from_slice(extra.as_bytes());
+        material.push(0);
+    }
 
     let digest = sha256(&material);
     let mut name = String::with_capacity(23);
@@ -177,13 +295,25 @@ pub fn compute_control_socket_name(ssh: &SshConfig, destination: &str) -> String
     name
 }
 
+fn validate_control_dir_path(dir: &Path) -> Result<(), String> {
+    let raw = dir.to_string_lossy();
+    if !dir.is_absolute() || raw.contains(['%', '\n', '\r', '\0']) {
+        return Err(format!(
+            "invalid SSH control dir {}: must be an absolute path without '%' or control characters",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Pure, deterministic `ControlPath` resolver for unit tests and runtime callers.
 ///
 /// Guarantees the resolved absolute path is `<= MAX_CONTROL_PATH_BYTES` (88 bytes, well below the
-/// 108-byte Unix `sun_path` limit even with OpenSSH's 17-byte temporary bind suffix).
+/// 108-byte Unix `sun_path` limit even with OpenSSH's 17-byte temporary bind suffix) and contains
+/// no `%` tokens or control characters (across `control_dir`, `XDG_RUNTIME_DIR`, `PREFIX`, and fallback).
 ///
 /// # Errors
-/// Returns an error if a custom `ssh.control_dir` would produce a path exceeding the `sun_path` limit.
+/// Returns an error if a custom `ssh.control_dir` is invalid or exceeds the `sun_path` limit.
 pub fn resolve_control_socket_with_env(
     ssh: &SshConfig,
     destination: &str,
@@ -218,13 +348,7 @@ fn resolve_control_dir_with_env(
     uid: Option<u32>,
 ) -> Result<PathBuf, String> {
     if let Some(custom) = custom_dir {
-        let raw = custom.to_string_lossy();
-        if !custom.is_absolute() || raw.contains(['%', '\n', '\r', '\0']) {
-            return Err(format!(
-                "invalid ssh.control_dir {}: must be an absolute path without '%' or control characters",
-                custom.display()
-            ));
-        }
+        validate_control_dir_path(custom)?;
         let candidate = custom.join(filename);
         let byte_len = candidate.as_os_str().len();
         if byte_len > MAX_CONTROL_PATH_BYTES {
@@ -238,13 +362,10 @@ fn resolve_control_dir_with_env(
     }
 
     let mut candidates = Vec::new();
-    if let Some(xdg) = xdg_runtime_dir
-        .map(str::trim)
-        .filter(|s| s.starts_with('/'))
-    {
+    if let Some(xdg) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
         candidates.push(PathBuf::from(xdg).join("skf"));
     }
-    if let Some(pfx) = prefix.map(str::trim).filter(|s| s.starts_with('/')) {
+    if let Some(pfx) = prefix.map(str::trim).filter(|s| !s.is_empty()) {
         candidates.push(PathBuf::from(pfx).join("tmp/skf"));
     }
     let fallback_name = match uid {
@@ -254,7 +375,9 @@ fn resolve_control_dir_with_env(
     candidates.push(PathBuf::from("/tmp").join(fallback_name));
 
     for dir in candidates {
-        if dir.join(filename).as_os_str().len() <= MAX_CONTROL_PATH_BYTES {
+        if validate_control_dir_path(&dir).is_ok()
+            && dir.join(filename).as_os_str().len() <= MAX_CONTROL_PATH_BYTES
+        {
             return Ok(dir);
         }
     }
@@ -267,7 +390,7 @@ fn resolve_control_dir_with_env(
 /// Resolves the `ControlMaster` socket path from the current process environment.
 ///
 /// # Errors
-/// Returns an error if a custom `ssh.control_dir` exceeds the `sun_path` safety limit.
+/// Returns an error if a custom `ssh.control_dir` is invalid or exceeds the `sun_path` safety limit.
 pub fn resolve_control_socket(
     ssh: &SshConfig,
     destination: &str,
@@ -287,9 +410,10 @@ pub fn resolve_control_socket(
 /// unsafe directories.
 ///
 /// # Errors
-/// Returns an error if `dir` is a symlink, non-directory, group/world-accessible, or owned by
-/// another user.
+/// Returns an error if `dir` is invalid, a symlink, non-directory, group/world-accessible, or
+/// owned by another user.
 pub fn ensure_secure_control_dir(dir: &Path) -> Result<(), String> {
+    validate_control_dir_path(dir)?;
     if !dir.exists() {
         let mut builder = DirBuilder::new();
         builder.recursive(true).mode(0o700);
@@ -325,14 +449,79 @@ pub fn ensure_secure_control_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Safely removes a stale Unix-domain control socket inside our verified `0700` control directory.
-///
-/// Refuses to remove symlinks, regular files, paths outside `control_dir`, or sockets owned by
-/// another user.
-///
-/// # Errors
-/// Returns an error if directory trust checks fail or the target path is not an owned Unix socket.
-pub fn safe_remove_stale_socket(control_dir: &Path, socket_path: &Path) -> Result<bool, String> {
+/// RAII per-socket lockfile guard preventing concurrent `skiff` instances from racing check/evict.
+struct ControlLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for ControlLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_control_lock(
+    control_dir: &Path,
+    socket_path: &Path,
+) -> Result<ControlLockGuard, String> {
+    ensure_secure_control_dir(control_dir)?;
+    let sock_name = socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid control socket path {}", socket_path.display()))?;
+    let lock_path = control_dir.join(format!("{sock_name}.lock"));
+
+    let deadline = Instant::now() + CONTROL_LOCK_WAIT_TIMEOUT;
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                return Ok(ControlLockGuard { path: lock_path });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::symlink_metadata(&lock_path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && current_euid().is_none_or(|euid| meta.uid() == euid)
+                    && let Ok(modified) = meta.modified()
+                    && SystemTime::now()
+                        .duration_since(modified)
+                        .is_ok_and(|age| age >= CONTROL_LOCK_STALE_AGE)
+                {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(format!(
+                        "timed out waiting for SSH control socket lock {}",
+                        lock_path.display()
+                    ));
+                }
+                thread::sleep(rem.min(Duration::from_millis(25)));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to acquire SSH control socket lock {}: {err}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Safely removes a stale Unix-domain control socket inside our verified `0700` control directory,
+/// optionally requiring an exact `(dev, ino)` match so a newly rebound socket is never deleted.
+fn safe_remove_stale_socket_inner(
+    control_dir: &Path,
+    socket_path: &Path,
+    expected_identity: Option<(u64, u64)>,
+) -> Result<bool, String> {
     ensure_secure_control_dir(control_dir)?;
     if socket_path.parent() != Some(control_dir) {
         return Err(format!(
@@ -365,40 +554,180 @@ pub fn safe_remove_stale_socket(control_dir: &Path, socket_path: &Path) -> Resul
             socket_path.display()
         ));
     }
-    fs::remove_file(socket_path).map_err(|err| {
-        format!(
+    if let Some((expected_dev, expected_ino)) = expected_identity
+        && (meta.dev() != expected_dev || meta.ino() != expected_ino)
+    {
+        // A concurrent peer replaced the socket with a fresh inode; do NOT remove it.
+        return Ok(false);
+    }
+    match fs::remove_file(socket_path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
             "failed to remove stale control socket {}: {err}",
             socket_path.display()
-        )
-    })?;
-    Ok(true)
+        )),
+    }
 }
 
-/// Runs a helper command with `stdin/stdout/stderr = null` and a strict wall-clock deadline.
-/// Kills and reaps the child if it exceeds `timeout`, returning `Ok(false)`.
-fn run_bounded_check(cmd: &mut Command, timeout: Duration) -> Result<bool, String> {
-    let mut child = cmd
+/// Safely removes a stale Unix-domain control socket inside our verified `0700` control directory.
+///
+/// Refuses to remove symlinks, regular files, paths outside `control_dir`, or sockets owned by
+/// another user.
+///
+/// # Errors
+/// Returns an error if directory trust checks fail or the target path is not an owned Unix socket.
+pub fn safe_remove_stale_socket(control_dir: &Path, socket_path: &Path) -> Result<bool, String> {
+    safe_remove_stale_socket_inner(control_dir, socket_path, None)
+}
+
+/// RAII guard ensuring spawned helper subprocesses are always killed and reaped on early return.
+struct ChildReapGuard(Option<Child>);
+
+impl ChildReapGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+/// Runs a helper command with `stdin/stdout/stderr = null` and a strict wall-clock deadline,
+/// distinguishing `Live` (exit 0), `Dead` (non-zero exit), and `Timeout` (killed & reaped).
+fn run_bounded_check(cmd: &mut Command, timeout: Duration) -> Result<ControlCheckStatus, String> {
+    let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| format!("failed to spawn control check: {err}"))?;
+    let mut guard = ChildReapGuard::new(child);
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(status) = child
+        let Some(child_ref) = guard.as_mut() else {
+            return Ok(ControlCheckStatus::Dead);
+        };
+        if let Some(status) = child_ref
             .try_wait()
             .map_err(|err| format!("failed polling control check: {err}"))?
         {
-            return Ok(status.success());
+            guard.0 = None;
+            return Ok(if status.success() {
+                ControlCheckStatus::Live
+            } else {
+                ControlCheckStatus::Dead
+            });
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(false);
+            guard.kill_and_reap();
+            return Ok(ControlCheckStatus::Timeout);
         }
         thread::sleep(rem.min(Duration::from_millis(20)));
     }
+}
+
+/// Runs a subprocess piping `stdin_bytes` privately over stdin, capturing at most
+/// `max_stdout_bytes` from stdout, and enforcing a strict wall-clock deadline with RAII cleanup.
+fn run_bounded_stdin_stdout(
+    cmd: &mut Command,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("failed to spawn ssh for Clasp provisioning: {err}"))?;
+    let mut guard = ChildReapGuard::new(child);
+
+    let mut stdin = guard
+        .as_mut()
+        .and_then(|c| c.stdin.take())
+        .ok_or_else(|| "missing stdin pipe for Clasp provisioning".to_owned())?;
+    let stdout = guard
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or_else(|| "missing stdout pipe for Clasp provisioning".to_owned())?;
+
+    let payload = stdin_bytes.to_vec();
+    let writer = thread::spawn(move || -> io::Result<()> {
+        let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
+        drop(stdin);
+        res
+    });
+
+    let cap = u64::try_from(max_stdout_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        stdout.take(cap).read_to_end(&mut buf)?;
+        Ok(buf)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        let Some(child_ref) = guard.as_mut() else {
+            return Err("Clasp provisioning child unexpectedly missing".to_owned());
+        };
+        if let Some(st) = child_ref
+            .try_wait()
+            .map_err(|err| format!("failed waiting for Clasp provisioning: {err}"))?
+        {
+            guard.0 = None;
+            break st;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            guard.kill_and_reap();
+            let _ = writer.join();
+            let _ = reader.join();
+            return Err(format!(
+                "remote Clasp provisioning timed out after {}s",
+                timeout.as_secs()
+            ));
+        }
+        thread::sleep(rem.min(Duration::from_millis(20)));
+    };
+
+    let write_res = writer
+        .join()
+        .map_err(|_| "Clasp token writer thread panicked".to_owned())?;
+    let out_bytes = reader
+        .join()
+        .map_err(|_| "Clasp stdout reader thread panicked".to_owned())?
+        .map_err(|err| format!("failed reading Clasp provisioning output: {err}"))?;
+
+    if let Err(err) = write_res
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(format!("failed to pipe Clasp token: {err}"));
+    }
+    if out_bytes.len() > max_stdout_bytes {
+        return Err(format!(
+            "remote Clasp provisioning output exceeded {max_stdout_bytes} bytes"
+        ));
+    }
+    if !status.success() {
+        return Err(format!("remote Clasp provisioning failed ({status})"));
+    }
+    Ok(out_bytes)
 }
 
 fn build_control_ctl_command(
@@ -418,34 +747,78 @@ fn build_control_ctl_command(
     cmd
 }
 
-/// Evicts a dead/wedged `ControlMaster` socket if it fails a bounded liveness probe.
+/// Race-safe control-socket check/eviction under a per-socket lockfile:
+/// - `Live`: leaves socket intact.
+/// - `Timeout`: NEVER deletes socket (returns `EvictOutcome::TimedOut`).
+/// - `Dead`: attempts bounded `ssh -O exit`, then removes socket ONLY if `(dev, ino)` still matches.
 fn evict_if_stale_with<F>(
     spec: &ControlSocketSpec,
     ssh_config_file: Option<&str>,
     destination: &str,
-    is_live: F,
-) -> Result<bool, String>
+    check_status: F,
+) -> Result<EvictOutcome, String>
 where
-    F: FnOnce(&Path) -> bool,
+    F: FnOnce(&Path) -> ControlCheckStatus,
 {
     ensure_secure_control_dir(&spec.dir)?;
-    if fs::symlink_metadata(&spec.path).is_err() {
-        return Ok(false);
+    let _lock = acquire_control_lock(&spec.dir, &spec.path)?;
+
+    let initial_meta = match fs::symlink_metadata(&spec.path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(EvictOutcome::Missing),
+        Err(err) => {
+            return Err(format!(
+                "failed to stat control socket {}: {err}",
+                spec.path.display()
+            ));
+        }
+    };
+    if initial_meta.file_type().is_symlink() || !initial_meta.file_type().is_socket() {
+        return Err(format!(
+            "refusing non-socket path at ControlPath {}",
+            spec.path.display()
+        ));
     }
-    if is_live(&spec.path) {
-        return Ok(false);
+    if let Some(euid) = current_euid()
+        && initial_meta.uid() != euid
+    {
+        return Err(format!(
+            "refusing ControlPath {} not owned by current user",
+            spec.path.display()
+        ));
     }
-    let mut exit_cmd =
-        build_control_ctl_command(ssh_config_file, &spec.path, destination, &["-O", "exit"]);
-    let _ = run_bounded_check(&mut exit_cmd, CONTROL_EXIT_TIMEOUT);
-    safe_remove_stale_socket(&spec.dir, &spec.path)
+    let expected_identity = (initial_meta.dev(), initial_meta.ino());
+
+    match check_status(&spec.path) {
+        ControlCheckStatus::Live => Ok(EvictOutcome::Live),
+        ControlCheckStatus::Timeout => Ok(EvictOutcome::TimedOut),
+        ControlCheckStatus::Dead => {
+            let mut exit_cmd = build_control_ctl_command(
+                ssh_config_file,
+                &spec.path,
+                destination,
+                &["-O", "exit"],
+            );
+            let _ = run_bounded_check(&mut exit_cmd, CONTROL_EXIT_TIMEOUT);
+            let removed =
+                safe_remove_stale_socket_inner(&spec.dir, &spec.path, Some(expected_identity))?;
+            if removed {
+                Ok(EvictOutcome::Evicted)
+            } else {
+                Ok(EvictOutcome::ReplacedByPeer)
+            }
+        }
+    }
 }
 
-/// Ensures the `0700` control directory exists and auto-evicts any dead/wedged `ControlMaster`
-/// socket (e.g. after Android sleep or Wi-Fi/5G roam) using a bounded `ssh -O check`.
+/// Ensures the `0700` control directory exists and safely evicts confirmed-dead `ControlMaster`
+/// sockets (e.g. after Android sleep or Wi-Fi/5G roam) using a bounded `ssh -O check`.
+///
+/// Refuses to delete a socket whose liveness check timed out (fail-closed against racing active masters).
 ///
 /// # Errors
-/// Returns an error if the control directory is untrusted or path limits are exceeded.
+/// Returns an error if the control directory is untrusted, path limits are exceeded, or the
+/// liveness check times out.
 pub fn prepare_control_socket(
     ssh: &SshConfig,
     destination: &str,
@@ -454,11 +827,20 @@ pub fn prepare_control_socket(
         return Ok(None);
     };
     let cfg = ssh.config_file.as_deref();
-    let _ = evict_if_stale_with(&spec, cfg, destination, |path| {
+    match evict_if_stale_with(&spec, cfg, destination, |path| {
         let mut check_cmd = build_control_ctl_command(cfg, path, destination, &["-O", "check"]);
-        run_bounded_check(&mut check_cmd, CONTROL_CHECK_TIMEOUT).unwrap_or(false)
-    })?;
-    Ok(Some(spec))
+        run_bounded_check(&mut check_cmd, CONTROL_CHECK_TIMEOUT)
+            .unwrap_or(ControlCheckStatus::Timeout)
+    })? {
+        EvictOutcome::Missing
+        | EvictOutcome::Live
+        | EvictOutcome::Evicted
+        | EvictOutcome::ReplacedByPeer => Ok(Some(spec)),
+        EvictOutcome::TimedOut => Err(format!(
+            "SSH ControlMaster liveness check timed out for {}; refusing to remove socket while state is uncertain",
+            spec.path.display()
+        )),
+    }
 }
 
 /// Appends OpenSSH `ControlMaster` multiplexing options for `spec`.
@@ -473,6 +855,56 @@ pub fn append_control_master_args(cmd: &mut Command, spec: &ControlSocketSpec) {
     cmd.args(["-o", &persist]);
 }
 
+/// Builds the OpenSSH command used by [`ClaspSession::start`] to provision the remote runtime dir
+/// and `0600` token file over stdin while blocking remote SSH agent forwarding (`-a`, `ForwardAgent=no`).
+///
+/// # Errors
+/// Returns an error if `ssh.extra_args` attempts to enable SSH agent forwarding.
+pub fn build_clasp_provision_ssh_command(
+    ssh: &SshConfig,
+    destination: &str,
+    control: &ControlSocketSpec,
+    provision_cmd: &str,
+) -> Result<Command, String> {
+    validate_clasp_ssh_extra_args(&ssh.extra_args)?;
+    let mut cmd = Command::new("ssh");
+    append_base_ssh_args(&mut cmd, ssh, true);
+    // Explicitly disable remote agent forwarding after `extra_args` (overrides `~/.ssh/config`).
+    cmd.args(["-a", "-o", "ForwardAgent=no"]);
+    append_control_master_args(&mut cmd, control);
+    cmd.arg("-T").arg("--").arg(destination).arg(provision_cmd);
+    Ok(cmd)
+}
+
+/// RAII cleanup guard for an ephemeral `ControlMaster` created inside `ClaspSession::start`.
+struct EphemeralControlGuard {
+    active: bool,
+    spec: ControlSocketSpec,
+    destination: String,
+    ssh_config_file: Option<String>,
+}
+
+impl EphemeralControlGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for EphemeralControlGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut exit_cmd = build_control_ctl_command(
+                self.ssh_config_file.as_deref(),
+                &self.spec.path,
+                &self.destination,
+                &["-O", "exit"],
+            );
+            let _ = run_bounded_check(&mut exit_cmd, CONTROL_EXIT_TIMEOUT);
+            let _ = safe_remove_stale_socket(&self.spec.dir, &self.spec.path);
+        }
+    }
+}
+
 /// Active per-connection Clasp tunnel context.
 ///
 /// Uses an owner-only remote runtime directory (`$HOME/.cache/skiff`, mode `0700`) and updates
@@ -480,7 +912,8 @@ pub fn append_control_master_args(cmd: &mut Command, spec: &ControlSocketSpec) {
 /// Zellij panes automatically pick up the refreshed broker after SSH reconnects.
 ///
 /// Shares a single OpenSSH `ControlMaster` connection with [`build_interactive_ssh_command`] so
-/// `skiff connect --clasp` performs at most ONE SSH authentication (one Signet prompt).
+/// `skiff connect --clasp` performs at most ONE SSH authentication (one Signet prompt), while
+/// strictly disabling remote SSH agent forwarding (`-a`, `ForwardAgent=no`).
 pub struct ClaspSession {
     _temp_dir: TempDir,
     broker: BrokerHandle,
@@ -497,11 +930,11 @@ pub struct ClaspSession {
 impl ClaspSession {
     /// Starts a local Clasp Unix-socket broker and provisions an owner-only remote runtime dir,
     /// `0600` token file (over stdin, never in `argv`), and atomic `clasp-current.*` locators
-    /// over a shared `ControlMaster` connection (single auth / Signet-ready).
+    /// over a shared `ControlMaster` connection (single auth / Signet-ready, bounded deadline).
     ///
     /// # Errors
-    /// Returns an error if policy validation, clipboard backend, local socket, or remote
-    /// provisioning fails.
+    /// Returns an error if agent-forwarding validation, policy validation, clipboard backend,
+    /// local socket, or remote provisioning fails or times out.
     #[allow(clippy::too_many_lines)]
     pub fn start(
         ssh: &SshConfig,
@@ -510,6 +943,8 @@ impl ClaspSession {
         max_gets: Option<u32>,
         max_bytes: usize,
     ) -> Result<Self, String> {
+        validate_clasp_ssh_extra_args(&ssh.extra_args)?;
+
         let backend: Arc<dyn ClipboardBackend> = Arc::from(
             detect_backend(BackendKind::Auto)
                 .map_err(|err| format!("cannot start Clasp bridge: {err}"))?,
@@ -580,6 +1015,13 @@ impl ClaspSession {
                 )
             };
 
+        let mut ephemeral_guard = EphemeralControlGuard {
+            active: ephemeral_control,
+            spec: control_spec.clone(),
+            destination: destination.to_owned(),
+            ssh_config_file: ssh.config_file.clone(),
+        };
+
         // Provision remote owner-only 0700 dir + 0600 token file over stdin + resolve remote $HOME.
         // Run with `interactive = true` (no BatchMode=yes) so Signet/FIDO2/passphrase auth can
         // complete ONCE on `/dev/tty` while the token streams privately over stdin.
@@ -594,53 +1036,25 @@ impl ClaspSession {
              mv -f \"$dir/clasp-current.tok.tmp\" \"$dir/clasp-current.tok\" && \
              printf '%s\\n' \"$dir\""
         );
-        let mut child = Command::new("ssh");
-        append_base_ssh_args(&mut child, ssh, true);
-        append_control_master_args(&mut child, &control_spec);
-        child
-            .arg("-T")
-            .arg("--")
-            .arg(destination)
-            .arg(provision_cmd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut child_cmd =
+            build_clasp_provision_ssh_command(ssh, destination, &control_spec, &provision_cmd)?;
+        let token_line = format!("{token_hex}\n");
+        let stdout_bytes = run_bounded_stdin_stdout(
+            &mut child_cmd,
+            token_line.as_bytes(),
+            CLASP_PROVISION_TIMEOUT,
+            CLASP_PROVISION_MAX_STDOUT_BYTES,
+        )?;
 
-        let mut spawned = child
-            .spawn()
-            .map_err(|err| format!("failed to spawn ssh for Clasp provisioning: {err}"))?;
-        if let Some(mut stdin) = spawned.stdin.take() {
-            stdin
-                .write_all(format!("{token_hex}\n").as_bytes())
-                .map_err(|err| format!("failed to pipe Clasp token: {err}"))?;
-        }
-        let output = spawned
-            .wait_with_output()
-            .map_err(|err| format!("failed waiting for Clasp provisioning: {err}"))?;
-        if !output.status.success() {
-            if ephemeral_control {
-                let mut exit_cmd = build_control_ctl_command(
-                    ssh.config_file.as_deref(),
-                    &control_spec.path,
-                    destination,
-                    &["-O", "exit"],
-                );
-                let _ = run_bounded_check(&mut exit_cmd, CONTROL_EXIT_TIMEOUT);
-                let _ = safe_remove_stale_socket(&control_spec.dir, &control_spec.path);
-            }
-            return Err(format!(
-                "remote Clasp provisioning failed ({})",
-                output.status
-            ));
-        }
-
-        let remote_dir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let remote_dir = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
         if remote_dir.is_empty()
             || !remote_dir.starts_with('/')
             || remote_dir.contains(['\n', '\r', ':', '\0'])
         {
             return Err("remote Clasp provisioning returned invalid directory path".to_owned());
         }
+
+        ephemeral_guard.disarm();
 
         Ok(Self {
             _temp_dir: temp_dir,
@@ -701,8 +1115,8 @@ impl Drop for ClaspSession {
 
 /// Appends common safe OpenSSH flags (port, config file, identity, keepalives).
 ///
-/// Preserves `SSH_AUTH_SOCK`, `*-cert.pub`, and FIDO2 resident keys (`id_ed25519_sk_rk`) by never
-/// setting `IdentityAgent=none` or `IdentitiesOnly=yes`.
+/// Preserves local `SSH_AUTH_SOCK`, `*-cert.pub`, and FIDO2 resident keys (`id_ed25519_sk_rk`) by
+/// never setting `IdentityAgent=none` or `IdentitiesOnly=yes`.
 pub fn append_base_ssh_args(cmd: &mut Command, ssh: &SshConfig, interactive: bool) {
     if let Some(cfg) = &ssh.config_file
         && !cfg.trim().is_empty()
@@ -782,52 +1196,72 @@ pub fn build_remote_entrypoint(
     }
 }
 
-/// Builds the full interactive OpenSSH `Command` ready to execute.
-///
-/// Reuses the shared `ControlMaster` socket (and when `clasp` is active, forwards ONLY the Clasp
-/// clipboard Unix socket over that same single SSH connection).
-///
-/// # Errors
-/// Returns an error if destination, control socket, or remote entrypoint cannot be constructed.
-pub fn build_interactive_ssh_command(
+fn build_interactive_ssh_command_inner(
     profile: &ProfileConfig,
     resolved_host: &str,
-    session_override: Option<&str>,
-    clasp: Option<&ClaspSession>,
+    remote_cmd: &str,
+    clasp: Option<&ClaspForwardSpec<'_>>,
 ) -> Result<(Command, String), String> {
     let destination = profile
         .ssh
         .destination(Some(resolved_host))
         .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
 
-    let remote_cmd = build_remote_entrypoint(profile, session_override, clasp)?;
-    let control_spec = match clasp.and_then(ClaspSession::control_socket) {
+    if clasp.is_some() {
+        validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
+    }
+
+    let control_spec = match clasp.and_then(|c| c.control) {
         Some(spec) => Some(spec.clone()),
         None => resolve_control_socket(&profile.ssh, &destination)?,
     };
 
     let mut cmd = Command::new("ssh");
     append_base_ssh_args(&mut cmd, &profile.ssh, true);
+    if clasp.is_some() {
+        // Block remote SSH agent forwarding (Signet/ssh-agent) while keeping local auth intact.
+        cmd.args(["-a", "-o", "ForwardAgent=no"]);
+    }
     if let Some(spec) = &control_spec {
         append_control_master_args(&mut cmd, spec);
     }
     cmd.arg("-t");
-    if let Some(session) = clasp {
+    if let Some(fwd) = clasp {
         cmd.args([
             "-o",
             "StreamLocalBindUnlink=yes",
             "-o",
-            "ExitOnForwardFailure=no",
+            "ExitOnForwardFailure=yes",
             "-R",
-            &format!(
-                "{}:{}",
-                session.remote_socket,
-                session.local_socket_path().display()
-            ),
+            &format!("{}:{}", fwd.remote, fwd.local.display()),
         ]);
     }
-    cmd.arg("--").arg(&destination).arg(&remote_cmd);
+    cmd.arg("--").arg(&destination).arg(remote_cmd);
     Ok((cmd, destination))
+}
+
+/// Builds the full interactive OpenSSH `Command` ready to execute.
+///
+/// Reuses the shared `ControlMaster` socket (and when `clasp` is active, forwards ONLY the Clasp
+/// clipboard Unix socket over that same single SSH connection with `-a`, `ForwardAgent=no`, and
+/// `ExitOnForwardFailure=yes`).
+///
+/// # Errors
+/// Returns an error if destination, agent-forwarding check, control socket, or remote entrypoint
+/// fails validation.
+pub fn build_interactive_ssh_command(
+    profile: &ProfileConfig,
+    resolved_host: &str,
+    session_override: Option<&str>,
+    clasp: Option<&ClaspSession>,
+) -> Result<(Command, String), String> {
+    let remote_cmd = build_remote_entrypoint(profile, session_override, clasp)?;
+    let fwd = clasp.map(|session| ClaspForwardSpec {
+        remote: &session.remote_socket,
+        local: session.local_socket_path(),
+        control: session.control_socket(),
+    });
+    build_interactive_ssh_command_inner(profile, resolved_host, &remote_cmd, fwd.as_ref())
 }
 
 /// Safely joins an arbitrary argv slice into a single POSIX-quoted remote shell command.
@@ -909,16 +1343,18 @@ pub fn build_list_sessions_ssh_command(
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlSocketSpec, MAX_CONTROL_PATH_BYTES, REMOTE_PATH_EXPORT, build_exec_ssh_command,
-        build_interactive_ssh_command, build_remote_entrypoint, compute_control_socket_name,
-        ensure_secure_control_dir, evict_if_stale_with, quote_remote_argv,
-        resolve_control_socket_with_env, run_bounded_check, safe_remove_stale_socket, sha256,
-        shell_single_quote,
+        ClaspForwardSpec, ControlCheckStatus, ControlSocketSpec, EvictOutcome,
+        MAX_CONTROL_PATH_BYTES, REMOTE_PATH_EXPORT, build_clasp_provision_ssh_command,
+        build_exec_ssh_command, build_interactive_ssh_command, build_interactive_ssh_command_inner,
+        build_remote_entrypoint, compute_control_socket_name, ensure_secure_control_dir,
+        evict_if_stale_with, quote_remote_argv, resolve_control_socket_with_env, run_bounded_check,
+        run_bounded_stdin_stdout, safe_remove_stale_socket, safe_remove_stale_socket_inner, sha256,
+        shell_single_quote, validate_clasp_ssh_extra_args,
     };
     use crate::config::{SkiffConfig, SshConfig, synthetic_config_template};
     use std::fmt::Write as _;
     use std::fs::{self, Permissions};
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::process::Command;
@@ -945,12 +1381,146 @@ mod tests {
     }
 
     #[test]
-    fn control_path_stays_well_under_104_bytes_on_termux_and_is_deterministic() {
+    fn clasp_blocks_agent_forwarding_in_both_commands_and_rejects_extra_args_conflicts() {
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, mut profile) = cfg.resolve_profile(None).unwrap();
+        profile.ssh.extra_args = vec!["-J".to_owned(), "bastion.home.arpa".to_owned()];
+
+        let control = ControlSocketSpec {
+            dir: PathBuf::from("/tmp/skf-1000"),
+            path: PathBuf::from("/tmp/skf-1000/s-0123456789abcdef.sock"),
+            persist_secs: 600,
+        };
+
+        // 1. Provisioning command has `-a` and `ForwardAgent=no` AFTER `extra_args`
+        let prov = build_clasp_provision_ssh_command(
+            &profile.ssh,
+            "workstation",
+            &control,
+            "printf '/home/example/.cache/skiff\\n'",
+        )
+        .expect("build provision cmd");
+        let prov_args: Vec<String> = prov
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos_extra = prov_args
+            .iter()
+            .position(|a| a == "bastion.home.arpa")
+            .unwrap();
+        let pos_no_fwd_flag = prov_args.iter().position(|a| a == "-a").unwrap();
+        let pos_no_fwd_opt = prov_args
+            .iter()
+            .position(|a| a == "ForwardAgent=no")
+            .unwrap();
+        assert!(pos_no_fwd_flag > pos_extra);
+        assert!(pos_no_fwd_opt > pos_extra);
+        assert!(!prov_args.iter().any(|a| a.contains("IdentityAgent=none")));
+
+        // 2. Interactive Clasp command has `-a`, `ForwardAgent=no`, and `ExitOnForwardFailure=yes`
+        let fwd = ClaspForwardSpec {
+            remote: "/home/example/.cache/skiff/clasp-test.sock",
+            local: PathBuf::from("/tmp/skiff-clasp/clasp.sock"),
+            control: Some(&control),
+        };
+        let (inter, _) = build_interactive_ssh_command_inner(
+            &profile,
+            "192.0.2.10",
+            "zellij attach -c 'work'",
+            Some(&fwd),
+        )
+        .expect("build interactive clasp cmd");
+        let inter_args: Vec<String> = inter
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let inter_extra = inter_args
+            .iter()
+            .position(|a| a == "bastion.home.arpa")
+            .unwrap();
+        assert!(inter_args.iter().position(|a| a == "-a").unwrap() > inter_extra);
+        assert!(
+            inter_args
+                .iter()
+                .position(|a| a == "ForwardAgent=no")
+                .unwrap()
+                > inter_extra
+        );
+        assert!(inter_args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
+        assert!(!inter_args.iter().any(|a| a == "ExitOnForwardFailure=no"));
+
+        // 3. Conflicting agent-forwarding flags/options in extra_args are rejected
+        for bad in [
+            vec!["-A".to_owned()],
+            vec!["-vA".to_owned()],
+            vec!["-o".to_owned(), "ForwardAgent=yes".to_owned()],
+            vec!["-o".to_owned(), "ForwardAgent yes".to_owned()],
+            vec!["-oForwardAgent=yes".to_owned()],
+            vec!["-o".to_owned(), "ForwardAgent=/tmp/agent.sock".to_owned()],
+        ] {
+            assert!(
+                validate_clasp_ssh_extra_args(&bad).is_err(),
+                "expected {bad:?} to be rejected when Clasp is active"
+            );
+            profile.ssh.extra_args = bad;
+            assert!(
+                build_clasp_provision_ssh_command(&profile.ssh, "workstation", &control, "true")
+                    .is_err()
+            );
+            assert!(
+                build_interactive_ssh_command_inner(&profile, "192.0.2.10", "true", Some(&fwd))
+                    .is_err()
+            );
+        }
+
+        // Safe extra_args (including `-i /tmp/key_A` and explicit `ForwardAgent=no`) are allowed
+        for ok in [
+            vec!["-i".to_owned(), "/tmp/id_A".to_owned()],
+            vec!["-o".to_owned(), "ForwardAgent=no".to_owned()],
+            vec!["-J".to_owned(), "jumpA.home.arpa".to_owned()],
+        ] {
+            assert!(
+                validate_clasp_ssh_extra_args(&ok).is_ok(),
+                "expected {ok:?} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_provision_enforces_deadline_and_stdout_cap() {
+        let started = Instant::now();
+        let mut hung = Command::new("sleep");
+        hung.arg("30");
+        let err = run_bounded_stdin_stdout(&mut hung, b"token\n", Duration::from_millis(120), 4096)
+            .unwrap_err();
+        assert!(err.contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let mut noisy = Command::new("sh");
+        noisy.args(["-c", "printf '%05000d' 0"]);
+        let err_cap =
+            run_bounded_stdin_stdout(&mut noisy, b"", Duration::from_secs(2), 128).unwrap_err();
+        assert!(err_cap.contains("exceeded 128 bytes"));
+
+        let mut ok_cmd = Command::new("cat");
+        let out = run_bounded_stdin_stdout(
+            &mut ok_cmd,
+            b"/home/example/.cache/skiff\n",
+            Duration::from_secs(2),
+            4096,
+        )
+        .expect("bounded cat ok");
+        assert_eq!(out, b"/home/example/.cache/skiff\n");
+    }
+
+    #[test]
+    fn control_path_stays_well_under_104_bytes_rejects_percent_in_env_and_hashes_extra_args() {
         let ssh = SshConfig {
             port: 2222,
             identity_file: Some(
                 "/data/data/com.termux/files/home/.ssh/id_ed25519_sk_rk".to_owned(),
             ),
+            extra_args: vec!["-J".to_owned(), "jump-a.home.arpa".to_owned()],
             ..SshConfig::default()
         };
         let long_dest =
@@ -986,11 +1556,27 @@ mod tests {
             spec_a.path.display()
         );
 
-        // Distinct port or destination produces a distinct hash
-        let other_name = compute_control_socket_name(&ssh, "other-host.home.arpa");
+        // `%` in XDG_RUNTIME_DIR or PREFIX is skipped cleanly (falls back to clean /tmp/skf-<uid>)
+        let sanitized = resolve_control_socket_with_env(
+            &ssh,
+            long_dest,
+            Some("/run/user/%h"),
+            Some("/data/data/com.termux/%r/usr"),
+            Some(1000),
+        )
+        .expect("fallback past %-tainted env dirs")
+        .expect("spec");
+        assert_eq!(sanitized.dir, PathBuf::from("/tmp/skf-1000"));
+        assert!(!sanitized.path.to_string_lossy().contains('%'));
+
+        // Distinct extra_args (e.g. different ProxyJump) MUST produce a distinct hash
+        let ssh_other_jump = SshConfig {
+            extra_args: vec!["-J".to_owned(), "jump-b.home.arpa".to_owned()],
+            ..ssh.clone()
+        };
         assert_ne!(
-            spec_a.path.file_name().unwrap().to_string_lossy(),
-            other_name
+            compute_control_socket_name(&ssh, long_dest),
+            compute_control_socket_name(&ssh_other_jump, long_dest)
         );
 
         // Custom control_dir that would exceed sun_path safety limit is rejected
@@ -1003,7 +1589,7 @@ mod tests {
                 .is_err()
         );
 
-        // Relative or OpenSSH %-token control_dir is rejected
+        // Relative or OpenSSH %-token custom control_dir is rejected
         for bad_dir in ["relative/skf", "/tmp/skf-%h"] {
             let bad_ssh = SshConfig {
                 control_dir: Some(PathBuf::from(bad_dir)),
@@ -1028,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_socket_eviction_removes_only_owned_sockets_in_0700_dir() {
+    fn stale_socket_eviction_separates_live_dead_timeout_and_checks_inode() {
         let dir = tempdir().expect("tempdir");
         fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
         assert!(
@@ -1051,10 +1637,10 @@ mod tests {
         assert!(safe_remove_stale_socket(dir.path(), &link).is_err());
         assert!(fs::symlink_metadata(&link).is_ok());
 
-        // Real stale Unix socket IS safely evicted when liveness probe fails
+        // Real stale Unix socket
         let sock = dir.path().join("s-deadbeef00000003.sock");
         let listener = UnixListener::bind(&sock).expect("bind unix socket");
-        drop(listener); // Leaves a stale socket file on disk
+        drop(listener);
         assert!(sock.exists());
 
         let spec = ControlSocketSpec {
@@ -1062,24 +1648,63 @@ mod tests {
             path: sock.clone(),
             persist_secs: 600,
         };
-        // Live check = true -> socket kept
-        let evicted_live = evict_if_stale_with(&spec, None, "workstation", |_| true).unwrap();
-        assert!(!evicted_live);
+
+        // Live -> kept
+        assert_eq!(
+            evict_if_stale_with(&spec, None, "workstation", |_| ControlCheckStatus::Live).unwrap(),
+            EvictOutcome::Live
+        );
         assert!(sock.exists());
 
-        // Live check = false -> socket evicted
-        let evicted_dead = evict_if_stale_with(&spec, None, "workstation", |_| false).unwrap();
-        assert!(evicted_dead);
+        // Timeout -> NEVER deleted!
+        assert_eq!(
+            evict_if_stale_with(&spec, None, "workstation", |_| ControlCheckStatus::Timeout)
+                .unwrap(),
+            EvictOutcome::TimedOut
+        );
+        assert!(
+            sock.exists(),
+            "timed-out control socket must NEVER be deleted"
+        );
+
+        // Mismatched inode -> NEVER deleted (simulates racing peer replacing socket)
+        let meta = fs::symlink_metadata(&sock).unwrap();
+        let wrong_ino = meta.ino().wrapping_add(1);
+        assert!(
+            !safe_remove_stale_socket_inner(dir.path(), &sock, Some((meta.dev(), wrong_ino)))
+                .unwrap()
+        );
+        assert!(sock.exists());
+
+        // Dead with matching inode -> safely evicted
+        assert_eq!(
+            evict_if_stale_with(&spec, None, "workstation", |_| ControlCheckStatus::Dead).unwrap(),
+            EvictOutcome::Evicted
+        );
         assert!(!sock.exists());
     }
 
     #[test]
-    fn bounded_check_kills_hung_process_promptly() {
+    fn bounded_check_distinguishes_live_dead_and_timeout() {
+        let mut ok_cmd = Command::new("true");
+        assert_eq!(
+            run_bounded_check(&mut ok_cmd, Duration::from_secs(1)).unwrap(),
+            ControlCheckStatus::Live
+        );
+
+        let mut fail_cmd = Command::new("false");
+        assert_eq!(
+            run_bounded_check(&mut fail_cmd, Duration::from_secs(1)).unwrap(),
+            ControlCheckStatus::Dead
+        );
+
         let started = Instant::now();
         let mut hung = Command::new("sleep");
         hung.arg("30");
-        let ok = run_bounded_check(&mut hung, Duration::from_millis(120)).expect("bounded check");
-        assert!(!ok);
+        assert_eq!(
+            run_bounded_check(&mut hung, Duration::from_millis(120)).unwrap(),
+            ControlCheckStatus::Timeout
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "hung liveness probe took too long: {:?}",
