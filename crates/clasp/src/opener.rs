@@ -323,44 +323,48 @@ fn validate_https_host(host: &str) -> Result<(), ClaspError> {
     Ok(())
 }
 
-/// Redacts query parameters, fragments, userinfo, and control characters from a URL so OAuth
-/// `code=`, `state=`, or bearer tokens never leak into logs, stderr, or `--json` output.
+/// Returns the allowlisted scheme (`"https"` or `"http"`) for a validated URL, or `None` if
+/// invalid. Never exposes host, subdomain, path, query, fragment, or userinfo.
+#[must_use]
+pub fn open_url_scheme(url: &str) -> Option<&'static str> {
+    if validate_open_url(url).is_err() {
+        return None;
+    }
+    if url.starts_with("https://") {
+        Some("https")
+    } else if url.starts_with("http://") {
+        Some("http")
+    } else {
+        None
+    }
+}
+
+/// Returns a safe human-readable label for a validated URL without echoing any token-bearing
+/// component (no subdomain, host, path, query, fragment, or userinfo).
+#[must_use]
+pub fn open_url_human_label(url: &str) -> &'static str {
+    match open_url_scheme(url) {
+        Some("https") => "validated HTTPS URL",
+        Some("http") => "validated loopback HTTP URL",
+        _ => "redacted URL",
+    }
+}
+
+/// Redacts a URL to a fixed scheme-only placeholder so secret tokens in subdomains, paths
+/// (e.g. magic links like `/verify/<token>`), queries, fragments, or userinfo can NEVER leak
+/// into logs, stderr, or `--json` output.
 ///
 /// Examples:
-/// - `https://auth.example.com/oauth?code=secret&state=xyz#frag` -> `https://auth.example.com/oauth?[redacted]`
-/// - `https://auth.example.com/cb#access_token=secret` -> `https://auth.example.com/cb#[redacted]`
-/// - `https://example.com/login` -> `https://example.com/login`
+/// - `https://tenant-secret.example.com/verify/MAGIC?code=123#frag` -> `https://[redacted]`
+/// - `http://127.0.0.1:53682/callback?code=123` -> `http://[loopback-redacted]`
+/// - invalid/unknown input -> `[redacted-url]`
 #[must_use]
 pub fn redact_url_for_log(url: &str) -> String {
-    let q_pos = url.find('?');
-    let h_pos = url.find('#');
-
-    let (base, suffix) = match (q_pos, h_pos) {
-        (Some(q), Some(h)) if q <= h => (&url[..q], "?[redacted]"),
-        (Some(q), None) => (&url[..q], "?[redacted]"),
-        (_, Some(h)) => (&url[..h], "#[redacted]"),
-        (None, None) => (url, ""),
-    };
-
-    // Defense-in-depth: also scrub any userinfo (`user:pass@`) if an unvalidated string is passed.
-    let scrubbed_base = if let Some((scheme, rest)) = base.split_once("://") {
-        let auth_end = rest.find('/').unwrap_or(rest.len());
-        let auth = &rest[..auth_end];
-        let path = &rest[auth_end..];
-        if let Some((_, host_part)) = auth.rsplit_once('@') {
-            format!("{scheme}://[redacted]@{host_part}{path}")
-        } else {
-            base.to_owned()
-        }
-    } else {
-        base.to_owned()
-    };
-
-    let clean: String = scrubbed_base
-        .chars()
-        .filter(|&c| !c.is_control() && !is_disallowed_unicode_format(c))
-        .collect();
-    format!("{clean}{suffix}")
+    match open_url_scheme(url) {
+        Some("https") => "https://[redacted]".to_owned(),
+        Some("http") => "http://[loopback-redacted]".to_owned(),
+        _ => "[redacted-url]".to_owned(),
+    }
 }
 
 /// RAII child-process guard ensuring spawned URL opener helpers are always killed and reaped on
@@ -496,7 +500,8 @@ pub fn detect_opener() -> Result<Box<dyn UrlOpener>, ClaspError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CommandUrlOpener, RecordingUrlOpener, UrlOpener, redact_url_for_log, validate_open_url,
+        CommandUrlOpener, RecordingUrlOpener, UrlOpener, open_url_human_label, open_url_scheme,
+        redact_url_for_log, validate_open_url,
     };
     use crate::protocol::MAX_OPEN_URL_BYTES;
     use std::time::{Duration, Instant};
@@ -593,29 +598,46 @@ mod tests {
     }
 
     #[test]
-    fn redact_url_for_log_strips_query_fragment_userinfo_and_controls() {
+    fn redact_url_for_log_hides_subdomain_path_query_fragment_userinfo_and_controls() {
+        let magic_link = "https://sub-secret-tok.example.com/verify/PATH_SECRET_999?code=QUERY_SECRET&state=XYZ#FRAG_SECRET";
+        let redacted_https = redact_url_for_log(magic_link);
+        assert_eq!(redacted_https, "https://[redacted]");
+        assert_eq!(open_url_scheme(magic_link), Some("https"));
+        assert_eq!(open_url_human_label(magic_link), "validated HTTPS URL");
+        for secret in [
+            "sub-secret-tok",
+            "example.com",
+            "verify",
+            "PATH_SECRET_999",
+            "QUERY_SECRET",
+            "FRAG_SECRET",
+        ] {
+            assert!(
+                !redacted_https.contains(secret),
+                "redacted HTTPS string leaked {secret:?}: {redacted_https:?}"
+            );
+        }
+
+        let loopback = "http://127.0.0.1:53682/cb/LOOPBACK_SECRET?code=12345#frag";
+        let redacted_http = redact_url_for_log(loopback);
+        assert_eq!(redacted_http, "http://[loopback-redacted]");
+        assert_eq!(open_url_scheme(loopback), Some("http"));
         assert_eq!(
-            redact_url_for_log("https://auth.example.com/oauth?code=SECRET_CODE&state=XYZ#frag"),
-            "https://auth.example.com/oauth?[redacted]"
+            open_url_human_label(loopback),
+            "validated loopback HTTP URL"
         );
-        assert_eq!(
-            redact_url_for_log("https://auth.example.com/cb#access_token=SECRET"),
-            "https://auth.example.com/cb#[redacted]"
-        );
-        assert_eq!(
-            redact_url_for_log("http://127.0.0.1:53682/callback?code=12345"),
-            "http://127.0.0.1:53682/callback?[redacted]"
-        );
-        assert_eq!(
-            redact_url_for_log("https://example.com/login"),
-            "https://example.com/login"
-        );
-        // Defense-in-depth for unvalidated inputs
-        assert_eq!(
-            redact_url_for_log("https://user:supersecret@example.com/p?k=v"),
-            "https://[redacted]@example.com/p?[redacted]"
-        );
-        assert!(!redact_url_for_log("https://example.com/a\x1b[31m?tok=1").contains('\x1b'));
+        assert!(!redacted_http.contains("LOOPBACK_SECRET"));
+        assert!(!redacted_http.contains("53682"));
+        assert!(!redacted_http.contains("12345"));
+
+        // Invalid / unvalidated inputs with userinfo or ANSI escapes never leak anything
+        let bad_userinfo = "https://user:USER_PASS_SECRET@example.com/p?k=v";
+        assert_eq!(redact_url_for_log(bad_userinfo), "[redacted-url]");
+        assert!(!redact_url_for_log(bad_userinfo).contains("USER_PASS_SECRET"));
+
+        let bad_ansi = "https://example.com/a\x1b[31m?tok=1";
+        assert_eq!(redact_url_for_log(bad_ansi), "[redacted-url]");
+        assert!(!redact_url_for_log(bad_ansi).contains('\x1b'));
     }
 
     #[test]

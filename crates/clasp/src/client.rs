@@ -1,8 +1,8 @@
 use crate::opener::validate_open_url;
 use crate::protocol::{
-    ClaspError, RequestFrame, RequestOp, ResponseStatus, TOKEN_LEN, WIRE_ERR_INVALID_URL,
-    WIRE_ERR_OPEN_BUDGET_EXHAUSTED, WIRE_ERR_OPEN_DISABLED, WIRE_ERR_OPENER_FAILED,
-    clamp_max_bytes, read_response, write_request,
+    ClaspError, MAX_OPEN_URL_BYTES, RequestFrame, RequestOp, ResponseStatus, TOKEN_LEN,
+    WIRE_ERR_INVALID_URL, WIRE_ERR_OPEN_BUDGET_EXHAUSTED, WIRE_ERR_OPEN_DISABLED,
+    WIRE_ERR_OPENER_FAILED, clamp_max_bytes, read_response, write_request,
 };
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -138,13 +138,18 @@ impl ClaspClient {
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 
+        let frame_limit = if op == RequestOp::Open {
+            self.max_bytes.max(MAX_OPEN_URL_BYTES)
+        } else {
+            self.max_bytes
+        };
         let req = RequestFrame {
             op,
             token: self.token,
             payload,
         };
-        write_request(&mut stream, &req, self.max_bytes)?;
-        let resp = read_response(&mut stream, self.max_bytes)?;
+        write_request(&mut stream, &req, frame_limit)?;
+        let resp = read_response(&mut stream, frame_limit)?;
 
         match resp.status {
             ResponseStatus::Ok => Ok(resp.payload),

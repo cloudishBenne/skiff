@@ -2,14 +2,16 @@ use crate::config::{ProfileConfig, SshConfig, validate_session_name};
 use clasp::backend::{BackendKind, ClipboardBackend, detect_backend};
 use clasp::broker::{BrokerHandle, BrokerPolicy, start_background};
 use clasp::protocol::{clamp_max_bytes, encode_token_hex, generate_token};
+use signal_hook::consts::{SIGINT, SIGTERM};
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
@@ -28,6 +30,149 @@ const CONTROL_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_LOCK_STALE_AGE: Duration = Duration::from_secs(15);
 const CLASP_PROVISION_TIMEOUT: Duration = Duration::from_secs(90);
 const CLASP_PROVISION_MAX_STDOUT_BYTES: usize = 4096;
+const SIGNAL_CHILD_GRACE_PERIOD: Duration = Duration::from_millis(500);
+
+/// Safe (`#![forbid(unsafe_code)]`) atomic flags recording `SIGINT` (exit `130`) and `SIGTERM`
+/// (exit `143`) so `skiff` can tear down `-L`/`-R` forwards and Termux wake locks cleanly instead
+/// of dying immediately mid-session.
+#[derive(Clone, Debug, Default)]
+pub struct ShutdownSignal {
+    sigint: Arc<AtomicBool>,
+    sigterm: Arc<AtomicBool>,
+}
+
+impl ShutdownSignal {
+    /// Creates an unregistered signal handle (useful for deterministic unit tests).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `SIGINT` and `SIGTERM` flag handlers via `signal_hook::flag::register`.
+    ///
+    /// # Errors
+    /// Returns an error if OS signal registration fails.
+    pub fn install() -> Result<Self, String> {
+        let signal = Self::new();
+        signal_hook::flag::register(SIGINT, Arc::clone(&signal.sigint))
+            .map_err(|err| format!("failed to install SIGINT handler: {err}"))?;
+        signal_hook::flag::register(SIGTERM, Arc::clone(&signal.sigterm))
+            .map_err(|err| format!("failed to install SIGTERM handler: {err}"))?;
+        Ok(signal)
+    }
+
+    /// Manually sets the `SIGINT` flag (for deterministic teardown tests).
+    pub fn trigger_sigint(&self) {
+        self.sigint.store(true, Ordering::SeqCst);
+    }
+
+    /// Manually sets the `SIGTERM` flag (for deterministic teardown tests).
+    pub fn trigger_sigterm(&self) {
+        self.sigterm.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `Some(130)` on `SIGINT`, `Some(143)` on `SIGTERM`, or `None` if not interrupted.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<i32> {
+        if self.sigterm.load(Ordering::SeqCst) {
+            Some(143)
+        } else if self.sigint.load(Ordering::SeqCst) {
+            Some(130)
+        } else {
+            None
+        }
+    }
+}
+
+/// Outcome of running a foreground child process under [`ShutdownSignal`].
+#[derive(Debug)]
+pub enum WaitOutcome {
+    Exited(ExitStatus),
+    Interrupted(i32),
+}
+
+/// Spawns `cmd` inheriting stdio and waits cooperatively while watching `signal`.
+///
+/// If `SIGINT`/`SIGTERM` fires while the child is running, waits briefly for natural child exit
+/// and otherwise kills and reaps the child before returning [`WaitOutcome::Interrupted`], so
+/// callers ALWAYS run explicit `-L`/`-R`/wake-lock cleanup before exiting.
+///
+/// # Errors
+/// Returns an error if spawning or polling the child process fails.
+pub fn run_command_with_signal(
+    cmd: &mut Command,
+    signal: &ShutdownSignal,
+) -> Result<WaitOutcome, String> {
+    if let Some(code) = signal.exit_code() {
+        return Ok(WaitOutcome::Interrupted(code));
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to launch ssh: {err}"))?;
+    wait_child_with_signal(child, signal)
+}
+
+/// Waits for an already-spawned `child` while watching `signal`, ensuring no zombie or orphan
+/// remains on interruption.
+///
+/// # Errors
+/// Returns an error if polling the child fails.
+pub fn wait_child_with_signal(
+    child: Child,
+    signal: &ShutdownSignal,
+) -> Result<WaitOutcome, String> {
+    let mut guard = ChildReapGuard::new(child);
+    loop {
+        if let Some(status) = guard
+            .as_mut()
+            .ok_or_else(|| "child unexpectedly missing".to_owned())?
+            .try_wait()
+            .map_err(|err| format!("failed polling child process: {err}"))?
+        {
+            guard.0 = None;
+            if let Some(sig_code) = signal.exit_code() {
+                return Ok(WaitOutcome::Interrupted(sig_code));
+            }
+            return Ok(WaitOutcome::Exited(status));
+        }
+
+        if let Some(sig_code) = signal.exit_code() {
+            let grace_deadline = Instant::now() + SIGNAL_CHILD_GRACE_PERIOD;
+            loop {
+                if let Some(child_ref) = guard.as_mut()
+                    && child_ref.try_wait().ok().flatten().is_some()
+                {
+                    guard.0 = None;
+                    return Ok(WaitOutcome::Interrupted(sig_code));
+                }
+                let rem = grace_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    guard.kill_and_reap();
+                    return Ok(WaitOutcome::Interrupted(sig_code));
+                }
+                thread::sleep(rem.min(Duration::from_millis(20)));
+            }
+        }
+
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Sleeps up to `duration`, waking promptly and returning `Some(exit_code)` if `signal` fires.
+#[must_use]
+pub fn sleep_interruptible(duration: Duration, signal: &ShutdownSignal) -> Option<i32> {
+    let deadline = Instant::now() + duration;
+    loop {
+        if let Some(code) = signal.exit_code() {
+            return Some(code);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        thread::sleep(rem.min(Duration::from_millis(50)));
+    }
+}
 
 /// Allowed loopback host literals for fail-closed local port forwarding (`-L`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -356,80 +501,152 @@ fn current_euid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
-/// Validates that `extra_args` does not enable SSH agent forwarding (`-A` or `ForwardAgent != no`)
-/// while Clasp is active, protecting `SSH_AUTH_SOCK` (e.g. Signet) from remote exposure.
-///
-/// # Errors
-/// Returns a clear error if agent forwarding is requested in `extra_args`.
-pub fn validate_clasp_ssh_extra_args(extra_args: &[String]) -> Result<(), String> {
-    const VALUE_TAKING_FLAGS: &[u8] = b"bBcDEeFIiJLlmOpQRSWw";
+const SSH_VALUE_TAKING_FLAGS: &[u8] = b"bBcDEeFIiJLlmOoOpQRSWw";
 
+fn split_ssh_option(raw_opt: &str) -> Option<(&str, &str)> {
+    let trimmed = raw_opt.trim();
+    let idx = trimmed.find(['=', ' ', '\t'])?;
+    let key = trimmed[..idx].trim();
+    let val = trimmed[idx + 1..]
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim();
+    Some((key, val))
+}
+
+/// Walks `extra_args` using OpenSSH `getopt` semantics (including clustered flags like `-vA` or
+/// `-voForwardAgent=yes`), invoking `on_flag` for each flag letter and `on_option` for each `-o`
+/// value, while never scanning values of value-taking flags (like `-i /tmp/id_A`) as flags.
+fn scan_ssh_extra_args<F, O>(
+    extra_args: &[String],
+    mut on_flag: F,
+    mut on_option: O,
+) -> Result<(), String>
+where
+    F: FnMut(u8, &str) -> Result<(), String>,
+    O: FnMut(&str) -> Result<(), String>,
+{
     let mut i = 0_usize;
     while i < extra_args.len() {
         let arg = extra_args[i].as_str();
         if arg == "--" {
             break;
         }
-        if arg == "-A" {
-            return Err(
-                "refusing `-A` (SSH agent forwarding) in ssh.extra_args while Clasp is active"
-                    .to_owned(),
-            );
-        }
-        if arg == "-o" {
-            if let Some(opt) = extra_args.get(i + 1) {
-                reject_forward_agent_option(opt)?;
-            }
-            i += 2;
+        let Some(cluster) = arg.strip_prefix('-') else {
+            i += 1;
             continue;
-        }
-        if let Some(attached_opt) = arg.strip_prefix("-o")
-            && !attached_opt.is_empty()
-        {
-            reject_forward_agent_option(attached_opt)?;
+        };
+        if cluster.is_empty() || cluster.starts_with('-') {
             i += 1;
             continue;
         }
-        if let Some(cluster) = arg.strip_prefix('-')
-            && !cluster.is_empty()
-            && !cluster.starts_with('-')
-        {
-            let bytes = cluster.as_bytes();
-            let first = bytes[0];
-            if VALUE_TAKING_FLAGS.contains(&first) {
-                // Either `-i value` (separate arg) or `-ivalue` (attached arg): never scan value as flags.
-                i += if bytes.len() == 1 { 2 } else { 1 };
-                continue;
-            }
-            if bytes.contains(&b'A') {
-                return Err(format!(
-                    "refusing `{arg}` (SSH agent forwarding) in ssh.extra_args while Clasp is active"
-                ));
+
+        let bytes = cluster.as_bytes();
+        let mut consumed_next = false;
+        for (k, &flag) in bytes.iter().enumerate() {
+            on_flag(flag, arg)?;
+            if SSH_VALUE_TAKING_FLAGS.contains(&flag) {
+                let rest = &cluster[k + 1..];
+                if flag == b'o' {
+                    if rest.is_empty() {
+                        if let Some(opt) = extra_args.get(i + 1) {
+                            on_option(opt)?;
+                        }
+                        consumed_next = true;
+                    } else {
+                        on_option(rest)?;
+                    }
+                } else if rest.is_empty() {
+                    consumed_next = true;
+                }
+                break;
             }
         }
-        i += 1;
+        i += if consumed_next { 2 } else { 1 };
     }
     Ok(())
 }
 
+/// Validates that `extra_args` does not enable SSH agent forwarding (`-A` or `ForwardAgent != no`)
+/// while Clasp is active, protecting `SSH_AUTH_SOCK` (e.g. Signet) from remote exposure.
+///
+/// # Errors
+/// Returns a clear error if agent forwarding is requested in `extra_args`.
+pub fn validate_clasp_ssh_extra_args(extra_args: &[String]) -> Result<(), String> {
+    scan_ssh_extra_args(
+        extra_args,
+        |flag, raw_arg| {
+            if flag == b'A' {
+                return Err(format!(
+                    "refusing `{raw_arg}` (SSH agent forwarding) in ssh.extra_args while Clasp is active"
+                ));
+            }
+            Ok(())
+        },
+        reject_forward_agent_option,
+    )
+}
+
 fn reject_forward_agent_option(raw_opt: &str) -> Result<(), String> {
-    let trimmed = raw_opt.trim();
-    let split = trimmed
-        .find(['=', ' ', '\t'])
-        .map(|idx| (&trimmed[..idx], trimmed[idx + 1..].trim()));
-    if let Some((key, raw_val)) = split
+    if let Some((key, val)) = split_ssh_option(raw_opt)
         && key.eq_ignore_ascii_case("forwardagent")
+        && !val.eq_ignore_ascii_case("no")
     {
-        let val = raw_val
-            .trim()
-            .trim_matches(|c| matches!(c, '"' | '\''))
-            .trim();
-        if !val.eq_ignore_ascii_case("no") {
-            return Err(format!(
-                "refusing `ForwardAgent={raw_val}` in ssh.extra_args while Clasp is active \
-                 (Clasp is clipboard-only and disables remote SSH agent forwarding)"
-            ));
-        }
+        return Err(format!(
+            "refusing `ForwardAgent={val}` in ssh.extra_args while Clasp is active \
+             (Clasp is clipboard-only and disables remote SSH agent forwarding)"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that `extra_args` does not override or weaken loopback-only `-L` forwarding
+/// (`-g`, `-M`, `-S`, `-O`, `-L`, or conflicting `ControlMaster`, `ControlPath`,
+/// `ExitOnForwardFailure`, `GatewayPorts`, `LocalForward`, `ClearAllForwardings`).
+///
+/// # Errors
+/// Returns a clear error if any forbidden flag or conflicting `-o` option appears in `extra_args`.
+pub fn validate_local_forward_ssh_extra_args(extra_args: &[String]) -> Result<(), String> {
+    scan_ssh_extra_args(
+        extra_args,
+        |flag, raw_arg| {
+            if matches!(flag, b'g' | b'M' | b'S' | b'O' | b'L') {
+                return Err(format!(
+                    "refusing `{raw_arg}` in ssh.extra_args while loopback `-L` forwarding is active"
+                ));
+            }
+            Ok(())
+        },
+        reject_local_forward_option,
+    )
+}
+
+fn reject_local_forward_option(raw_opt: &str) -> Result<(), String> {
+    let Some((key, val)) = split_ssh_option(raw_opt) else {
+        return Ok(());
+    };
+    if key.eq_ignore_ascii_case("controlmaster")
+        || key.eq_ignore_ascii_case("controlpath")
+        || key.eq_ignore_ascii_case("localforward")
+    {
+        return Err(format!(
+            "refusing `{key}` in ssh.extra_args while loopback `-L` forwarding is active"
+        ));
+    }
+    if key.eq_ignore_ascii_case("exitonforwardfailure") && !val.eq_ignore_ascii_case("yes") {
+        return Err(format!(
+            "refusing `ExitOnForwardFailure={val}` in ssh.extra_args while `-L` forwarding is active"
+        ));
+    }
+    if key.eq_ignore_ascii_case("gatewayports") && !val.eq_ignore_ascii_case("no") {
+        return Err(format!(
+            "refusing `GatewayPorts={val}` in ssh.extra_args while loopback `-L` forwarding is active"
+        ));
+    }
+    if key.eq_ignore_ascii_case("clearallforwardings") && !val.eq_ignore_ascii_case("no") {
+        return Err(format!(
+            "refusing `ClearAllForwardings={val}` in ssh.extra_args while `-L` forwarding is active"
+        ));
     }
     Ok(())
 }
@@ -1211,6 +1428,73 @@ pub fn build_remote_forward_ctl_command(
     )
 }
 
+/// Builds `ssh -O cancel -R <remote>:<local>` targeting a live `ControlMaster`.
+#[must_use]
+pub fn build_remote_cancel_ctl_command(
+    ssh_config_file: Option<&str>,
+    socket_path: &Path,
+    destination: &str,
+    remote_socket: &str,
+    local_socket: &Path,
+) -> Command {
+    let spec = format!("{remote_socket}:{}", local_socket.display());
+    build_control_ctl_command(
+        ssh_config_file,
+        socket_path,
+        destination,
+        &["-O", "cancel", "-R", &spec],
+    )
+}
+
+/// Testable helper binding a remote Clasp `-R` forward and attempting best-effort `-O cancel -R`
+/// whenever `-O forward -R` fails or times out so no orphaned remote socket remains on the master.
+fn bind_remote_forward_with<F, C>(open_fn: F, cancel_fn: C) -> Result<(), String>
+where
+    F: FnOnce() -> Result<ControlCheckStatus, String>,
+    C: FnOnce() -> Result<(), String>,
+{
+    match open_fn() {
+        Ok(ControlCheckStatus::Live) => Ok(()),
+        Ok(ControlCheckStatus::Dead) => {
+            let _ = cancel_fn();
+            Err("SSH failed to bind remote Clasp Unix socket forward (-O forward -R)".to_owned())
+        }
+        Ok(ControlCheckStatus::Timeout) => {
+            let _ = cancel_fn();
+            Err("timed out binding remote Clasp Unix socket forward (-O forward -R)".to_owned())
+        }
+        Err(err) => {
+            let _ = cancel_fn();
+            Err(err)
+        }
+    }
+}
+
+fn cancel_remote_forward_ctl(
+    ssh_config_file: Option<&str>,
+    socket_path: &Path,
+    destination: &str,
+    remote_socket: &str,
+    local_socket: &Path,
+) -> Result<(), String> {
+    let mut cancel_cmd = build_remote_cancel_ctl_command(
+        ssh_config_file,
+        socket_path,
+        destination,
+        remote_socket,
+        local_socket,
+    );
+    match run_bounded_check(&mut cancel_cmd, CONTROL_EXIT_TIMEOUT)? {
+        ControlCheckStatus::Live => Ok(()),
+        ControlCheckStatus::Dead => Err(format!(
+            "failed to cancel remote Clasp forward {remote_socket} on ControlMaster"
+        )),
+        ControlCheckStatus::Timeout => Err(format!(
+            "timed out cancelling remote Clasp forward {remote_socket} on ControlMaster"
+        )),
+    }
+}
+
 /// Testable control runner for attaching/cancelling `-L` forwards on a live `ControlMaster`.
 pub trait ForwardControlRunner {
     /// Requests a loopback `-L` forward on the live `ControlMaster`.
@@ -1219,8 +1503,11 @@ pub trait ForwardControlRunner {
     /// Returns an error if binding failed or timed out.
     fn open_local_forward(&self, forward: &LoopbackForward) -> Result<(), String>;
 
-    /// Best-effort cancellation of a previously bound `-L` forward on `Drop`.
-    fn cancel_local_forward(&self, forward: &LoopbackForward);
+    /// Cancels a `-L` forward on the live `ControlMaster`.
+    ///
+    /// # Errors
+    /// Returns an error if cancellation failed or timed out.
+    fn cancel_local_forward(&self, forward: &LoopbackForward) -> Result<(), String>;
 }
 
 /// Real OpenSSH `-O forward` / `-O cancel` runner for [`LocalForwardGuard`].
@@ -1249,22 +1536,31 @@ impl ForwardControlRunner for SshForwardControlRunner {
         }
     }
 
-    fn cancel_local_forward(&self, forward: &LoopbackForward) {
+    fn cancel_local_forward(&self, forward: &LoopbackForward) -> Result<(), String> {
         let mut cmd = build_local_cancel_ctl_command(
             self.ssh_config_file.as_deref(),
             &self.socket_path,
             &self.destination,
             forward,
         );
-        let _ = run_bounded_check(&mut cmd, CONTROL_EXIT_TIMEOUT);
+        match run_bounded_check(&mut cmd, CONTROL_EXIT_TIMEOUT)? {
+            ControlCheckStatus::Live => Ok(()),
+            ControlCheckStatus::Dead => Err(format!(
+                "failed to cancel loopback local forward {forward} on ControlMaster"
+            )),
+            ControlCheckStatus::Timeout => Err(format!(
+                "timed out cancelling loopback local forward {forward} on ControlMaster"
+            )),
+        }
     }
 }
 
 /// RAII guard managing `-L` loopback forwards on a live OpenSSH `ControlMaster`.
 ///
 /// Opens every forward explicitly via `ssh -O forward -o ExitOnForwardFailure=yes -L <spec>`
-/// (avoiding OpenSSH's mux-slave silent `-L` ignore), rolls back any already-bound forwards if a
-/// subsequent forward fails, and cancels all forwards via `ssh -O cancel -L <spec>` on `Drop`.
+/// (avoiding OpenSSH's mux-slave silent `-L` ignore), rolls back BOTH the current failed/timed-out
+/// forward and any previously bound forwards, and cancels all forwards via `ssh -O cancel -L <spec>`
+/// on explicit [`Self::close`] or [`Drop`].
 pub struct LocalForwardGuard<R: ForwardControlRunner = SshForwardControlRunner> {
     runner: R,
     active: Vec<LoopbackForward>,
@@ -1274,7 +1570,8 @@ impl LocalForwardGuard<SshForwardControlRunner> {
     /// Attaches `forwards` to a live `ControlMaster` at `spec.path` (zero extra SSH auths).
     ///
     /// # Errors
-    /// Returns an error if any forward fails to bind (cancelling any previously bound forwards).
+    /// Returns an error if any forward fails to bind (cancelling both the failing forward and any
+    /// previously bound forwards).
     pub fn attach(
         spec: &ControlSocketSpec,
         ssh_config_file: Option<&str>,
@@ -1291,18 +1588,24 @@ impl LocalForwardGuard<SshForwardControlRunner> {
 }
 
 impl<R: ForwardControlRunner> LocalForwardGuard<R> {
-    /// Attaches `forwards` through `runner` with atomic rollback on partial failure.
+    /// Attaches `forwards` through `runner` with atomic rollback on partial failure or timeout.
     ///
     /// # Errors
-    /// Returns an error if any forward fails; all previously opened forwards are cancelled before
-    /// returning.
+    /// Returns an error if any forward fails; best-effort cancels the current forward and all
+    /// previously opened forwards before returning.
     pub fn attach_with(runner: R, forwards: &[LoopbackForward]) -> Result<Self, String> {
         let mut guard = Self {
             runner,
             active: Vec::with_capacity(forwards.len()),
         };
         for &fwd in forwards {
-            guard.runner.open_local_forward(&fwd)?;
+            if let Err(err) = guard.runner.open_local_forward(&fwd) {
+                // Best-effort cancel of the CURRENT forward too (covers `-O forward` timeout after
+                // the ControlMaster already bound the local listener).
+                let _ = guard.runner.cancel_local_forward(&fwd);
+                let _ = guard.close();
+                return Err(err);
+            }
             guard.active.push(fwd);
         }
         Ok(guard)
@@ -1312,18 +1615,37 @@ impl<R: ForwardControlRunner> LocalForwardGuard<R> {
     pub fn active_forwards(&self) -> &[LoopbackForward] {
         &self.active
     }
+
+    /// Explicitly cancels all active `-L` forwards in reverse order (idempotent), returning any
+    /// cancellation failures so callers can report them.
+    ///
+    /// # Errors
+    /// Returns a combined error message if one or more `-O cancel` calls failed or timed out.
+    pub fn close(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        while let Some(fwd) = self.active.pop() {
+            if let Err(err) = self.runner.cancel_local_forward(&fwd) {
+                errors.push(err);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
 }
 
 impl<R: ForwardControlRunner> Drop for LocalForwardGuard<R> {
     fn drop(&mut self) {
-        for fwd in self.active.iter().rev() {
-            self.runner.cancel_local_forward(fwd);
-        }
+        let _ = self.close();
     }
 }
 
 /// Builds the OpenSSH command used by [`ClaspSession::start`] to provision the remote runtime dir
 /// and `0600` token file over stdin while blocking remote SSH agent forwarding (`-a`, `ForwardAgent=no`).
+///
+/// Mandatory security flags are emitted BEFORE `ssh.extra_args` (OpenSSH first-match-wins).
 ///
 /// # Errors
 /// Returns an error if `ssh.extra_args` attempts to enable SSH agent forwarding.
@@ -1335,10 +1657,11 @@ pub fn build_clasp_provision_ssh_command(
 ) -> Result<Command, String> {
     validate_clasp_ssh_extra_args(&ssh.extra_args)?;
     let mut cmd = Command::new("ssh");
-    append_base_ssh_args(&mut cmd, ssh, true);
-    // Explicitly disable remote agent forwarding after `extra_args` (overrides `~/.ssh/config`).
+    append_base_ssh_args_core(&mut cmd, ssh, true);
+    // OpenSSH first-match-wins: place mandatory security options BEFORE `extra_args`.
     cmd.args(["-a", "-o", "ForwardAgent=no"]);
     append_control_master_args(&mut cmd, control);
+    append_extra_ssh_args(&mut cmd, ssh);
     cmd.arg("-T").arg("--").arg(destination).arg(provision_cmd);
     Ok(cmd)
 }
@@ -1383,7 +1706,8 @@ impl Drop for EphemeralControlGuard {
 /// strictly disabling remote SSH agent forwarding (`-a`, `ForwardAgent=no`).
 pub struct ClaspSession {
     _temp_dir: TempDir,
-    broker: BrokerHandle,
+    local_socket: PathBuf,
+    broker: Option<BrokerHandle>,
     pub remote_socket: String,
     pub remote_token_file: String,
     pub stable_socket_link: String,
@@ -1524,35 +1848,39 @@ impl ClaspSession {
         }
 
         let remote_socket = format!("{remote_dir}/clasp-{id_hex}.sock");
+        let local_socket = broker.socket_path().to_path_buf();
         // Explicitly bind `-R` on the now-live ControlMaster via `-O forward` so OpenSSH never
         // ignores `-R` on a multiplexed session client and always enforces `ExitOnForwardFailure`.
-        let mut fwd_cmd = build_remote_forward_ctl_command(
-            ssh.config_file.as_deref(),
-            &control_spec.path,
-            destination,
-            &remote_socket,
-            broker.socket_path(),
-        );
-        match run_bounded_check(&mut fwd_cmd, CONTROL_FORWARD_TIMEOUT)? {
-            ControlCheckStatus::Live => {}
-            ControlCheckStatus::Dead => {
-                return Err(
-                    "SSH failed to bind remote Clasp Unix socket forward (-O forward -R)"
-                        .to_owned(),
+        // On error or timeout, also attempt best-effort `-O cancel -R` so no orphaned forward stays
+        // bound on a persistent ControlMaster.
+        bind_remote_forward_with(
+            || {
+                let mut fwd_cmd = build_remote_forward_ctl_command(
+                    ssh.config_file.as_deref(),
+                    &control_spec.path,
+                    destination,
+                    &remote_socket,
+                    &local_socket,
                 );
-            }
-            ControlCheckStatus::Timeout => {
-                return Err(
-                    "timed out binding remote Clasp Unix socket forward (-O forward -R)".to_owned(),
-                );
-            }
-        }
+                run_bounded_check(&mut fwd_cmd, CONTROL_FORWARD_TIMEOUT)
+            },
+            || {
+                cancel_remote_forward_ctl(
+                    ssh.config_file.as_deref(),
+                    &control_spec.path,
+                    destination,
+                    &remote_socket,
+                    &local_socket,
+                )
+            },
+        )?;
 
         ephemeral_guard.disarm();
 
         Ok(Self {
             _temp_dir: temp_dir,
-            broker,
+            local_socket,
+            broker: Some(broker),
             remote_socket,
             remote_token_file: format!("{remote_dir}/clasp-{id_hex}.tok"),
             stable_socket_link: format!("{remote_dir}/clasp-current.sock"),
@@ -1567,7 +1895,7 @@ impl ClaspSession {
 
     #[must_use]
     pub fn local_socket_path(&self) -> PathBuf {
-        self.broker.socket_path().to_path_buf()
+        self.local_socket.clone()
     }
 
     #[must_use]
@@ -1590,11 +1918,15 @@ impl ClaspSession {
             forward_managed_on_master: true,
         }
     }
-}
 
-impl Drop for ClaspSession {
-    fn drop(&mut self) {
-        if let Some(spec) = &self.control_socket {
+    /// Explicitly cancels the remote Clasp `-R` forward (or exits the ephemeral `ControlMaster`)
+    /// and shuts down the local broker (idempotent).
+    ///
+    /// # Errors
+    /// Returns an error if cancelling `-R` or shutting down the ephemeral master failed.
+    pub fn close(&mut self) -> Result<(), String> {
+        let mut cancel_err: Option<String> = None;
+        if let Some(spec) = self.control_socket.take() {
             if self.ephemeral_control {
                 let mut exit_cmd = build_control_ctl_command(
                     self.ssh_config_file.as_deref(),
@@ -1602,33 +1934,47 @@ impl Drop for ClaspSession {
                     &self.destination,
                     &["-O", "exit"],
                 );
-                let _ = run_bounded_check(&mut exit_cmd, CONTROL_EXIT_TIMEOUT);
+                match run_bounded_check(&mut exit_cmd, CONTROL_EXIT_TIMEOUT) {
+                    Ok(ControlCheckStatus::Live | ControlCheckStatus::Dead) => {}
+                    Ok(ControlCheckStatus::Timeout) => {
+                        cancel_err = Some(format!(
+                            "timed out closing ephemeral Clasp ControlMaster {}",
+                            spec.path.display()
+                        ));
+                    }
+                    Err(err) => cancel_err = Some(err),
+                }
                 let _ = safe_remove_stale_socket(&spec.dir, &spec.path);
-            } else {
-                // Best-effort cancel of this session's clipboard-only `-R` forward on the shared
-                // ControlMaster so the master stays healthy for subsequent `sshclip`/`skiff exec`.
-                let forward_spec = format!(
-                    "{}:{}",
-                    self.remote_socket,
-                    self.broker.socket_path().display()
-                );
-                let mut cancel_cmd = build_control_ctl_command(
-                    self.ssh_config_file.as_deref(),
-                    &spec.path,
-                    &self.destination,
-                    &["-O", "cancel", "-R", &forward_spec],
-                );
-                let _ = run_bounded_check(&mut cancel_cmd, CONTROL_EXIT_TIMEOUT);
+            } else if let Err(err) = cancel_remote_forward_ctl(
+                self.ssh_config_file.as_deref(),
+                &spec.path,
+                &self.destination,
+                &self.remote_socket,
+                &self.local_socket,
+            ) {
+                cancel_err = Some(err);
             }
+        }
+        if let Some(broker) = self.broker.take() {
+            broker.shutdown();
+        }
+        if let Some(err) = cancel_err {
+            Err(err)
+        } else {
+            Ok(())
         }
     }
 }
 
-/// Appends common safe OpenSSH flags (port, config file, identity, keepalives).
-///
-/// Preserves local `SSH_AUTH_SOCK`, `*-cert.pub`, and FIDO2 resident keys (`id_ed25519_sk_rk`) by
-/// never setting `IdentityAgent=none` or `IdentitiesOnly=yes`.
-pub fn append_base_ssh_args(cmd: &mut Command, ssh: &SshConfig, interactive: bool) {
+impl Drop for ClaspSession {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+/// Appends base OpenSSH flags WITHOUT `ssh.extra_args` so callers can place mandatory security
+/// `-o` options before `extra_args` (OpenSSH first-match-wins).
+fn append_base_ssh_args_core(cmd: &mut Command, ssh: &SshConfig, interactive: bool) {
     if let Some(cfg) = &ssh.config_file
         && !cfg.trim().is_empty()
     {
@@ -1653,9 +1999,21 @@ pub fn append_base_ssh_args(cmd: &mut Command, ssh: &SshConfig, interactive: boo
     if !interactive {
         cmd.args(["-o", "BatchMode=yes"]);
     }
+}
+
+fn append_extra_ssh_args(cmd: &mut Command, ssh: &SshConfig) {
     for extra in &ssh.extra_args {
         cmd.arg(extra);
     }
+}
+
+/// Appends common safe OpenSSH flags (port, config file, identity, keepalives, `extra_args`).
+///
+/// Preserves local `SSH_AUTH_SOCK`, `*-cert.pub`, and FIDO2 resident keys (`id_ed25519_sk_rk`) by
+/// never setting `IdentityAgent=none` or `IdentitiesOnly=yes`.
+pub fn append_base_ssh_args(cmd: &mut Command, ssh: &SshConfig, interactive: bool) {
+    append_base_ssh_args_core(cmd, ssh, interactive);
+    append_extra_ssh_args(cmd, ssh);
 }
 
 fn format_clasp_env_export(spec: &ClaspCommandSpec) -> String {
@@ -1794,6 +2152,9 @@ fn build_interactive_ssh_command_inner(
     if clasp.is_some() {
         validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
     }
+    if !local_forwards.is_empty() {
+        validate_local_forward_ssh_extra_args(&profile.ssh.extra_args)?;
+    }
 
     let control_spec = match clasp.and_then(|c| c.control.clone()) {
         Some(spec) => Some(spec),
@@ -1801,7 +2162,8 @@ fn build_interactive_ssh_command_inner(
     };
 
     let mut cmd = Command::new("ssh");
-    append_base_ssh_args(&mut cmd, &profile.ssh, true);
+    append_base_ssh_args_core(&mut cmd, &profile.ssh, true);
+    // OpenSSH first-match-wins: emit all mandatory security & forwarding options BEFORE `extra_args`.
     if clasp.is_some() {
         // Block remote SSH agent forwarding (Signet/ssh-agent) while keeping local auth intact.
         cmd.args(["-a", "-o", "ForwardAgent=no"]);
@@ -1813,6 +2175,7 @@ fn build_interactive_ssh_command_inner(
         local_forwards,
         forward_attachment,
     );
+    append_extra_ssh_args(&mut cmd, &profile.ssh);
     cmd.arg("-t");
     cmd.arg("--").arg(&destination).arg(remote_cmd);
     Ok((cmd, destination))
@@ -1903,6 +2266,9 @@ pub fn build_exec_ssh_command_with_options(
     if clasp.is_some() {
         validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
     }
+    if !local_forwards.is_empty() {
+        validate_local_forward_ssh_extra_args(&profile.ssh.extra_args)?;
+    }
 
     let quoted_argv = quote_remote_argv(argv)?;
     let remote_cmd = if let Some(spec) = clasp {
@@ -1918,9 +2284,9 @@ pub fn build_exec_ssh_command_with_options(
     };
 
     let mut cmd = Command::new("ssh");
-    append_base_ssh_args(&mut cmd, &profile.ssh, allocate_tty);
+    append_base_ssh_args_core(&mut cmd, &profile.ssh, allocate_tty);
+    // OpenSSH first-match-wins: emit all mandatory security & forwarding options BEFORE `extra_args`.
     if clasp.is_some() {
-        // Block remote SSH agent forwarding (Signet/ssh-agent) after `extra_args`.
         cmd.args(["-a", "-o", "ForwardAgent=no"]);
     }
     append_mux_and_forwards(
@@ -1930,6 +2296,7 @@ pub fn build_exec_ssh_command_with_options(
         local_forwards,
         forward_attachment,
     );
+    append_extra_ssh_args(&mut cmd, &profile.ssh);
     if allocate_tty {
         cmd.arg("-t");
     } else {
@@ -1997,24 +2364,29 @@ mod tests {
     use super::{
         ClaspCommandSpec, ControlCheckStatus, ControlSocketSpec, EvictOutcome, ForwardAttachment,
         ForwardControlRunner, LocalForwardGuard, LoopbackForward, LoopbackHost,
-        MAX_CONTROL_PATH_BYTES, REMOTE_PATH_EXPORT, build_clasp_provision_ssh_command,
-        build_exec_ssh_command, build_exec_ssh_command_with_options, build_interactive_ssh_command,
+        MAX_CONTROL_PATH_BYTES, REMOTE_PATH_EXPORT, ShutdownSignal, WaitOutcome,
+        bind_remote_forward_with, build_clasp_provision_ssh_command, build_exec_ssh_command,
+        build_exec_ssh_command_with_options, build_interactive_ssh_command,
         build_interactive_ssh_command_inner, build_interactive_ssh_command_with_options,
-        build_local_cancel_ctl_command, build_local_forward_ctl_command, build_remote_entrypoint,
-        build_remote_entrypoint_for_spec, build_remote_forward_ctl_command,
-        compute_control_socket_name, ensure_secure_control_dir, evict_if_stale_with,
-        quote_remote_argv, resolve_control_socket_with_env, run_bounded_check,
-        run_bounded_stdin_stdout, safe_remove_stale_socket, safe_remove_stale_socket_inner, sha256,
-        shell_single_quote, validate_clasp_ssh_extra_args,
+        build_local_cancel_ctl_command, build_local_forward_ctl_command,
+        build_remote_cancel_ctl_command, build_remote_entrypoint, build_remote_entrypoint_for_spec,
+        build_remote_forward_ctl_command, compute_control_socket_name, ensure_secure_control_dir,
+        evict_if_stale_with, quote_remote_argv, resolve_control_socket_with_env, run_bounded_check,
+        run_bounded_stdin_stdout, run_command_with_signal, safe_remove_stale_socket,
+        safe_remove_stale_socket_inner, sha256, shell_single_quote, sleep_interruptible,
+        validate_clasp_ssh_extra_args, validate_local_forward_ssh_extra_args,
     };
     use crate::config::{SkiffConfig, SshConfig, synthetic_config_template};
+    use crate::wakelock::{WakeLockGuard, WakeLockOutcome, WakeLockRunner};
     use std::fmt::Write as _;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::thread;
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
@@ -2050,7 +2422,7 @@ mod tests {
             persist_secs: 600,
         };
 
-        // 1. Provisioning command has `-a` and `ForwardAgent=no` AFTER `extra_args`
+        // 1. Provisioning command has `-a` and `ForwardAgent=no` BEFORE `extra_args` (OpenSSH first-match-wins)
         let prov = build_clasp_provision_ssh_command(
             &profile.ssh,
             "workstation",
@@ -2071,11 +2443,11 @@ mod tests {
             .iter()
             .position(|a| a == "ForwardAgent=no")
             .unwrap();
-        assert!(pos_no_fwd_flag > pos_extra);
-        assert!(pos_no_fwd_opt > pos_extra);
+        assert!(pos_no_fwd_flag < pos_extra);
+        assert!(pos_no_fwd_opt < pos_extra);
         assert!(!prov_args.iter().any(|a| a.contains("IdentityAgent=none")));
 
-        // 2. Interactive Clasp command has `-a`, `ForwardAgent=no`, and `ExitOnForwardFailure=yes`
+        // 2. Interactive Clasp command has `-a`, `ForwardAgent=no`, and `ExitOnForwardFailure=yes` BEFORE `extra_args`
         let fwd = ClaspCommandSpec {
             remote_socket: "/home/example/.cache/skiff/clasp-test.sock".to_owned(),
             remote_token_file: "/home/example/.cache/skiff/clasp-test.tok".to_owned(),
@@ -2103,24 +2475,31 @@ mod tests {
             .iter()
             .position(|a| a == "bastion.home.arpa")
             .unwrap();
-        assert!(inter_args.iter().position(|a| a == "-a").unwrap() > inter_extra);
+        assert!(inter_args.iter().position(|a| a == "-a").unwrap() < inter_extra);
         assert!(
             inter_args
                 .iter()
                 .position(|a| a == "ForwardAgent=no")
                 .unwrap()
-                > inter_extra
+                < inter_extra
         );
-        assert!(inter_args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
+        assert!(
+            inter_args
+                .iter()
+                .position(|a| a == "ExitOnForwardFailure=yes")
+                .unwrap()
+                < inter_extra
+        );
         assert!(!inter_args.iter().any(|a| a == "ExitOnForwardFailure=no"));
 
-        // 3. Conflicting agent-forwarding flags/options in extra_args are rejected
+        // 3. Conflicting agent-forwarding flags/options in extra_args are rejected (including clustered `-voForwardAgent=yes`)
         for bad in [
             vec!["-A".to_owned()],
             vec!["-vA".to_owned()],
             vec!["-o".to_owned(), "ForwardAgent=yes".to_owned()],
             vec!["-o".to_owned(), "ForwardAgent yes".to_owned()],
             vec!["-oForwardAgent=yes".to_owned()],
+            vec!["-voForwardAgent=yes".to_owned()],
             vec!["-o".to_owned(), "ForwardAgent=/tmp/agent.sock".to_owned()],
         ] {
             assert!(
@@ -2584,25 +2963,49 @@ mod tests {
             .iter()
             .position(|a| a == "bastion.home.arpa")
             .unwrap();
-        assert!(ssh_args.iter().position(|a| a == "-a").unwrap() > pos_extra);
+        // OpenSSH first-match-wins: ALL mandatory security options MUST precede `extra_args`.
+        assert!(ssh_args.iter().position(|a| a == "-a").unwrap() < pos_extra);
         assert!(
             ssh_args
                 .iter()
                 .position(|a| a == "ForwardAgent=no")
                 .unwrap()
-                > pos_extra
+                < pos_extra
         );
-        assert!(ssh_args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
-        assert!(ssh_args.iter().any(|a| a == "GatewayPorts=no"));
+        assert!(
+            ssh_args
+                .iter()
+                .position(|a| a == "ExitOnForwardFailure=yes")
+                .unwrap()
+                < pos_extra
+        );
+        assert!(
+            ssh_args
+                .iter()
+                .position(|a| a == "GatewayPorts=no")
+                .unwrap()
+                < pos_extra
+        );
+        assert!(
+            ssh_args
+                .iter()
+                .position(|a| a == "ControlMaster=no")
+                .unwrap()
+                < pos_extra
+        );
+        assert!(
+            ssh_args
+                .iter()
+                .position(|a| a == "ControlPath=none")
+                .unwrap()
+                < pos_extra
+        );
         assert!(
             ssh_args
                 .windows(2)
                 .any(|w| w[0] == "-L" && w[1] == "127.0.0.1:53682:127.0.0.1:53682"),
             "expected canonical loopback -L in args: {ssh_args:?}"
         );
-        // Without a shared Clasp ControlMaster, direct `-L` disables ControlMaster to avoid mux trap
-        assert!(ssh_args.iter().any(|a| a == "ControlMaster=no"));
-        assert!(ssh_args.iter().any(|a| a == "ControlPath=none"));
 
         // When allow_open=false, BROWSER MUST NOT be exported
         let clasp_no_open = ClaspCommandSpec::dry_run_preview(false);
@@ -2673,9 +3076,10 @@ mod tests {
     }
 
     #[test]
-    fn local_forward_guard_cancels_on_drop_and_rolls_back_partial_failure() {
+    fn local_forward_guard_cancels_current_and_previous_on_failure_and_surfaces_close_errors() {
         struct MockRunner {
             fail_on_port: Option<u16>,
+            fail_cancel_port: Option<u16>,
             events: Arc<Mutex<Vec<String>>>,
         }
 
@@ -2686,7 +3090,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push(format!("fail:{}", forward.local_port));
-                    return Err(format!("port {} in use", forward.local_port));
+                    return Err(format!("timed out on port {}", forward.local_port));
                 }
                 self.events
                     .lock()
@@ -2695,40 +3099,48 @@ mod tests {
                 Ok(())
             }
 
-            fn cancel_local_forward(&self, forward: &LoopbackForward) {
+            fn cancel_local_forward(&self, forward: &LoopbackForward) -> Result<(), String> {
                 self.events
                     .lock()
                     .unwrap()
                     .push(format!("cancel:{}", forward.local_port));
+                if self.fail_cancel_port == Some(forward.local_port) {
+                    return Err(format!("cancel failed for {}", forward.local_port));
+                }
+                Ok(())
             }
         }
 
         let f1 = LoopbackForward::parse("53682").unwrap();
         let f2 = LoopbackForward::parse("8080").unwrap();
 
-        // 1. Happy path: opens f1, f2 -> Drop cancels f2, f1
+        // 1. Happy path: opens f1, f2 -> explicit close() cancels f2, f1; Drop is idempotent
         let events = Arc::new(Mutex::new(Vec::new()));
         {
-            let guard = LocalForwardGuard::attach_with(
+            let mut guard = LocalForwardGuard::attach_with(
                 MockRunner {
                     fail_on_port: None,
+                    fail_cancel_port: None,
                     events: Arc::clone(&events),
                 },
                 &[f1, f2],
             )
             .expect("attach ok");
             assert_eq!(guard.active_forwards(), &[f1, f2]);
+            guard.close().expect("explicit close ok");
+            assert_eq!(guard.active_forwards(), &[]);
         }
         assert_eq!(
             *events.lock().unwrap(),
             vec!["open:53682", "open:8080", "cancel:8080", "cancel:53682"]
         );
 
-        // 2. Partial failure: f1 opens, f2 fails -> f1 is rolled back automatically
+        // 2. Partial failure/timeout: f1 opens, f2 times out -> BOTH f2 (current!) and f1 (prev) cancelled
         let rollback_events = Arc::new(Mutex::new(Vec::new()));
         let res = LocalForwardGuard::attach_with(
             MockRunner {
                 fail_on_port: Some(8080),
+                fail_cancel_port: None,
                 events: Arc::clone(&rollback_events),
             },
             &[f1, f2],
@@ -2736,8 +3148,281 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(
             *rollback_events.lock().unwrap(),
-            vec!["open:53682", "fail:8080", "cancel:53682"]
+            vec!["open:53682", "fail:8080", "cancel:8080", "cancel:53682"]
         );
+
+        // 3. Explicit close() surfaces cancel errors instead of silently swallowing them
+        let err_events = Arc::new(Mutex::new(Vec::new()));
+        let mut failing_close = LocalForwardGuard::attach_with(
+            MockRunner {
+                fail_on_port: None,
+                fail_cancel_port: Some(53682),
+                events: Arc::clone(&err_events),
+            },
+            &[f1],
+        )
+        .expect("attach ok");
+        let close_err = failing_close.close().unwrap_err();
+        assert!(close_err.contains("cancel failed for 53682"));
+        drop(failing_close);
+        assert_eq!(
+            *err_events.lock().unwrap(),
+            vec!["open:53682", "cancel:53682"]
+        );
+    }
+
+    #[test]
+    fn remote_forward_bind_rolls_back_current_forward_on_timeout_or_failure() {
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&cancel_count);
+        let err_timeout = bind_remote_forward_with(
+            || Ok(ControlCheckStatus::Timeout),
+            move || {
+                c1.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err_timeout.contains("timed out"));
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 1);
+
+        let c2 = Arc::clone(&cancel_count);
+        let err_dead = bind_remote_forward_with(
+            || Ok(ControlCheckStatus::Dead),
+            move || {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err_dead.contains("failed to bind"));
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 2);
+
+        let c3 = Arc::clone(&cancel_count);
+        bind_remote_forward_with(
+            || Ok(ControlCheckStatus::Live),
+            move || {
+                c3.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("live succeeds without cancel");
+        assert_eq!(cancel_count.load(Ordering::SeqCst), 2);
+
+        let ctl_sock = PathBuf::from("/tmp/skf-1000/s-0123456789abcdef.sock");
+        let rem_cancel = build_remote_cancel_ctl_command(
+            None,
+            &ctl_sock,
+            "workstation",
+            "/home/example/.cache/skiff/clasp-1.sock",
+            PathBuf::from("/tmp/clasp.sock").as_path(),
+        );
+        let args: Vec<String> = rem_cancel
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["-O", "cancel"]));
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-R",
+                "/home/example/.cache/skiff/clasp-1.sock:/tmp/clasp.sock",
+            ]
+        }));
+    }
+
+    #[test]
+    fn local_forward_extra_args_validation_and_real_ssh_g_effective_config() {
+        for bad in [
+            vec!["-g".to_owned()],
+            vec!["-vg".to_owned()],
+            vec!["-M".to_owned()],
+            vec!["-fM".to_owned()],
+            vec!["-S".to_owned(), "/tmp/ctl.sock".to_owned()],
+            vec!["-S/tmp/ctl.sock".to_owned()],
+            vec!["-vS/tmp/ctl.sock".to_owned()],
+            vec!["-O".to_owned(), "exit".to_owned()],
+            vec!["-L".to_owned(), "0.0.0.0:8080:192.0.2.1:80".to_owned()],
+            vec!["-vL8080:192.0.2.1:80".to_owned()],
+            vec!["-o".to_owned(), "ControlMaster=yes".to_owned()],
+            vec!["-o".to_owned(), "ControlPath=/tmp/x".to_owned()],
+            vec!["-o".to_owned(), "LocalForward=8080 192.0.2.1:80".to_owned()],
+            vec!["-o".to_owned(), "ExitOnForwardFailure=no".to_owned()],
+            vec!["-o".to_owned(), "GatewayPorts=yes".to_owned()],
+            vec!["-voGatewayPorts=yes".to_owned()],
+            vec!["-o".to_owned(), "ClearAllForwardings=yes".to_owned()],
+        ] {
+            assert!(
+                validate_local_forward_ssh_extra_args(&bad).is_err(),
+                "expected {bad:?} to be rejected when -L is active"
+            );
+        }
+
+        for ok in [
+            vec!["-J".to_owned(), "bastion-g.home.arpa".to_owned()],
+            vec!["-i".to_owned(), "/tmp/id_M".to_owned()],
+            vec!["-o".to_owned(), "ExitOnForwardFailure=yes".to_owned()],
+            vec!["-o".to_owned(), "GatewayPorts=no".to_owned()],
+            vec!["-o".to_owned(), "ClearAllForwardings=no".to_owned()],
+        ] {
+            assert!(
+                validate_local_forward_ssh_extra_args(&ok).is_ok(),
+                "expected safe extra_args {ok:?} to be allowed"
+            );
+        }
+
+        // Verify EFFECTIVE OpenSSH config using real `ssh -G` when available in PATH.
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, mut profile) = cfg.resolve_profile(None).unwrap();
+        profile.ssh.config_file = Some("/dev/null".to_owned());
+        profile.ssh.extra_args = vec!["-o".to_owned(), "ServerAliveInterval=30".to_owned()];
+
+        let fwd = LoopbackForward::parse("53682").unwrap();
+        let clasp_open = ClaspCommandSpec::dry_run_preview(true);
+        let argv = vec!["true".to_owned()];
+        let (built, _, _) = build_exec_ssh_command_with_options(
+            &profile,
+            Some("192.0.2.10"),
+            false,
+            &argv,
+            Some(&clasp_open),
+            &[fwd],
+            ForwardAttachment::Direct,
+        )
+        .expect("build direct clasp + -L cmd");
+
+        // Extract flags before `--` and query real `ssh -G` to verify effective first-match-wins config.
+        let raw_args: Vec<String> = built
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let dd = raw_args.iter().position(|a| a == "--").unwrap();
+        let mut probe = Command::new("ssh");
+        probe.arg("-G");
+        for a in &raw_args[..dd] {
+            probe.arg(a);
+        }
+        // Even if conflicting options appeared later (e.g. via user ~/.ssh/config or trailing args),
+        // our leading mandatory options MUST win in OpenSSH first-match-wins resolution.
+        probe.args([
+            "-o",
+            "ExitOnForwardFailure=no",
+            "-o",
+            "GatewayPorts=yes",
+            "-o",
+            "ForwardAgent=yes",
+            "-o",
+            "ControlMaster=auto",
+            "localhost",
+        ]);
+        if let Ok(output) = probe.output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                text.lines().any(|l| l == "exitonforwardfailure yes"),
+                "expected exitonforwardfailure yes in ssh -G output"
+            );
+            assert!(
+                text.lines().any(|l| l == "gatewayports no"),
+                "expected gatewayports no in ssh -G output"
+            );
+            assert!(
+                text.lines().any(|l| l == "forwardagent no"),
+                "expected forwardagent no in ssh -G output"
+            );
+            assert!(
+                text.lines()
+                    .any(|l| l == "controlmaster false" || l == "controlmaster no"),
+                "expected controlmaster false/no in Direct -L ssh -G output"
+            );
+        }
+    }
+
+    #[test]
+    fn signal_interruption_terminates_child_and_runs_forward_and_wakelock_teardown() {
+        struct CountingForwardRunner {
+            cancels: Arc<AtomicUsize>,
+        }
+        impl ForwardControlRunner for CountingForwardRunner {
+            fn open_local_forward(&self, _: &LoopbackForward) -> Result<(), String> {
+                Ok(())
+            }
+            fn cancel_local_forward(&self, _: &LoopbackForward) -> Result<(), String> {
+                self.cancels.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct CountingWakeRunner {
+            releases: Arc<AtomicUsize>,
+        }
+        impl WakeLockRunner for CountingWakeRunner {
+            fn acquire(&self) -> Result<WakeLockOutcome, String> {
+                Ok(WakeLockOutcome::Acquired)
+            }
+            fn release(&self) -> Result<(), String> {
+                self.releases.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        for (is_term, expected_code) in [(false, 130), (true, 143)] {
+            let sig = ShutdownSignal::new();
+            let cancels = Arc::new(AtomicUsize::new(0));
+            let releases = Arc::new(AtomicUsize::new(0));
+
+            let fwd = LoopbackForward::parse("53682").unwrap();
+            let mut fg = LocalForwardGuard::attach_with(
+                CountingForwardRunner {
+                    cancels: Arc::clone(&cancels),
+                },
+                &[fwd],
+            )
+            .expect("attach");
+            let (mut wl, _) = WakeLockGuard::acquire_with(CountingWakeRunner {
+                releases: Arc::clone(&releases),
+            });
+
+            let sig_trigger = sig.clone();
+            let trigger_thread = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(80));
+                if is_term {
+                    sig_trigger.trigger_sigterm();
+                } else {
+                    sig_trigger.trigger_sigint();
+                }
+            });
+
+            let started = Instant::now();
+            let mut child_cmd = Command::new("sleep");
+            child_cmd.arg("30");
+            let outcome = run_command_with_signal(&mut child_cmd, &sig).expect("run child");
+            let _ = trigger_thread.join();
+
+            fg.close().expect("close forwards");
+            wl.release().expect("release wake lock");
+
+            assert!(
+                matches!(outcome, WaitOutcome::Interrupted(code) if code == expected_code),
+                "expected Interrupted({expected_code}), got {outcome:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "signal teardown took too long: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(cancels.load(Ordering::SeqCst), 1);
+            assert_eq!(releases.load(Ordering::SeqCst), 1);
+        }
+
+        // Verify interruptible reconnect backoff sleep exits immediately on signal
+        let sleep_sig = ShutdownSignal::new();
+        sleep_sig.trigger_sigterm();
+        let started = Instant::now();
+        assert_eq!(
+            sleep_interruptible(Duration::from_secs(30), &sleep_sig),
+            Some(143)
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

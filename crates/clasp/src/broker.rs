@@ -234,14 +234,18 @@ fn handle_connection(mut stream: UnixStream, runtime: &BrokerRuntime) {
     let started = Instant::now();
     let header_deadline = started + HEADER_DEADLINE.min(policy.io_timeout);
     let total_deadline = started + policy.io_timeout;
-    let max_bytes = clamp_max_bytes(policy.max_bytes);
+    let clip_max_bytes = clamp_max_bytes(policy.max_bytes);
+    // Decouple URL open frame ceiling (4 KiB) from clipboard `max_bytes` so a small
+    // clipboard limit never truncates valid HTTPS/loopback URLs while `Set`/`Get` keep
+    // enforcing `clip_max_bytes`.
+    let header_max_bytes = clip_max_bytes.max(MAX_OPEN_URL_BYTES);
 
     let (response, extend_write_window) = {
         let mut hdr_reader = DeadlineReader {
             stream: &mut stream,
             deadline: header_deadline,
         };
-        match read_request_header(&mut hdr_reader, max_bytes) {
+        match read_request_header(&mut hdr_reader, header_max_bytes) {
             Ok(header) => {
                 if ct_eq(&header.token, &policy.token) {
                     match header.op {
@@ -257,7 +261,7 @@ fn handle_connection(mut stream: UnixStream, runtime: &BrokerRuntime) {
                                 policy,
                                 runtime.backend.as_ref(),
                                 &runtime.gets_used,
-                                max_bytes,
+                                clip_max_bytes,
                             ),
                             false,
                         ),
@@ -267,7 +271,7 @@ fn handle_connection(mut stream: UnixStream, runtime: &BrokerRuntime) {
                                 total_deadline,
                                 header.payload_len,
                                 runtime.backend.as_ref(),
-                                max_bytes,
+                                clip_max_bytes,
                             ),
                             false,
                         ),
@@ -319,7 +323,7 @@ fn handle_connection(mut stream: UnixStream, runtime: &BrokerRuntime) {
     };
     if !write_rem.is_zero() {
         let _ = stream.set_write_timeout(Some(write_rem));
-        let _ = write_response(&mut stream, &response, max_bytes);
+        let _ = write_response(&mut stream, &response, header_max_bytes);
     }
 }
 
@@ -330,6 +334,12 @@ fn handle_set(
     backend: &dyn ClipboardBackend,
     max_bytes: usize,
 ) -> ResponseFrame {
+    if payload_len > max_bytes {
+        return ResponseFrame {
+            status: ResponseStatus::PayloadTooLarge,
+            payload: Vec::new(),
+        };
+    }
     let mut body_reader = DeadlineReader {
         stream,
         deadline: body_deadline,
@@ -932,5 +942,61 @@ mod tests {
         let fail_err = fail_client.open("https://example.com/").unwrap_err();
         assert_eq!(fail_err.error_code(), WIRE_ERR_OPENER_FAILED);
         fail_handle.shutdown();
+    }
+
+    #[test]
+    fn small_clipboard_max_bytes_does_not_truncate_valid_open_urls_while_set_stays_bounded() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("small-clip.sock");
+        let tok = generate_token().expect("token");
+        let opener = Arc::new(RecordingUrlOpener::new());
+
+        let mut policy = BrokerPolicy::set_only(tok);
+        policy.max_bytes = 32;
+        policy.allow_open = true;
+        policy.max_opens = 2;
+
+        let handle = start_background_with_opener(
+            sock.clone(),
+            policy,
+            Arc::new(MemoryClipboard::default()),
+            Some(Arc::clone(&opener) as Arc<dyn UrlOpener>),
+        )
+        .expect("start broker");
+
+        let long_url = format!(
+            "https://accounts.example.com/oauth2/authorize?state={}",
+            "a".repeat(80)
+        );
+        assert!(long_url.len() > 100);
+
+        let client = ClaspClient::new(sock.clone(), tok, 32);
+        client
+            .open(&long_url)
+            .expect("valid >32-byte URL must succeed despite clipboard max_bytes=32");
+        assert_eq!(opener.snapshot(), vec![long_url]);
+
+        // Clipboard `set` > 32 bytes is still rejected both on client and directly on broker wire.
+        assert!(matches!(
+            client.set(&[b'x'; 33]),
+            Err(ClaspError::PayloadTooLarge {
+                size: 33,
+                limit: 32
+            })
+        ));
+        let mut raw_stream = UnixStream::connect(&sock).expect("raw connect");
+        let raw_set = RequestFrame {
+            op: RequestOp::Set,
+            token: tok,
+            payload: vec![b'y'; 33],
+        };
+        write_request(&mut raw_stream, &raw_set, DEFAULT_MAX_BYTES).expect("write raw set");
+        let raw_resp = read_response(&mut raw_stream, DEFAULT_MAX_BYTES).expect("read raw resp");
+        assert_eq!(raw_resp.status, ResponseStatus::PayloadTooLarge);
+
+        // Clipboard `set` <= 32 bytes still succeeds.
+        client.set(b"within-32-bytes").expect("small set ok");
+        handle.shutdown();
     }
 }

@@ -197,13 +197,26 @@ impl<R: WakeLockRunner> WakeLockGuard<R> {
     pub const fn is_acquired(&self) -> bool {
         self.acquired
     }
+
+    /// Explicitly releases the wake lock if currently held (idempotent).
+    ///
+    /// Prefer calling this before exit (including on SIGINT/SIGTERM teardown) so release
+    /// failures are surfaced; [`Drop`] remains a fallback if an early return occurs.
+    ///
+    /// # Errors
+    /// Returns an error if releasing the wake lock failed or timed out.
+    pub fn release(&mut self) -> Result<(), String> {
+        if !self.acquired {
+            return Ok(());
+        }
+        self.acquired = false;
+        self.runner.release()
+    }
 }
 
 impl<R: WakeLockRunner> Drop for WakeLockGuard<R> {
     fn drop(&mut self) {
-        if self.acquired {
-            let _ = self.runner.release();
-        }
+        let _ = self.release();
     }
 }
 
@@ -294,5 +307,38 @@ mod tests {
         let (guard, note) = WakeLockGuard::acquire_with(runner);
         assert!(!guard.is_acquired());
         assert!(note.is_some());
+    }
+
+    #[test]
+    fn explicit_release_is_idempotent_and_surfaces_errors() {
+        struct FailingReleaseRunner {
+            releases: Arc<AtomicUsize>,
+        }
+
+        impl WakeLockRunner for FailingReleaseRunner {
+            fn acquire(&self) -> Result<WakeLockOutcome, String> {
+                Ok(WakeLockOutcome::Acquired)
+            }
+
+            fn release(&self) -> Result<(), String> {
+                self.releases.fetch_add(1, Ordering::SeqCst);
+                Err("unlock failed".to_owned())
+            }
+        }
+
+        let rel = Arc::new(AtomicUsize::new(0));
+        {
+            let (mut guard, note) = WakeLockGuard::acquire_with(FailingReleaseRunner {
+                releases: Arc::clone(&rel),
+            });
+            assert!(guard.is_acquired());
+            assert!(note.is_none());
+            let err = guard.release().unwrap_err();
+            assert!(err.contains("unlock failed"));
+            assert!(!guard.is_acquired());
+            // Second explicit release and Drop must not double-release
+            guard.release().expect("idempotent second release");
+        }
+        assert_eq!(rel.load(Ordering::SeqCst), 1);
     }
 }

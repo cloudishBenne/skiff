@@ -13,6 +13,7 @@ clasp = { path = "../clasp" }
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+signal-hook.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 

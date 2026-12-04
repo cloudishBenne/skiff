@@ -2,7 +2,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use clasp::backend::{BackendKind, detect_backend, osc52_sequence};
 use clasp::broker::{BrokerPolicy, serve_forever_with_opener, verify_private_file_metadata};
 use clasp::client::ClaspClient;
-use clasp::opener::{UrlOpener, detect_opener, redact_url_for_log, validate_open_url};
+use clasp::opener::{
+    UrlOpener, detect_opener, open_url_human_label, open_url_scheme, validate_open_url,
+};
 use clasp::protocol::{
     ClaspError, DEFAULT_MAX_BYTES, DEFAULT_MAX_OPENS, TOKEN_LEN, clamp_max_bytes, decode_token_hex,
     encode_token_hex, generate_token,
@@ -452,6 +454,15 @@ fn json_escape_str(input: &str) -> String {
     out
 }
 
+fn format_open_success_json(url: &str) -> String {
+    let scheme = open_url_scheme(url).unwrap_or("unknown");
+    format!("{{\"ok\":true,\"scheme\":{}}}", json_escape_str(scheme))
+}
+
+fn format_open_success_human(url: &str) -> String {
+    format!("opened {}", open_url_human_label(url))
+}
+
 #[allow(clippy::too_many_lines)]
 fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
     match cli.command {
@@ -575,15 +586,14 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
             json,
         } => {
             validate_open_url(&url)?;
-            let redacted = redact_url_for_log(&url);
             let socket_path = resolve_client_socket(socket)?;
             let token = read_token_for_client(token_file.as_deref())?;
             let client = ClaspClient::new(socket_path, token, DEFAULT_MAX_BYTES);
             client.open(&url)?;
             if json {
-                println!("{{\"ok\":true,\"url\":{}}}", json_escape_str(&redacted));
+                println!("{}", format_open_success_json(&url));
             } else {
-                renderer.emit_stderr_line(&renderer.ok_line(&format!("opened {redacted}")));
+                renderer.emit_stderr_line(&renderer.ok_line(&format_open_success_human(&url)));
             }
             Ok(())
         }
@@ -768,5 +778,41 @@ mod tests {
             parsed_open.command,
             Commands::Open { json: true, .. }
         ));
+    }
+
+    #[test]
+    fn open_cli_and_json_outputs_never_echo_url_tokens_in_subdomain_path_query_or_fragment() {
+        use super::{format_open_success_human, format_open_success_json};
+
+        let magic =
+            "https://tenant-tok.example.com/verify/MAGIC_PATH_SECRET?code=Q_SECRET#FRAG_SECRET";
+        let human = format_open_success_human(magic);
+        let json = format_open_success_json(magic);
+
+        assert_eq!(human, "opened validated HTTPS URL");
+        assert_eq!(json, "{\"ok\":true,\"scheme\":\"https\"}");
+        assert!(!json.contains('\x1b'));
+        assert!(!json.contains("\"url\""));
+        for secret in [
+            "tenant-tok",
+            "example.com",
+            "verify",
+            "MAGIC_PATH_SECRET",
+            "Q_SECRET",
+            "FRAG_SECRET",
+        ] {
+            assert!(!human.contains(secret), "human output leaked {secret:?}");
+            assert!(!json.contains(secret), "json output leaked {secret:?}");
+        }
+
+        let loopback = "http://127.0.0.1:53682/cb/LOOP_SECRET?code=999#f";
+        assert_eq!(
+            format_open_success_human(loopback),
+            "opened validated loopback HTTP URL"
+        );
+        assert_eq!(
+            format_open_success_json(loopback),
+            "{\"ok\":true,\"scheme\":\"http\"}"
+        );
     }
 }

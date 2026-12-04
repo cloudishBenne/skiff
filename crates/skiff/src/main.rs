@@ -14,9 +14,11 @@ use skiff::converge::{ConvergeOptions, converge};
 use skiff::probe::{NetworkProber, SystemProber};
 use skiff::ssh::{
     ClaspCommandSpec, ClaspSession, ClaspSessionOptions, ControlSocketState, ForwardAttachment,
-    LocalForwardGuard, LoopbackForward, build_exec_ssh_command_with_options,
-    build_interactive_ssh_command_with_options, build_list_sessions_ssh_command,
-    prepare_control_socket, prepare_control_socket_state, validate_clasp_ssh_extra_args,
+    LocalForwardGuard, LoopbackForward, ShutdownSignal, WaitOutcome,
+    build_exec_ssh_command_with_options, build_interactive_ssh_command_with_options,
+    build_list_sessions_ssh_command, prepare_control_socket, prepare_control_socket_state,
+    run_command_with_signal, sleep_interruptible, validate_clasp_ssh_extra_args,
+    validate_local_forward_ssh_extra_args,
 };
 use skiff::style::{Renderer, parse_cli_styled};
 use skiff::wakelock::WakeLockGuard;
@@ -26,7 +28,6 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -788,6 +789,35 @@ fn maybe_acquire_wake_lock(enabled: bool, r: &Renderer, json: bool) -> Option<Wa
     Some(guard)
 }
 
+fn teardown_session_guards(
+    mut forward_guard: Option<LocalForwardGuard>,
+    mut clasp_session: Option<ClaspSession>,
+    r: &Renderer,
+    json: bool,
+) {
+    if let Some(ref mut fg) = forward_guard
+        && let Err(err) = fg.close()
+        && !json
+    {
+        r.emit_stderr_line(&r.warn_line(&format!("local forward teardown warning: {err}")));
+    }
+    if let Some(ref mut cs) = clasp_session
+        && let Err(err) = cs.close()
+        && !json
+    {
+        r.emit_stderr_line(&r.warn_line(&format!("Clasp teardown warning: {err}")));
+    }
+}
+
+fn teardown_wake_lock(mut wake_lock: Option<WakeLockGuard>, r: &Renderer, json: bool) {
+    if let Some(ref mut wl) = wake_lock
+        && let Err(err) = wl.release()
+        && !json
+    {
+        r.emit_stderr_line(&r.warn_line(&format!("wake-lock release warning: {err}")));
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_connect(
     config: Option<&Path>,
@@ -801,6 +831,9 @@ fn cmd_connect(
     let use_clasp = args.clasp || profile.clasp.enabled;
     if use_clasp {
         validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
+    }
+    if !local_forwards.is_empty() {
+        validate_local_forward_ssh_extra_args(&profile.ssh.extra_args)?;
     }
     let allow_get = use_clasp && (args.allow_clasp_get || profile.clasp.allow_get);
     let max_gets = if allow_get {
@@ -821,7 +854,12 @@ fn cmd_connect(
         "--clasp (or clasp.enabled = true in profile)",
     )?;
 
-    let _wake_lock = if args.dry_run {
+    let signal = if args.dry_run {
+        ShutdownSignal::new()
+    } else {
+        ShutdownSignal::install()?
+    };
+    let wake_lock = if args.dry_run {
         None
     } else {
         maybe_acquire_wake_lock(args.wake_lock, r, json)
@@ -831,6 +869,11 @@ fn cmd_connect(
     let mut ever_connected = false;
 
     loop {
+        if let Some(sig_code) = signal.exit_code() {
+            teardown_wake_lock(wake_lock, r, json);
+            return Ok(sig_code);
+        }
+
         let outcome = match converge(
             &name,
             &profile,
@@ -845,9 +888,14 @@ fn cmd_connect(
         ) {
             Ok(outcome) => outcome,
             Err(err) if ever_connected && !args.no_reconnect => {
+                if let Some(sig_code) = signal.exit_code() {
+                    teardown_wake_lock(wake_lock, r, json);
+                    return Ok(sig_code);
+                }
                 attempt = attempt.saturating_add(1);
                 if profile.timeouts.max_reconnects > 0 && attempt > profile.timeouts.max_reconnects
                 {
+                    teardown_wake_lock(wake_lock, r, json);
                     return Err(format!(
                         "reconvergence failed after {attempt} attempts (last error: {err})"
                     ));
@@ -862,10 +910,16 @@ fn cmd_connect(
                         ))
                     );
                 }
-                thread::sleep(backoff);
+                if let Some(sig_code) = sleep_interruptible(backoff, &signal) {
+                    teardown_wake_lock(wake_lock, r, json);
+                    return Ok(sig_code);
+                }
                 continue;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                teardown_wake_lock(wake_lock, r, json);
+                return Err(err);
+            }
         };
 
         if args.dry_run {
@@ -908,6 +962,11 @@ fn cmd_connect(
                 ]);
             }
             return Ok(0);
+        }
+
+        if let Some(sig_code) = signal.exit_code() {
+            teardown_wake_lock(wake_lock, r, json);
+            return Ok(sig_code);
         }
 
         let clasp_session = if use_clasp {
@@ -998,19 +1057,29 @@ fn cmd_connect(
         }
 
         ever_connected = true;
-        let status = cmd
-            .status()
-            .map_err(|err| format!("failed to launch ssh: {err}"))?;
-        drop(forward_guard);
-        drop(clasp_session);
+        let run_res = run_command_with_signal(&mut cmd, &signal);
+        teardown_session_guards(forward_guard, clasp_session, r, json);
 
-        let (code, _) = status_to_exit_code(status);
+        let code = match run_res {
+            Ok(WaitOutcome::Interrupted(sig_code)) => {
+                teardown_wake_lock(wake_lock, r, json);
+                return Ok(sig_code);
+            }
+            Ok(WaitOutcome::Exited(status)) => status_to_exit_code(status).0,
+            Err(err) => {
+                teardown_wake_lock(wake_lock, r, json);
+                return Err(err);
+            }
+        };
+
         if code != 255 || args.no_reconnect {
+            teardown_wake_lock(wake_lock, r, json);
             return Ok(code);
         }
 
         attempt = attempt.saturating_add(1);
         if profile.timeouts.max_reconnects > 0 && attempt > profile.timeouts.max_reconnects {
+            teardown_wake_lock(wake_lock, r, json);
             return Err(format!(
                 "SSH transport lost (exit 255) and max_reconnects ({}) reached",
                 profile.timeouts.max_reconnects
@@ -1027,7 +1096,10 @@ fn cmd_connect(
                 ))
             );
         }
-        thread::sleep(backoff);
+        if let Some(sig_code) = sleep_interruptible(backoff, &signal) {
+            teardown_wake_lock(wake_lock, r, json);
+            return Ok(sig_code);
+        }
     }
 }
 
@@ -1205,6 +1277,9 @@ fn cmd_exec(
     if use_clasp {
         validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
     }
+    if !local_forwards.is_empty() {
+        validate_local_forward_ssh_extra_args(&profile.ssh.extra_args)?;
+    }
     let (allow_open, max_opens) = resolve_clasp_open_policy(
         use_clasp,
         args.allow_clasp_open,
@@ -1279,7 +1354,13 @@ fn cmd_exec(
         return Ok(0);
     }
 
-    let _wake_lock = maybe_acquire_wake_lock(args.wake_lock, r, json);
+    let signal = ShutdownSignal::install()?;
+    let wake_lock = maybe_acquire_wake_lock(args.wake_lock, r, json);
+
+    if let Some(sig_code) = signal.exit_code() {
+        teardown_wake_lock(wake_lock, r, json);
+        return Ok(sig_code);
+    }
 
     let dest_for_ctrl = profile
         .ssh
@@ -1355,13 +1436,14 @@ fn cmd_exec(
         forward_attachment,
     )?;
 
-    let status = cmd
-        .status()
-        .map_err(|err| format!("failed to launch ssh: {err}"))?;
-    drop(forward_guard);
-    drop(clasp_session);
-    let (code, _) = status_to_exit_code(status);
-    Ok(code)
+    let run_res = run_command_with_signal(&mut cmd, &signal);
+    teardown_session_guards(forward_guard, clasp_session, r, json);
+    teardown_wake_lock(wake_lock, r, json);
+
+    match run_res? {
+        WaitOutcome::Interrupted(sig_code) => Ok(sig_code),
+        WaitOutcome::Exited(status) => Ok(status_to_exit_code(status).0),
+    }
 }
 
 fn cmd_profiles(

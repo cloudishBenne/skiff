@@ -40,9 +40,10 @@ clipboard bridging (`clasp`).
   - **`clasp open <URL>`:** strictly allowlists `https://` and loopback `http://127.0.0.1:<port>` /
     `localhost:<port>` / `[::1]:<port>` (rejecting `file://`, `javascript:`, `intent:`, userinfo,
     control/bidi characters, and non-loopback HTTP), launches `termux-open-url` / `xdg-open` /
-    macOS `open` directly via `argv` (never a shell), and redacts `?query` / `#fragment` secrets
-    from all logs and `--json` output. When `skiff connect`/`exec` runs with `--clasp --allow-clasp-open`,
-    `BROWSER='clasp open'` is exported remotely alongside loopback-only `-L` port forwarding.
+    macOS `open` directly via `argv` (never a shell), and never echoes URL hosts, paths, queries,
+    or fragments to stderr/logs/`--json` (emitting scheme-only status). When `skiff connect`/`exec`
+    runs with `--clasp --allow-clasp-open`, `BROWSER='clasp open'` is exported remotely alongside
+    loopback-only `-L` port forwarding.
   - **`clasp copy` (Zellij `copy_command "clasp copy"`):** seamlessly routes copies to an active
     Clasp broker (`$HOME/.cache/skiff/clasp-current.sock` / `$XDG_RUNTIME_DIR/skiff/...`) when
     connected remotely, and falls back to the local OS clipboard (`wl-copy` / `xclip` /
