@@ -6,6 +6,7 @@ use clasp::protocol::{
     ClaspError, DEFAULT_MAX_BYTES, TOKEN_LEN, clamp_max_bytes, decode_token_hex, encode_token_hex,
     generate_token,
 };
+use clasp::style::{Renderer, parse_cli_styled};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
@@ -21,10 +22,12 @@ const SMART_COPY_BROKER_TIMEOUT: Duration = Duration::from_millis(1500);
 #[command(
     name = "clasp",
     version,
-    about = "Explicit bounded clipboard bridge over SSH Unix-socket forwarding"
+    about = "SSH Unix-socket clipboard bridge",
+    long_about = "Explicit bounded Android/remote clipboard bridge over SSH Unix-socket forwarding. \
+                  Set-only by default; every frame uses a 32-byte CSPRNG session token."
 )]
 struct Cli {
-    /// Disable ANSI color on stderr status output.
+    /// Disable ANSI color output
     #[arg(long, global = true)]
     no_color: bool,
 
@@ -53,72 +56,125 @@ impl From<CliBackend> for BackendKind {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run a local Unix-socket clipboard broker (set-only by default).
+    /// Run local clipboard socket broker
+    #[command(
+        long_about = "Run a local Unix-socket clipboard broker (set-only by default). \
+                      Enabling reads (`--allow-get`) requires a positive finite `--max-gets` budget."
+    )]
     Serve {
-        /// Unix socket path (defaults to `$CLASP_SOCKET` or an owner-only runtime directory).
-        #[arg(long)]
+        /// Unix socket path
+        #[arg(
+            long,
+            long_help = "Unix socket path (defaults to `$CLASP_SOCKET` or an owner-only runtime directory)."
+        )]
         socket: Option<PathBuf>,
-        /// File (mode 0600) to atomically create or read the 64-char hex session token.
-        #[arg(long)]
+        /// Session token file (mode 0600)
+        #[arg(
+            long,
+            long_help = "File (mode 0600) to atomically create or read the 64-char hex session token."
+        )]
         token_file: Option<PathBuf>,
-        /// Explicitly allow bounded remote `clasp get` clipboard reads (disabled by default).
-        #[arg(long)]
+        /// Allow bounded remote `clasp get` reads
+        #[arg(
+            long,
+            long_help = "Explicitly allow bounded remote `clasp get` clipboard reads (disabled by default)."
+        )]
         allow_get: bool,
-        /// Finite maximum number of remote `clasp get` operations (defaults to 1 when `--allow-get` is set).
-        #[arg(long)]
+        /// Finite max remote `clasp get` count
+        #[arg(
+            long,
+            long_help = "Finite maximum number of remote `clasp get` operations (defaults to 1 when `--allow-get` is set)."
+        )]
         max_gets: Option<u32>,
-        /// Maximum payload size in bytes (clamped to 4 MiB hard ceiling).
-        #[arg(long, default_value_t = DEFAULT_MAX_BYTES)]
+        /// Max payload size in bytes (<= 4 MiB)
+        #[arg(
+            long,
+            default_value_t = DEFAULT_MAX_BYTES,
+            long_help = "Maximum payload size in bytes (clamped to 4 MiB hard ceiling)."
+        )]
         max_bytes: usize,
-        /// Clipboard backend selection.
+        /// Clipboard backend selection
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
     },
-    /// Read clipboard bytes from the Clasp broker and write raw data to stdout.
+    /// Read clipboard bytes from broker
+    #[command(
+        long_about = "Read clipboard bytes from the Clasp broker and write raw data to stdout."
+    )]
     Get {
+        /// Unix socket path
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Session token file
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Max payload size in bytes
         #[arg(long, default_value_t = DEFAULT_MAX_BYTES)]
         max_bytes: usize,
     },
-    /// Read raw bytes from stdin and write them to the Clasp broker (or via OSC 52).
+    /// Write stdin bytes to broker
+    #[command(
+        long_about = "Read raw bytes from stdin and write them to the Clasp broker (or via OSC 52)."
+    )]
     Set {
+        /// Unix socket path
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Session token file
         #[arg(long)]
         token_file: Option<PathBuf>,
-        /// Emit an OSC 52 escape sequence directly to stdout instead of contacting a broker.
-        #[arg(long)]
+        /// Emit OSC 52 to stdout instead of broker
+        #[arg(
+            long,
+            long_help = "Emit an OSC 52 escape sequence directly to stdout instead of contacting a broker."
+        )]
         osc52: bool,
+        /// Max payload size in bytes
         #[arg(long, default_value_t = DEFAULT_MAX_BYTES)]
         max_bytes: usize,
     },
-    /// Smart copy dispatcher for Zellij (`copy_command "clasp copy"`):
-    /// sends stdin to an active Clasp broker if reachable, otherwise falls back to local clipboard.
+    /// Smart copy (broker -> local fallback)
+    #[command(
+        long_about = "Smart copy dispatcher for Zellij (`copy_command \"clasp copy\"`): \
+                      sends stdin to an active Clasp broker if reachable, otherwise falls back to local clipboard."
+    )]
     Copy {
+        /// Unix socket path
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Session token file
         #[arg(long)]
         token_file: Option<PathBuf>,
-        /// Maximum payload size in bytes (clamped to 4 MiB hard ceiling).
-        #[arg(long, default_value_t = DEFAULT_MAX_BYTES)]
+        /// Max payload size in bytes
+        #[arg(
+            long,
+            default_value_t = DEFAULT_MAX_BYTES,
+            long_help = "Maximum payload size in bytes (clamped to 4 MiB hard ceiling)."
+        )]
         max_bytes: usize,
-        /// Do not fall back to the local OS clipboard when no Clasp broker is active.
-        #[arg(long)]
+        /// Disable local OS clipboard fallback
+        #[arg(
+            long,
+            long_help = "Do not fall back to the local OS clipboard when no Clasp broker is active."
+        )]
         no_local_fallback: bool,
-        /// Emit an OSC 52 escape sequence to stdout if neither Clasp nor a local clipboard works.
-        #[arg(long)]
+        /// Emit OSC 52 if broker & local fail
+        #[arg(
+            long,
+            long_help = "Emit an OSC 52 escape sequence to stdout if neither Clasp nor a local clipboard works."
+        )]
         osc52_fallback: bool,
-        /// Local fallback clipboard backend selection.
+        /// Local fallback clipboard backend
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
     },
-    /// Verify broker reachability and authentication.
+    /// Check broker reachability & auth
+    #[command(long_about = "Verify Clasp broker reachability and session-token authentication.")]
     Ping {
+        /// Unix socket path
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Session token file
         #[arg(long)]
         token_file: Option<PathBuf>,
     },
@@ -343,7 +399,7 @@ fn copy_smart(
     ))
 }
 
-fn run(cli: Cli) -> Result<(), ClaspError> {
+fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
     match cli.command {
         Commands::Serve {
             socket,
@@ -367,14 +423,14 @@ fn run(cli: Cli) -> Result<(), ClaspError> {
             policy.max_bytes = clamp_max_bytes(max_bytes);
             policy.validate()?;
 
-            eprintln!(
-                "clasp serve · socket={} · backend={} · allow_get={} · max_gets={:?} · max_bytes={}",
-                socket_path.display(),
-                clip_backend.name(),
-                policy.allow_get,
-                policy.max_gets,
-                policy.max_bytes
-            );
+            renderer.emit_stderr_block(&[
+                renderer.header("clasp serve", clip_backend.name()),
+                renderer.info_line(&format!("socket: {}", socket_path.display())),
+                renderer.info_line(&format!(
+                    "policy: allow_get={} · max_gets={:?} · max_bytes={}",
+                    policy.allow_get, policy.max_gets, policy.max_bytes
+                )),
+            ]);
             serve_forever(&socket_path, policy, &clip_backend)
         }
         Commands::Get {
@@ -434,18 +490,25 @@ fn run(cli: Cli) -> Result<(), ClaspError> {
             let token = read_token_for_client(token_file.as_deref())?;
             let client = ClaspClient::new(socket_path, token, DEFAULT_MAX_BYTES);
             client.ping()?;
-            eprintln!("✓ clasp broker ok");
+            renderer.emit_stderr_line(&renderer.ok_line("clasp broker ok"));
             Ok(())
         }
     }
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
+    let cli = match parse_cli_styled::<Cli>(env::args().collect()) {
+        Ok(cli) => cli,
+        Err(code) => {
+            let byte = u8::try_from(code.clamp(0, 255)).unwrap_or(2);
+            return ExitCode::from(byte);
+        }
+    };
+    let renderer = Renderer::for_stderr(cli.no_color);
+    match run(cli, &renderer) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("✗ clasp: {err}");
+            renderer.emit_stderr_line(&renderer.err_line(&format!("clasp: {err}")));
             ExitCode::FAILURE
         }
     }
@@ -453,14 +516,40 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::copy_smart;
+    use super::{Cli, copy_smart};
+    use clap::CommandFactory;
     use clasp::backend::{BackendKind, ClipboardBackend, MemoryClipboard};
     use clasp::broker::{BrokerPolicy, start_background};
     use clasp::protocol::{DEFAULT_MAX_BYTES, encode_token_hex, generate_token};
+    use clasp::style::{Palette, render_clap_error, style_clap_command};
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[test]
+    fn cli_definition_and_compact_about_strings_are_valid() {
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+        for sub in cmd.get_subcommands() {
+            if let Some(about) = sub.get_about() {
+                let text = about.to_string();
+                assert!(
+                    text.chars().count() <= 50,
+                    "clasp subcommand {:?} short about too wide for 47-col Termux: {text:?}",
+                    sub.get_name()
+                );
+            }
+        }
+        let plain_err = style_clap_command(Cli::command(), &Palette::default(), false)
+            .try_get_matches_from(["clasp", "-h"])
+            .unwrap_err();
+        assert!(!render_clap_error(&plain_err, false).contains('\x1b'));
+        let color_err = style_clap_command(Cli::command(), &Palette::default(), true)
+            .try_get_matches_from(["clasp", "-h"])
+            .unwrap_err();
+        assert!(render_clap_error(&color_err, true).contains("38;2;115;154;255"));
+    }
 
     #[test]
     fn copy_smart_prefers_active_clasp_broker() {

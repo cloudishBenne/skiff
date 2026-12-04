@@ -8,8 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-anstream.workspace = true
-anstyle.workspace = true
 clap.workspace = true
 clasp = { path = "../clasp" }
 getrandom.workspace = true

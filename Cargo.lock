@@ -136,8 +136,6 @@ dependencies = [
  "anstyle",
  "clap",
  "getrandom 0.3.4",
- "serde",
- "serde_json",
  "tempfile",
 ]
 
@@ -359,8 +357,6 @@ dependencies = [
 name = "skiff"
 version = "1.1.0"
 dependencies = [
- "anstream 0.6.21",
- "anstyle",
  "clap",
  "clasp",
  "getrandom 0.3.4",
