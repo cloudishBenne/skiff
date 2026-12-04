@@ -1,6 +1,9 @@
 use crate::config::SshConfig;
-use crate::ssh::append_base_ssh_args;
-use clasp::backend::ClipboardBackend;
+use crate::redact::redact_secrets;
+use crate::ssh::{
+    ControlSocketSpec, append_base_ssh_args, append_control_master_args, prepare_control_socket,
+};
+use clasp::backend::{ClipboardBackend, base64_encode};
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, Permissions};
@@ -14,13 +17,22 @@ use std::thread;
 use std::time::Instant;
 
 pub const DEFAULT_CLIP_MAX_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+/// Safety ceiling for interactive remote `--tty` scripts transmitted via Base64 in SSH `argv`
+/// (stays well within kernel `ARG_MAX` / `MAX_ARG_STRLEN` = 128 KiB on Linux).
+pub const MAX_TTY_REMOTE_SCRIPT_BYTES: usize = 64 * 1024; // 64 KiB
+/// Transcript placeholder emitted in `--tty` mode so password/auth prompts are never copied.
+pub const INTERACTIVE_TTY_OUTPUT_MARKER: &str =
+    "[SKIFF_CLIP_INTERACTIVE_TTY: live terminal I/O omitted to protect password/auth prompts]";
 const MAX_TILDE_FENCE: usize = 240;
 
 /// Execution target for `skiff clip`.
 #[derive(Clone, Debug)]
 pub enum ClipTarget {
     Local,
-    Remote { ssh: SshConfig, destination: String },
+    Remote {
+        ssh: Box<SshConfig>,
+        destination: String,
+    },
 }
 
 /// Options controlling `skiff clip` execution and Markdown transcript formatting.
@@ -28,8 +40,10 @@ pub enum ClipTarget {
 #[derive(Clone, Debug)]
 pub struct ClipOptions {
     pub target: ClipTarget,
+    pub tty: bool,
     pub no_source: bool,
     pub sanitize_urls: bool,
+    pub redact_secrets: bool,
     pub copy_to_clipboard: bool,
     pub live_stream: bool,
     pub print_transcript: bool,
@@ -43,6 +57,7 @@ pub struct ClipResult {
     pub signal: Option<i32>,
     pub duration_ms: u128,
     pub truncated: bool,
+    pub redactions: usize,
     pub transcript: String,
 }
 
@@ -103,6 +118,11 @@ pub fn status_to_exit_code(status: ExitStatus) -> (i32, Option<i32>) {
 /// Renders a collision-proof `CommonMark` tilde-fenced Bash transcript containing
 /// source (unless `no_source`), output, exit code, and duration.
 ///
+/// When `redact` is `true`, unambiguous secrets (private keys, age keys, known API tokens,
+/// `Authorization: Bearer` values, JWTs) are redacted before URL defanging.
+///
+/// Returns `(transcript, redaction_count)`.
+///
 /// # Errors
 /// Returns an error if the source/output contains > 240 consecutive tildes.
 pub fn format_transcript(
@@ -112,13 +132,38 @@ pub fn format_transcript(
     duration_ms: u128,
     no_source: bool,
     defang_urls: bool,
-) -> Result<String, String> {
+    redact: bool,
+) -> Result<(String, usize), String> {
+    let mut total_redactions = 0_usize;
+
     let source_view = if no_source {
         "SKIFF_CLIP_SOURCE_OMITTED: --no-source".to_owned()
-    } else if defang_urls {
-        sanitize_urls(source)
     } else {
-        source.to_owned()
+        let step1 = if redact {
+            let (redacted, n) = redact_secrets(source);
+            total_redactions += n;
+            redacted
+        } else {
+            source.to_owned()
+        };
+        if defang_urls {
+            sanitize_urls(&step1)
+        } else {
+            step1
+        }
+    };
+
+    let output_step1 = if redact {
+        let (redacted, n) = redact_secrets(output);
+        total_redactions += n;
+        redacted
+    } else {
+        output.to_owned()
+    };
+    let output_view = if defang_urls {
+        sanitize_urls(&output_step1)
+    } else {
+        output_step1
     };
 
     let footer = format!(
@@ -126,11 +171,7 @@ pub fn format_transcript(
         duration_ms / 1000,
         duration_ms % 1000
     );
-    let combined_output = if defang_urls {
-        format!("{}{footer}", sanitize_urls(output))
-    } else {
-        format!("{output}{footer}")
-    };
+    let combined_output = format!("{output_view}{footer}");
 
     let max_tildes = max_tilde_run(&source_view).max(max_tilde_run(&combined_output));
     if max_tildes > MAX_TILDE_FENCE {
@@ -169,7 +210,85 @@ pub fn format_transcript(
     out.push('\n');
     out.push_str(&fence);
     out.push('\n');
-    Ok(out)
+    Ok((out, total_redactions))
+}
+
+/// Builds the Base64-encoded remote shell wrapper for interactive `-t`/`--tty` execution so
+/// remote `stdin` stays attached to the real TTY (for `sudo`, keyring, and `pam_signet.so`).
+///
+/// # Errors
+/// Returns an error if `source` exceeds [`MAX_TTY_REMOTE_SCRIPT_BYTES`] (64 KiB `ARG_MAX` guard).
+pub fn build_clip_tty_remote_wrapper(source: &str) -> Result<String, String> {
+    if source.len() > MAX_TTY_REMOTE_SCRIPT_BYTES {
+        return Err(format!(
+            "SKIFF_CLIP_TTY_SCRIPT_TOO_LARGE: remote --tty script is {} bytes (max {MAX_TTY_REMOTE_SCRIPT_BYTES} bytes for ARG_MAX safety)",
+            source.len()
+        ));
+    }
+    let encoded = base64_encode(source.as_bytes());
+    Ok(format!(
+        "umask 077 && \
+         tmp=$(mktemp \"${{TMPDIR:-/tmp}}/skiff-clip.XXXXXX\") && \
+         trap 'rm -f -- \"$tmp\"' EXIT && \
+         trap 'rm -f -- \"$tmp\"; exit 130' INT && \
+         trap 'rm -f -- \"$tmp\"; exit 143' TERM && \
+         chmod 600 -- \"$tmp\" && \
+         printf '%s' '{encoded}' | base64 -d > \"$tmp\" && \
+         SKIFF_CLIP_ACTIVE=1 RUNCLIP_ACTIVE=1 bash -- \"$tmp\""
+    ))
+}
+
+/// Builds the OpenSSH `Command` for remote `skiff clip` (both batch `-T` and interactive `-t`).
+///
+/// In interactive `--tty` mode:
+/// - passes `-t` instead of `-T`,
+/// - omits `BatchMode=yes`,
+/// - uses generous `ConnectTimeout=30` and keepalives (`>= 30s x 6`) for interactive auth prompts,
+/// - transmits the script safely via Base64 + `mktemp` (`umask 077`, `chmod 600`, `trap` cleanup)
+///   so `stdin` remains the real TTY.
+///
+/// # Errors
+/// Returns an error if the remote `--tty` script exceeds [`MAX_TTY_REMOTE_SCRIPT_BYTES`].
+pub fn build_clip_remote_command(
+    ssh: &SshConfig,
+    destination: &str,
+    tty: bool,
+    source: &str,
+    control: Option<&ControlSocketSpec>,
+) -> Result<Command, String> {
+    let mut cmd = Command::new("ssh");
+    if tty {
+        let remote_wrapper = build_clip_tty_remote_wrapper(source)?;
+        let mut interactive_ssh = ssh.clone();
+        if interactive_ssh.server_alive_interval > 0 {
+            interactive_ssh.server_alive_interval = interactive_ssh.server_alive_interval.max(30);
+            interactive_ssh.server_alive_count_max = interactive_ssh.server_alive_count_max.max(6);
+        }
+        append_base_ssh_args(&mut cmd, &interactive_ssh, true);
+        cmd.args(["-o", "ConnectTimeout=30"]);
+        if let Some(spec) = control {
+            append_control_master_args(&mut cmd, spec);
+        }
+        cmd.arg("-t")
+            .arg("--")
+            .arg(destination)
+            .arg(remote_wrapper)
+            .env("SKIFF_CLIP_ACTIVE", "1")
+            .env("RUNCLIP_ACTIVE", "1");
+    } else {
+        append_base_ssh_args(&mut cmd, ssh, false);
+        if let Some(spec) = control {
+            append_control_master_args(&mut cmd, spec);
+        }
+        cmd.arg("-T")
+            .arg("--")
+            .arg(destination)
+            // Install recursion guard remotely without relying on SSH SendEnv/AcceptEnv.
+            .arg("SKIFF_CLIP_ACTIVE=1 RUNCLIP_ACTIVE=1 bash -se")
+            .env("SKIFF_CLIP_ACTIVE", "1")
+            .env("RUNCLIP_ACTIVE", "1");
+    }
+    Ok(cmd)
 }
 
 /// Acquires Bash source from explicit arg, file, piped stdin, or clipboard (read BEFORE any write).
@@ -292,13 +411,107 @@ fn drain_pipe<R: Read, W: Write>(
     Ok(())
 }
 
-/// Executes `source` locally (`bash`) or remotely (`ssh -T -- <dest> 'SKIFF_CLIP_ACTIVE=1 ... bash -se'`),
-/// concurrently feeds remote stdin and drains stdout+stderr (preventing pipe deadlocks), enforces
-/// an exact aggregate `max_bytes` capture budget in chronological order, and writes the finished
-/// `CommonMark` transcript to `clipboard` when enabled.
+fn run_clip_tty(
+    source: &str,
+    options: &ClipOptions,
+    clipboard: Option<&dyn ClipboardBackend>,
+    has_interactive_tty: bool,
+) -> Result<ClipResult, String> {
+    if !has_interactive_tty {
+        return Err(
+            "SKIFF_CLIP_NO_TTY: interactive --tty mode requires an interactive terminal (stdin and stdout)"
+                .to_owned(),
+        );
+    }
+
+    let started = Instant::now();
+    let temp_dir = tempfile::Builder::new()
+        .prefix("skiff-clip-")
+        .tempdir()
+        .map_err(|err| format!("failed to create temp dir: {err}"))?;
+    let _ = fs::set_permissions(temp_dir.path(), Permissions::from_mode(0o700));
+
+    let mut cmd = match &options.target {
+        ClipTarget::Local => {
+            let script_file = temp_dir.path().join("input.sh");
+            fs::write(&script_file, source)
+                .map_err(|err| format!("failed to write temp script: {err}"))?;
+            let _ = fs::set_permissions(&script_file, Permissions::from_mode(0o600));
+            let mut c = Command::new("bash");
+            c.arg(&script_file)
+                .env("SKIFF_CLIP_ACTIVE", "1")
+                .env("RUNCLIP_ACTIVE", "1");
+            c
+        }
+        ClipTarget::Remote { ssh, destination } => {
+            let control = prepare_control_socket(ssh, destination)?;
+            build_clip_remote_command(ssh, destination, true, source, control.as_ref())?
+        }
+    };
+
+    // Inherit real TTY so password/auth prompts work naturally and are NEVER captured or copied.
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let status = cmd
+        .status()
+        .map_err(|err| format!("failed to run interactive runner process: {err}"))?;
+    let duration_ms = started.elapsed().as_millis();
+    let (exit_code, signal) = status_to_exit_code(status);
+
+    let (transcript, redactions) = format_transcript(
+        source,
+        INTERACTIVE_TTY_OUTPUT_MARKER,
+        exit_code,
+        duration_ms,
+        options.no_source,
+        options.sanitize_urls,
+        options.redact_secrets,
+    )?;
+
+    finalize_clip_transcript(&transcript, options, clipboard)?;
+
+    Ok(ClipResult {
+        exit_code,
+        signal,
+        duration_ms,
+        truncated: false,
+        redactions,
+        transcript,
+    })
+}
+
+fn finalize_clip_transcript(
+    transcript: &str,
+    options: &ClipOptions,
+    clipboard: Option<&dyn ClipboardBackend>,
+) -> Result<(), String> {
+    if options.copy_to_clipboard {
+        let backend = clipboard.ok_or_else(|| {
+            "SKIFF_CLIP_NO_CLIPBOARD: no clipboard backend available (pass --no-clipboard to skip)"
+                .to_owned()
+        })?;
+        backend
+            .set(transcript.as_bytes())
+            .map_err(|err| format!("SKIFF_CLIP_CLIPBOARD_SET_FAILED: {err}"))?;
+    }
+
+    if options.print_transcript {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(transcript.as_bytes());
+        let _ = stdout.flush();
+    }
+    Ok(())
+}
+
+/// Executes `source` locally (`bash`) or remotely (`ssh`), either in captured batch mode or
+/// interactive `--tty` mode (inheriting the real TTY without capturing terminal I/O), and writes
+/// the finished `CommonMark` transcript to `clipboard` when enabled.
 ///
 /// # Errors
-/// Returns an error if nesting is detected, `max_bytes == 0`, execution fails, or clipboard write fails.
+/// Returns an error if nesting is detected, `max_bytes == 0`, `--tty` has no terminal,
+/// execution fails, or clipboard write fails.
 #[allow(clippy::too_many_lines)]
 pub fn run_clip(
     source: &str,
@@ -312,6 +525,11 @@ pub fn run_clip(
         return Err("SKIFF_CLIP_NESTED: recursive clip invocation refused".to_owned());
     }
     validate_source(source)?;
+
+    if options.tty {
+        let has_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+        return run_clip_tty(source, options, clipboard, has_tty);
+    }
 
     let started = Instant::now();
     let temp_dir = tempfile::Builder::new()
@@ -335,15 +553,10 @@ pub fn run_clip(
             c
         }
         ClipTarget::Remote { ssh, destination } => {
-            let mut c = Command::new("ssh");
-            append_base_ssh_args(&mut c, ssh, false);
-            c.arg("-T")
-                .arg("--")
-                .arg(destination)
-                // Install recursion guard remotely without relying on SSH SendEnv/AcceptEnv.
-                .arg("SKIFF_CLIP_ACTIVE=1 RUNCLIP_ACTIVE=1 bash -se")
-                .env("SKIFF_CLIP_ACTIVE", "1")
-                .stdin(Stdio::piped());
+            let control = prepare_control_socket(ssh, destination)?;
+            let mut c =
+                build_clip_remote_command(ssh, destination, false, source, control.as_ref())?;
+            c.stdin(Stdio::piped());
             c
         }
     };
@@ -428,36 +641,24 @@ pub fn run_clip(
         );
     }
 
-    let transcript = format_transcript(
+    let (transcript, redactions) = format_transcript(
         source,
         &combined,
         exit_code,
         duration_ms,
         options.no_source,
         options.sanitize_urls,
+        options.redact_secrets,
     )?;
 
-    if options.copy_to_clipboard {
-        let backend = clipboard.ok_or_else(|| {
-            "SKIFF_CLIP_NO_CLIPBOARD: no clipboard backend available (pass --no-clipboard to skip)"
-                .to_owned()
-        })?;
-        backend
-            .set(transcript.as_bytes())
-            .map_err(|err| format!("SKIFF_CLIP_CLIPBOARD_SET_FAILED: {err}"))?;
-    }
-
-    if options.print_transcript {
-        let mut stdout = io::stdout().lock();
-        let _ = stdout.write_all(transcript.as_bytes());
-        let _ = stdout.flush();
-    }
+    finalize_clip_transcript(&transcript, options, clipboard)?;
 
     Ok(ClipResult {
         exit_code,
         signal,
         duration_ms,
         truncated,
+        redactions,
         transcript,
     })
 }
@@ -465,10 +666,15 @@ pub fn run_clip(
 #[cfg(test)]
 mod tests {
     use super::{
-        ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, format_transcript, run_clip,
-        sanitize_urls, validate_source,
+        ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, INTERACTIVE_TTY_OUTPUT_MARKER,
+        MAX_TTY_REMOTE_SCRIPT_BYTES, build_clip_remote_command, build_clip_tty_remote_wrapper,
+        format_transcript, run_clip, run_clip_tty, sanitize_urls, validate_source,
     };
+    use crate::config::SshConfig;
+    use crate::ssh::ControlSocketSpec;
     use clasp::backend::MemoryClipboard;
+    use std::path::PathBuf;
+    use std::process::Command;
 
     #[test]
     fn rejects_empty_and_fenced_sources() {
@@ -481,7 +687,9 @@ mod tests {
     #[test]
     fn fence_scales_above_embedded_tildes_and_sanitizes_urls() {
         let src = "cat <<'EOF'\n~~~~~~~~~~\nhttps://example.com\nEOF\n";
-        let md = format_transcript(src, "ok http://a.test", 0, 42, false, true).unwrap();
+        let (md, redactions) =
+            format_transcript(src, "ok http://a.test", 0, 42, false, true, true).unwrap();
+        assert_eq!(redactions, 0);
         assert!(md.starts_with("~~~~~~~~~~~bash\n"));
         assert!(md.contains("[https]://example.com"));
         assert!(md.contains("[http]://a.test"));
@@ -491,12 +699,119 @@ mod tests {
     }
 
     #[test]
+    fn format_transcript_redacts_secrets_by_default_and_respects_opt_out() {
+        let secret = format!("{}{}", "ghp_", "AbCdEf0123456789GhIjKlMn");
+        let output = format!("token={secret}\nsha=a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\n");
+
+        let (redacted_md, n) =
+            format_transcript("echo test", &output, 0, 10, false, false, true).unwrap();
+        assert_eq!(n, 1);
+        assert!(!redacted_md.contains(&secret));
+        assert!(redacted_md.contains("[REDACTED:github-token]"));
+        assert!(redacted_md.contains("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"));
+
+        let (raw_md, n_raw) =
+            format_transcript("echo test", &output, 0, 10, false, false, false).unwrap();
+        assert_eq!(n_raw, 0);
+        assert!(raw_md.contains(&secret));
+    }
+
+    #[test]
+    fn tty_remote_command_uses_force_tty_no_batchmode_base64_and_enforces_size_limit() {
+        let ssh = SshConfig {
+            alias: Some("workstation".to_owned()),
+            ..SshConfig::default()
+        };
+        let control = ControlSocketSpec {
+            dir: PathBuf::from("/tmp/skf-1000"),
+            path: PathBuf::from("/tmp/skf-1000/s-0123456789abcdef.sock"),
+            persist_secs: 600,
+        };
+        let tricky_script = "echo \"hello 'world' $(id); `uname`\"\nexit 7\n";
+        let cmd =
+            build_clip_remote_command(&ssh, "workstation", true, tricky_script, Some(&control))
+                .expect("build tty cmd");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args.iter().any(|a| a == "-t"));
+        assert!(!args.iter().any(|a| a == "-T"));
+        assert!(!args.iter().any(|a| a == "BatchMode=yes"));
+        assert!(args.iter().any(|a| a == "ConnectTimeout=30"));
+        assert!(args.iter().any(|a| a == "ServerAliveInterval=30"));
+        assert!(args.iter().any(|a| a == "ServerAliveCountMax=6"));
+        assert!(args.iter().any(|a| a == "ControlMaster=auto"));
+        assert!(
+            args.iter()
+                .any(|a| a == "ControlPath=/tmp/skf-1000/s-0123456789abcdef.sock")
+        );
+
+        let remote_cmd = args.last().expect("remote wrapper");
+        assert!(remote_cmd.contains("umask 077"));
+        assert!(remote_cmd.contains("mktemp"));
+        assert!(remote_cmd.contains("chmod 600"));
+        assert!(remote_cmd.contains("trap 'rm -f -- \"$tmp\"' EXIT"));
+        assert!(remote_cmd.contains("SKIFF_CLIP_ACTIVE=1 RUNCLIP_ACTIVE=1 bash -- \"$tmp\""));
+        // Verify raw unescaped script metacharacters are NOT present in the wrapper (Base64 only!)
+        assert!(!remote_cmd.contains("$(id)"));
+        assert!(!remote_cmd.contains("`uname`"));
+
+        // Actually execute the generated wrapper locally via `/bin/sh -c` to prove decoding,
+        // temp cleanup, and exact exit-code propagation work end-to-end!
+        let wrapper = build_clip_tty_remote_wrapper("printf 'decoded-ok'; exit 7").unwrap();
+        let out = Command::new("sh")
+            .args(["-c", &wrapper])
+            .env_remove("SKIFF_CLIP_ACTIVE")
+            .env_remove("RUNCLIP_ACTIVE")
+            .output()
+            .expect("run wrapper");
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "decoded-ok");
+
+        // Enforce 64 KiB ARG_MAX limit
+        let huge = "a".repeat(MAX_TTY_REMOTE_SCRIPT_BYTES + 1);
+        let err = build_clip_tty_remote_wrapper(&huge).unwrap_err();
+        assert!(err.contains("SKIFF_CLIP_TTY_SCRIPT_TOO_LARGE"));
+    }
+
+    #[test]
+    fn tty_mode_fails_closed_without_terminal_and_never_copies_live_io() {
+        let clip = MemoryClipboard::default();
+        let opts = ClipOptions {
+            target: ClipTarget::Local,
+            tty: true,
+            no_source: false,
+            sanitize_urls: false,
+            redact_secrets: true,
+            copy_to_clipboard: true,
+            live_stream: false,
+            print_transcript: false,
+            max_bytes: DEFAULT_CLIP_MAX_BYTES,
+        };
+        let err = run_clip_tty("echo secret-password", &opts, Some(&clip), false).unwrap_err();
+        assert!(err.contains("SKIFF_CLIP_NO_TTY"));
+        assert_eq!(clip.snapshot(), Vec::<u8>::new());
+
+        // When TTY is present, live output is omitted from transcript (password protection).
+        let res = run_clip_tty("true", &opts, Some(&clip), true).expect("tty run ok");
+        assert_eq!(res.exit_code, 0);
+        let copied = String::from_utf8(clip.snapshot()).unwrap();
+        assert!(copied.contains(INTERACTIVE_TTY_OUTPUT_MARKER));
+        assert!(copied.contains("EXIT_CODE: 0"));
+        assert!(copied.contains("DURATION:"));
+    }
+
+    #[test]
     fn executes_local_bash_with_exact_aggregate_limit_and_chronological_order() {
         let clip = MemoryClipboard::default();
         let opts = ClipOptions {
             target: ClipTarget::Local,
+            tty: false,
             no_source: false,
             sanitize_urls: false,
+            redact_secrets: true,
             copy_to_clipboard: true,
             live_stream: false,
             print_transcript: false,
@@ -534,8 +849,10 @@ mod tests {
     fn reports_signal_exit_code_as_128_plus_signal() {
         let opts = ClipOptions {
             target: ClipTarget::Local,
+            tty: false,
             no_source: true,
             sanitize_urls: false,
+            redact_secrets: true,
             copy_to_clipboard: false,
             live_stream: false,
             print_transcript: false,

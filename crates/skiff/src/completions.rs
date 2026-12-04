@@ -39,7 +39,7 @@ _skiff_completions() {
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
-        -t|--target)
+        --target)
             COMPREPLY=( $(compgen -W "$(_skiff_profiles)" -- "$cur") )
             return 0
             ;;
@@ -68,7 +68,7 @@ _skiff_completions() {
             fi
             ;;
         clip)
-            COMPREPLY=( $(compgen -W "--local --ssh -t --target --wake -f --file --no-source --sanitize-urls --no-clipboard --print-transcript --max-bytes --json --no-color --verbose" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--local --ssh -t --tty --target --wake -f --file --no-source --sanitize-urls --no-redact --no-clipboard --print-transcript --max-bytes --json --no-color --verbose" -- "$cur") )
             ;;
         status|doctor|sessions)
             if [[ $cur == -* ]]; then
@@ -137,11 +137,13 @@ complete -c skiff -n "__fish_seen_subcommand_from exec" -l dry-run -d "Print res
 
 complete -c skiff -n "__fish_seen_subcommand_from clip" -l local -d "Run locally (runclip)"
 complete -c skiff -n "__fish_seen_subcommand_from clip" -l ssh -d "Run remotely over SSH (sshclip)"
-complete -c skiff -n "__fish_seen_subcommand_from clip" -s t -l target -r -a "(__skiff_profiles)" -d "Target profile or SSH alias"
+complete -c skiff -n "__fish_seen_subcommand_from clip" -s t -l tty -d "Interactive TTY mode (no I/O capture)"
+complete -c skiff -n "__fish_seen_subcommand_from clip" -l target -r -a "(__skiff_profiles)" -d "Target profile or SSH alias"
 complete -c skiff -n "__fish_seen_subcommand_from clip" -l wake -d "Wake target before remote clip"
 complete -c skiff -n "__fish_seen_subcommand_from clip" -s f -l file -r -F -d "Read Bash script from file"
 complete -c skiff -n "__fish_seen_subcommand_from clip" -l no-source -d "Omit source in transcript"
 complete -c skiff -n "__fish_seen_subcommand_from clip" -l sanitize-urls -d "Defang http(s) URLs in transcript"
+complete -c skiff -n "__fish_seen_subcommand_from clip" -l no-redact -d "Disable secret redaction in transcript"
 complete -c skiff -n "__fish_seen_subcommand_from clip" -l no-clipboard -d "Skip writing transcript to clipboard"
 complete -c skiff -n "__fish_seen_subcommand_from clip" -l print-transcript -d "Print formatted transcript"
 
@@ -197,7 +199,7 @@ _skiff() {
                     _arguments '--wake[Wake before exec]' '(-t --tty)'{-t,--tty}'[Allocate TTY]' '--dry-run[Print command only]' '1:profile:_skiff_profiles'
                     ;;
                 clip)
-                    _arguments '--local[Run locally]' '--ssh[Run over SSH]' '(-t --target)'{-t,--target}'[Target profile]:profile:_skiff_profiles' '--wake[Wake before run]' '(-f --file)'{-f,--file}'[Script file]:file:_files' '--no-source[Omit source]' '--sanitize-urls[Defang URLs]' '--no-clipboard[Skip clipboard]' '--print-transcript[Print transcript]'
+                    _arguments '--local[Run locally]' '--ssh[Run over SSH]' '(-t --tty)'{-t,--tty}'[Interactive TTY mode]' '--target[Target profile]:profile:_skiff_profiles' '--wake[Wake before run]' '(-f --file)'{-f,--file}'[Script file]:file:_files' '--no-source[Omit source]' '--sanitize-urls[Defang URLs]' '--no-redact[Disable secret redaction]' '--no-clipboard[Skip clipboard]' '--print-transcript[Print transcript]'
                     ;;
                 status|doctor|sessions)
                     _arguments '1:profile:_skiff_profiles'

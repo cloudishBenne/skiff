@@ -9,16 +9,18 @@ clipboard bridging (`clasp`).
 
 - **Single daily-driver Rust CLI (`skiff`):**
   - `skiff` / `skiff connect [PROFILE]` — prerequisite-driven convergence:
-    `home path -> concurrent host/SSH probes -> UDP WoL (only if offline) -> distinct host wait -> distinct SSH wait -> OpenSSH -> persistent Zellij session`
+    `home path -> concurrent host/SSH probes -> UDP WoL (only if offline) -> distinct host wait -> distinct SSH wait -> OpenSSH (ControlMaster multiplexing + stale-socket auto-evict + single-connection Clasp forwarding) -> persistent Zellij session`
     with automatic transport-loss reconvergence (`exit 255`).
   - `skiff wake [PROFILE]` — pure-Rust multi-broadcast Wake-on-LAN with dual-boot multi-host
     probing.
   - `skiff exec [PROFILE] [--wake] [-t] -- <CMD...>` — safely execute single remote commands over
     SSH with POSIX per-arg quoting and exact exit-code passthrough.
-  - `skiff clip [--local | --ssh] [--target PROFILE] [SCRIPT]` — unified local + remote Bash
-    runner with live output streaming, collision-proof CommonMark tilde fences, `--no-source`,
-    `--sanitize-urls`, local & remote nesting guards, and exact aggregate capture bounds (replaces
-    both `runclip` and `sshclip`).
+  - `skiff clip [--local | --ssh] [-t|--tty] [--target PROFILE] [SCRIPT]` — unified local + remote
+    Bash runner with live output streaming, collision-proof CommonMark tilde fences, interactive
+    `-t`/`--tty` mode (real TTY for `sudo`/Signet prompts without copying live terminal I/O),
+    automatic secret redaction (`--no-redact` opt-out), `--no-source`, `--sanitize-urls`, local &
+    remote nesting guards, and exact aggregate capture bounds (replaces both `runclip` and
+    `sshclip`; `runclip --ssh` and `sshclip --local` override cleanly).
   - `skiff profiles [--probe]` (`ls`), `skiff sessions [PROFILE]`, `skiff status [PROFILE]`,
     `skiff doctor [PROFILE]` — structured human output (`CLI_STYLE.md` +
     `~/.config/cloudishbenne/cli-style.toml`) and strict `--json` machine output.

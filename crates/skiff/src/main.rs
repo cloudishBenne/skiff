@@ -13,9 +13,9 @@ use skiff::converge::{ConvergeOptions, converge};
 use skiff::probe::{NetworkProber, SystemProber};
 use skiff::ssh::{
     ClaspSession, build_exec_ssh_command, build_interactive_ssh_command,
-    build_list_sessions_ssh_command,
+    build_list_sessions_ssh_command, prepare_control_socket,
 };
-use skiff::style::Renderer;
+use skiff::style::{Renderer, parse_cli_styled};
 use skiff::wol::UdpWolSender;
 use std::env;
 use std::fs::{self, Permissions};
@@ -29,26 +29,43 @@ use std::time::Duration;
 #[command(
     name = "skiff",
     version,
-    about = "Resilient remote-shell orchestration, Wake-on-LAN, and unified clipboard runner",
+    about = "Resilient SSH, WoL & clipboard runner",
     long_about = "Skiff converges from roaming networks to your persistent remote Zellij session, \
                   wakes sleeping hosts over UDP WoL, bridges clipboards via Clasp, and unifies \
                   local/SSH clipboard Bash execution (runclip + sshclip)."
 )]
 struct Cli {
-    /// Path to user configuration (defaults to ~/.config/skiff/config.toml).
-    #[arg(long, global = true)]
+    /// Path to config.toml
+    #[arg(
+        long,
+        global = true,
+        long_help = "Path to user configuration (defaults to ~/.config/skiff/config.toml)."
+    )]
     config: Option<PathBuf>,
 
-    /// Emit machine-readable JSON on stdout (zero ANSI).
-    #[arg(long, global = true)]
+    /// Emit JSON on stdout (zero ANSI)
+    #[arg(
+        long,
+        global = true,
+        long_help = "Emit machine-readable JSON on stdout (zero ANSI)."
+    )]
     json: bool,
 
-    /// Suppress semantic colors on TTY output.
-    #[arg(long, global = true)]
+    /// Disable ANSI color output
+    #[arg(
+        long,
+        global = true,
+        long_help = "Suppress all ANSI styling on terminal output."
+    )]
     no_color: bool,
 
-    /// Show additional diagnostic detail.
-    #[arg(short, long, global = true)]
+    /// Show extra diagnostic details
+    #[arg(
+        short,
+        long,
+        global = true,
+        long_help = "Show additional diagnostic detail."
+    )]
     verbose: bool,
 
     #[command(subcommand)]
@@ -57,26 +74,53 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Converge home path -> host/WoL -> SSH -> persistent Zellij session (default action).
+    /// Connect to remote Zellij session
+    #[command(
+        long_about = "Converge home path -> host/WoL -> SSH -> persistent Zellij session (default action)."
+    )]
     Connect(ConnectArgs),
-    /// Wake a sleeping host via UDP Wake-on-LAN and wait for host + SSH readiness.
+    #[command(
+        about = "Wake host via UDP WoL & wait",
+        long_about = "Wake a sleeping host via UDP Wake-on-LAN and wait for host + SSH readiness."
+    )]
     Wake(WakeArgs),
-    /// Execute a single remote command over SSH (`skiff exec [PROFILE] -- <CMD...>`).
+    /// Run one remote command over SSH
+    #[command(
+        long_about = "Execute a single remote command over SSH (`skiff exec [PROFILE] -- <CMD...>`)."
+    )]
     Exec(ExecArgs),
-    /// Execute Bash from clipboard/stdin/arg locally (runclip) or over SSH (sshclip) and copy transcript.
+    /// Run clipboard Bash (local/SSH)
+    #[command(
+        long_about = "Execute Bash from clipboard/stdin/arg locally (runclip) or over SSH (sshclip) \
+                      and copy the CommonMark transcript."
+    )]
     Clip(ClipArgs),
-    /// Probe home path, target host, and SSH banner readiness without waking or connecting.
+    /// Probe home, host & SSH readiness
+    #[command(
+        long_about = "Probe home path, target host, and SSH banner readiness without waking or connecting."
+    )]
     Status(ProfileArg),
-    /// Run full local + remote diagnostic checks (config, ssh, zellij, clipboard, probes).
+    /// Check local & remote environment
+    #[command(
+        long_about = "Run full local + remote diagnostic checks (config, ssh, zellij, clipboard, probes)."
+    )]
     Doctor(ProfileArg),
-    /// List configured profiles from config.toml (optionally probing live reachability).
-    #[command(alias = "ls")]
+    /// List configured host profiles
+    #[command(
+        alias = "ls",
+        long_about = "List configured profiles from config.toml (optionally probing live reachability)."
+    )]
     Profiles(ProfilesArgs),
-    /// List active remote Zellij sessions on a configured profile.
+    /// List remote Zellij sessions
+    #[command(long_about = "List active remote Zellij sessions on a configured profile.")]
     Sessions(ProfileArg),
-    /// Write a clean synthetic ~/.config/skiff/config.toml template (mode 0600).
+    /// Create synthetic config (0600)
+    #[command(
+        long_about = "Write a clean synthetic ~/.config/skiff/config.toml template (mode 0600)."
+    )]
     Init(InitArgs),
-    /// Generate shell completion script (bash, fish, zsh).
+    /// Print shell completion script
+    #[command(long_about = "Generate shell completion script (bash, fish, zsh).")]
     Completions(CompletionsArgs),
 }
 
@@ -126,37 +170,84 @@ struct WakeArgs {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Args, Debug)]
 struct ClipArgs {
-    /// Run Bash script locally (replaces `runclip`).
-    #[arg(long, conflicts_with = "ssh")]
+    /// Run Bash locally (runclip)
+    #[arg(
+        long,
+        conflicts_with = "ssh",
+        long_help = "Run Bash script locally (replaces `runclip`)."
+    )]
     local: bool,
-    /// Run Bash script remotely via SSH (replaces `sshclip`).
-    #[arg(long)]
+    /// Run Bash remotely via SSH (sshclip)
+    #[arg(
+        long,
+        long_help = "Run Bash script remotely via SSH (replaces `sshclip`)."
+    )]
     ssh: bool,
-    /// Profile name or SSH host alias for `--ssh` (defaults to `default_profile` or `$SSHCLIP_HOST`).
-    #[arg(short, long)]
+    /// Interactive TTY mode (no I/O capture)
+    #[arg(
+        short = 't',
+        long = "tty",
+        long_help = "Run interactively attached to the real TTY (`ssh -t` without BatchMode) for \
+                     sudo/keyring/Signet prompts. Live terminal I/O is NEVER copied to clipboard."
+    )]
+    tty: bool,
+    /// Profile or SSH alias for --ssh
+    #[arg(
+        long,
+        long_help = "Profile name or SSH host alias for `--ssh` (defaults to `default_profile` or `$SSHCLIP_HOST`)."
+    )]
     target: Option<String>,
-    /// Wake & converge target profile before running remote `--ssh` script.
-    #[arg(long)]
+    /// Wake target before remote --ssh run
+    #[arg(
+        long,
+        long_help = "Wake & converge target profile before running remote `--ssh` script."
+    )]
     wake: bool,
-    /// Read script from a file instead of arg/stdin/clipboard.
-    #[arg(short, long)]
+    /// Read Bash script from file
+    #[arg(
+        short,
+        long,
+        long_help = "Read script from a file instead of arg/stdin/clipboard."
+    )]
     file: Option<PathBuf>,
-    /// Omit script source from the copied Markdown transcript.
-    #[arg(long)]
+    /// Omit source block from transcript
+    #[arg(
+        long,
+        long_help = "Omit script source from the copied Markdown transcript."
+    )]
     no_source: bool,
-    /// Defang http:// and https:// URLs inside the transcript only.
-    #[arg(long)]
+    /// Defang http(s) URLs in transcript
+    #[arg(
+        long,
+        long_help = "Defang http:// and https:// URLs inside the transcript only."
+    )]
     sanitize_urls: bool,
-    /// Do not write the finished transcript to the system clipboard.
-    #[arg(long)]
+    /// Disable automatic secret redaction
+    #[arg(
+        long,
+        long_help = "Disable automatic redaction of private keys, API tokens, Bearer headers, and JWTs in the transcript."
+    )]
+    no_redact: bool,
+    /// Do not copy transcript to clipboard
+    #[arg(
+        long,
+        long_help = "Do not write the finished transcript to the system clipboard."
+    )]
     no_clipboard: bool,
-    /// Explicitly include/print the formatted Markdown transcript (required to include transcript in `--json`).
-    #[arg(long)]
+    /// Print formatted Markdown transcript
+    #[arg(
+        long,
+        long_help = "Explicitly include/print the formatted Markdown transcript (required to include transcript in `--json`)."
+    )]
     print_transcript: bool,
-    /// Maximum aggregate captured output size in bytes (default 2 MiB).
-    #[arg(long, default_value_t = DEFAULT_CLIP_MAX_BYTES)]
+    /// Max captured output bytes
+    #[arg(
+        long,
+        default_value_t = DEFAULT_CLIP_MAX_BYTES,
+        long_help = "Maximum aggregate captured output size in bytes (default 2 MiB)."
+    )]
     max_bytes: usize,
-    /// Optional inline Bash script argument.
+    /// Optional inline Bash script argument
     script: Option<String>,
 }
 
@@ -671,15 +762,15 @@ fn cmd_connect(
             args.session.as_deref(),
             clasp_session.as_ref(),
         )?;
+        if clasp_session.is_none() {
+            let _ = prepare_control_socket(&profile.ssh, &dest)?;
+        }
 
         if !json {
-            eprintln!(
-                "{}",
-                r.ok_line(&format!(
-                    "connecting to {dest} (session: {})",
-                    args.session.as_deref().unwrap_or(&profile.zellij.session)
-                ))
-            );
+            r.emit_stderr_line(&r.ok_line(&format!(
+                "connecting to {dest} (session: {})",
+                args.session.as_deref().unwrap_or(&profile.zellij.session)
+            )));
         }
 
         ever_connected = true;
@@ -746,7 +837,7 @@ fn resolve_clip_remote_target(
                 .destination(resolved_host.as_deref())
                 .ok_or_else(|| "cannot determine SSH destination from profile".to_owned())?;
             Ok(ClipTarget::Remote {
-                ssh: profile.ssh,
+                ssh: Box::new(profile.ssh),
                 destination,
             })
         }
@@ -767,10 +858,10 @@ fn resolve_clip_remote_target(
                 })?;
             validate_host_token("SSH target", &raw_host)?;
             Ok(ClipTarget::Remote {
-                ssh: SshConfig {
+                ssh: Box::new(SshConfig {
                     alias: Some(raw_host.clone()),
                     ..SshConfig::default()
-                },
+                }),
                 destination: raw_host,
             })
         }
@@ -784,6 +875,11 @@ fn cmd_clip(
     r: &Renderer,
     json: bool,
 ) -> Result<i32, String> {
+    if args.tty && json {
+        return Err(
+            "SKIFF_CLIP_TTY_JSON_CONFLICT: --tty cannot be combined with --json".to_owned(),
+        );
+    }
     let target = if args.ssh {
         resolve_clip_remote_target(config, args, r, json)?
     } else {
@@ -804,8 +900,10 @@ fn cmd_clip(
 
     let opts = ClipOptions {
         target,
+        tty: args.tty,
         no_source,
         sanitize_urls,
+        redact_secrets: !args.no_redact,
         copy_to_clipboard: !args.no_clipboard,
         // Never leak raw command output onto stdout in --json mode!
         live_stream: !json,
@@ -822,6 +920,7 @@ fn cmd_clip(
             "signal": result.signal,
             "duration_ms": result.duration_ms,
             "truncated": result.truncated,
+            "redactions": result.redactions,
             "copied": opts.copy_to_clipboard,
         });
         if args.print_transcript
@@ -840,13 +939,27 @@ fn cmd_clip(
             result.duration_ms / 1000,
             result.duration_ms % 1000
         );
+        if args.tty {
+            msg.push_str(" · interactive TTY (I/O omitted)");
+        }
+        if result.redactions > 0 {
+            let noun = if result.redactions == 1 {
+                "secret"
+            } else {
+                "secrets"
+            };
+            let _ = std::fmt::Write::write_fmt(
+                &mut msg,
+                format_args!(" · {} {noun} redacted", result.redactions),
+            );
+        }
         if opts.copy_to_clipboard {
             msg.push_str(" · transcript copied to clipboard");
         }
         if result.exit_code == 0 {
-            eprintln!("{}", r.ok_line(&msg));
+            r.emit_stderr_line(&r.ok_line(&msg));
         } else {
-            eprintln!("{}", r.warn_line(&msg));
+            r.emit_stderr_line(&r.warn_line(&msg));
         }
     }
 
@@ -908,6 +1021,7 @@ fn cmd_exec(
         return Ok(0);
     }
 
+    let _ = prepare_control_socket(&profile.ssh, &dest)?;
     let status = cmd
         .status()
         .map_err(|err| format!("failed to launch ssh: {err}"))?;
@@ -1032,6 +1146,7 @@ fn cmd_sessions(
         None
     };
     let (mut cmd, dest) = build_list_sessions_ssh_command(&profile, resolved_host.as_deref())?;
+    let _ = prepare_control_socket(&profile.ssh, &dest)?;
     let output = cmd
         .output()
         .map_err(|err| format!("failed to run ssh: {err}"))?;
@@ -1109,6 +1224,9 @@ fn cmd_completions(args: &CompletionsArgs) -> i32 {
 }
 
 /// Multi-call argv0 dispatch so generic symlinks (`runclip`, `sshclip`, `skiff-wake`) work seamlessly.
+///
+/// Explicit mode overrides win cleanly (`runclip --ssh` -> remote, `sshclip --local` -> local),
+/// while passing both `--local` and `--ssh` explicitly remains a clap argument conflict.
 fn rewrite_multicall_args(raw: Vec<String>) -> Vec<String> {
     let bin = raw
         .first()
@@ -1116,14 +1234,33 @@ fn rewrite_multicall_args(raw: Vec<String>) -> Vec<String> {
         .and_then(|s| s.to_str())
         .unwrap_or("skiff");
 
+    let mut has_explicit_local = false;
+    let mut has_explicit_ssh = false;
+    for arg in raw.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--local" {
+            has_explicit_local = true;
+        } else if arg == "--ssh" {
+            has_explicit_ssh = true;
+        }
+    }
+
     match bin {
         "runclip" => {
-            let mut out = vec!["skiff".to_owned(), "clip".to_owned(), "--local".to_owned()];
+            let mut out = vec!["skiff".to_owned(), "clip".to_owned()];
+            if !has_explicit_local && !has_explicit_ssh {
+                out.push("--local".to_owned());
+            }
             out.extend(raw.into_iter().skip(1));
             out
         }
         "sshclip" => {
-            let mut out = vec!["skiff".to_owned(), "clip".to_owned(), "--ssh".to_owned()];
+            let mut out = vec!["skiff".to_owned(), "clip".to_owned()];
+            if !has_explicit_local && !has_explicit_ssh {
+                out.push("--ssh".to_owned());
+            }
             out.extend(raw.into_iter().skip(1));
             out
         }
@@ -1138,7 +1275,13 @@ fn rewrite_multicall_args(raw: Vec<String>) -> Vec<String> {
 
 fn main() -> ExitCode {
     let raw_argv = rewrite_multicall_args(env::args().collect());
-    let cli = Cli::parse_from(raw_argv);
+    let cli = match parse_cli_styled::<Cli>(raw_argv) {
+        Ok(cli) => cli,
+        Err(code) => {
+            let byte = u8::try_from(code.clamp(0, 255)).unwrap_or(2);
+            return ExitCode::from(byte);
+        }
+    };
     let renderer = Renderer::for_stderr(cli.no_color);
 
     let result = match cli
@@ -1172,7 +1315,7 @@ fn main() -> ExitCode {
             if cli.json {
                 println!("{}", serde_json::json!({ "ok": false, "error": err }));
             } else {
-                eprintln!("{}", renderer.err_line(&err));
+                renderer.emit_stderr_line(&renderer.err_line(&err));
             }
             ExitCode::FAILURE
         }
@@ -1182,7 +1325,88 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{Cli, Commands, rewrite_multicall_args};
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
+    use skiff::style::{Palette, render_clap_error, style_clap_command};
+
+    #[test]
+    fn cli_definition_compact_about_and_styles_are_valid() {
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+        for sub in cmd.get_subcommands() {
+            if let Some(about) = sub.get_about() {
+                let text = about.to_string();
+                assert!(
+                    text.chars().count() <= 50,
+                    "skiff subcommand {:?} short about too wide for 47-col Termux: {text:?}",
+                    sub.get_name()
+                );
+            }
+        }
+        let plain_err = style_clap_command(Cli::command(), &Palette::default(), false)
+            .try_get_matches_from(["skiff", "-h"])
+            .unwrap_err();
+        assert!(!render_clap_error(&plain_err, false).contains('\x1b'));
+        let color_err = style_clap_command(Cli::command(), &Palette::default(), true)
+            .try_get_matches_from(["skiff", "-h"])
+            .unwrap_err();
+        assert!(render_clap_error(&color_err, true).contains("38;2;115;154;255"));
+    }
+
+    #[test]
+    fn runclip_ssh_and_sshclip_local_overrides_win_while_explicit_both_conflicts() {
+        // runclip --ssh -> remote wins cleanly
+        let argv = rewrite_multicall_args(vec![
+            "/usr/local/bin/runclip".to_owned(),
+            "--ssh".to_owned(),
+            "-t".to_owned(),
+            "sudo id".to_owned(),
+        ]);
+        let cli = Cli::try_parse_from(argv).expect("runclip --ssh should succeed");
+        match cli.command {
+            Some(Commands::Clip(clip)) => {
+                assert!(clip.ssh);
+                assert!(!clip.local);
+                assert!(clip.tty);
+                assert_eq!(clip.script.as_deref(), Some("sudo id"));
+            }
+            other => panic!("expected Clip command, got {other:?}"),
+        }
+
+        // sshclip --local -> local wins cleanly
+        let argv = rewrite_multicall_args(vec![
+            "/usr/local/bin/sshclip".to_owned(),
+            "--local".to_owned(),
+            "--no-redact".to_owned(),
+            "echo local".to_owned(),
+        ]);
+        let cli = Cli::try_parse_from(argv).expect("sshclip --local should succeed");
+        match cli.command {
+            Some(Commands::Clip(clip)) => {
+                assert!(clip.local);
+                assert!(!clip.ssh);
+                assert!(clip.no_redact);
+                assert_eq!(clip.script.as_deref(), Some("echo local"));
+            }
+            other => panic!("expected Clip command, got {other:?}"),
+        }
+
+        // Explicit --local + --ssh remains a clear clap conflict error in all entrypoints
+        assert!(Cli::try_parse_from(["skiff", "clip", "--local", "--ssh", "echo hi"]).is_err());
+        let runclip_conflict = rewrite_multicall_args(vec![
+            "runclip".to_owned(),
+            "--local".to_owned(),
+            "--ssh".to_owned(),
+            "echo hi".to_owned(),
+        ]);
+        assert!(Cli::try_parse_from(runclip_conflict).is_err());
+        let sshclip_conflict = rewrite_multicall_args(vec![
+            "sshclip".to_owned(),
+            "--local".to_owned(),
+            "--ssh".to_owned(),
+            "echo hi".to_owned(),
+        ]);
+        assert!(Cli::try_parse_from(sshclip_conflict).is_err());
+    }
 
     #[test]
     fn sshclip_multicall_keeps_inline_script_unambiguous() {

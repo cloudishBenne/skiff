@@ -220,6 +220,7 @@ impl WakeConfig {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SshConfig {
     /// Optional OpenSSH `~/.ssh/config` host alias (preferred when set).
@@ -241,6 +242,15 @@ pub struct SshConfig {
     pub server_alive_interval: u16,
     #[serde(default = "default_alive_count_max")]
     pub server_alive_count_max: u8,
+    /// Enable OpenSSH `ControlMaster=auto` connection multiplexing (default: `true`).
+    #[serde(default = "default_control_master")]
+    pub control_master: bool,
+    /// OpenSSH `ControlPersist` idle duration in seconds (default: `600` = 10m; `0` = `no`).
+    #[serde(default = "default_control_persist_secs")]
+    pub control_persist_secs: u64,
+    /// Optional custom owner-only `0700` directory for short hashed `ControlPath` sockets.
+    #[serde(default)]
+    pub control_dir: Option<PathBuf>,
 }
 
 impl Default for SshConfig {
@@ -255,6 +265,9 @@ impl Default for SshConfig {
             extra_args: Vec::new(),
             server_alive_interval: default_alive_interval(),
             server_alive_count_max: default_alive_count_max(),
+            control_master: default_control_master(),
+            control_persist_secs: default_control_persist_secs(),
+            control_dir: None,
         }
     }
 }
@@ -381,10 +394,16 @@ const fn default_ssh_port() -> u16 {
     22
 }
 const fn default_alive_interval() -> u16 {
-    10
+    15
 }
 const fn default_alive_count_max() -> u8 {
     3
+}
+const fn default_control_master() -> bool {
+    true
+}
+const fn default_control_persist_secs() -> u64 {
+    600
 }
 fn default_session() -> String {
     "work".to_owned()
@@ -693,8 +712,10 @@ interval_ms = 250
 # Prefer your existing ~/.ssh/config Host alias when available.
 alias = "workstation"
 port = 22
-server_alive_interval = 10
+server_alive_interval = 15
 server_alive_count_max = 3
+control_master = true
+control_persist_secs = 600
 
 [profiles.workstation.zellij]
 session = "work"
@@ -789,5 +810,21 @@ allow_get = true
         assert!(cfg.resolve_profile(None).is_err());
         assert!(validate_host_token("ssh.alias", "-oProxyCommand=evil").is_err());
         assert!(validate_host_token("ssh.host", "host;rm -rf /").is_err());
+    }
+
+    #[test]
+    fn ssh_control_master_fields_have_backward_compatible_defaults() {
+        let minimal = r#"
+schema_version = 1
+[ssh]
+alias = "workstation"
+"#;
+        let cfg = SkiffConfig::parse_str(minimal).expect("parse minimal config");
+        let (_, profile) = cfg.resolve_profile(None).expect("resolve minimal");
+        assert!(profile.ssh.control_master);
+        assert_eq!(profile.ssh.control_persist_secs, 600);
+        assert_eq!(profile.ssh.control_dir, None);
+        assert_eq!(profile.ssh.server_alive_interval, 15);
+        assert_eq!(profile.ssh.server_alive_count_max, 3);
     }
 }

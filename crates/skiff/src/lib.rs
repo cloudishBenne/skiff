@@ -13,6 +13,7 @@ pub mod completions;
 pub mod config;
 pub mod converge;
 pub mod probe;
+pub mod redact;
 pub mod ssh;
 pub mod style;
 pub mod wol;
