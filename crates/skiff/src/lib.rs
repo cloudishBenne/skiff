@@ -16,4 +16,5 @@ pub mod probe;
 pub mod redact;
 pub mod ssh;
 pub mod style;
+pub mod wakelock;
 pub mod wol;

@@ -36,6 +36,8 @@ session = "work"
 [profiles.workstation.clasp]
 enabled = false
 allow_get = false
+allow_open = false
+max_opens = 0
 max_bytes = 1048576
 
 [profiles.workstation.timeouts]

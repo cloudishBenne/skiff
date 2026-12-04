@@ -22,11 +22,223 @@ use tempfile::TempDir;
 pub const MAX_CONTROL_PATH_BYTES: usize = 88;
 
 const CONTROL_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+const CONTROL_FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CONTROL_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTROL_LOCK_STALE_AGE: Duration = Duration::from_secs(15);
 const CLASP_PROVISION_TIMEOUT: Duration = Duration::from_secs(90);
 const CLASP_PROVISION_MAX_STDOUT_BYTES: usize = 4096;
+
+/// Allowed loopback host literals for fail-closed local port forwarding (`-L`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoopbackHost {
+    Ipv4,
+    Localhost,
+    Ipv6,
+}
+
+impl LoopbackHost {
+    /// Parses strictly `127.0.0.1`, `localhost`, or `[::1]`. Rejects all wildcard/LAN/DNS hosts.
+    ///
+    /// # Errors
+    /// Returns a descriptive error for any non-loopback host literal.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "127.0.0.1" => Ok(Self::Ipv4),
+            "localhost" => Ok(Self::Localhost),
+            "[::1]" => Ok(Self::Ipv6),
+            _ => Err(format!(
+                "refusing non-loopback forward host {raw:?} (allowed strictly: 127.0.0.1, localhost, [::1])"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "127.0.0.1",
+            Self::Localhost => "localhost",
+            Self::Ipv6 => "[::1]",
+        }
+    }
+}
+
+/// Strictly validated loopback-only SSH local port forward (`-L`).
+///
+/// Always renders with an explicit loopback `bind_host` and loopback `remote_host` so OpenSSH
+/// can never bind `0.0.0.0`/`*`/`::` or perform lateral remote tunneling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoopbackForward {
+    pub bind_host: LoopbackHost,
+    pub local_port: u16,
+    pub remote_host: LoopbackHost,
+    pub remote_port: u16,
+}
+
+impl LoopbackForward {
+    /// Parses a loopback-only `-L` forward spec:
+    /// - `<port>` -> `127.0.0.1:<port>:127.0.0.1:<port>`
+    /// - `<local_port>:<remote_port>` -> `127.0.0.1:<local_port>:127.0.0.1:<remote_port>`
+    /// - `<local_port>:<remote_host>:<remote_port>` -> `127.0.0.1:<local_port>:<remote_host>:<remote_port>`
+    /// - `<bind_host>:<local_port>:<remote_host>:<remote_port>` (including `[::1]`)
+    ///
+    /// # Errors
+    /// Rejects non-loopback hosts (`0.0.0.0`, `*`, `::`, LAN IPs, DNS names), Unix socket paths,
+    /// port `0`, leading-zero ports, control characters, whitespace, and leading `-`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err("local forward spec must not be empty".to_owned());
+        }
+        if raw.starts_with('-') {
+            return Err(format!(
+                "local forward spec must not start with '-': {raw:?}"
+            ));
+        }
+        if raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '*'))
+        {
+            return Err(format!(
+                "local forward spec contains disallowed characters (no paths, wildcards, whitespace, or control chars): {raw:?}"
+            ));
+        }
+
+        let tokens = split_forward_tokens(raw)?;
+        match tokens.as_slice() {
+            [port_raw] => {
+                let port = parse_forward_port(port_raw)?;
+                Ok(Self {
+                    bind_host: LoopbackHost::Ipv4,
+                    local_port: port,
+                    remote_host: LoopbackHost::Ipv4,
+                    remote_port: port,
+                })
+            }
+            [local_raw, remote_raw] => {
+                let local_port = parse_forward_port(local_raw)?;
+                let remote_port = parse_forward_port(remote_raw)?;
+                Ok(Self {
+                    bind_host: LoopbackHost::Ipv4,
+                    local_port,
+                    remote_host: LoopbackHost::Ipv4,
+                    remote_port,
+                })
+            }
+            [local_raw, remote_host_raw, remote_raw] => {
+                let local_port = parse_forward_port(local_raw)?;
+                let remote_host = LoopbackHost::parse(remote_host_raw)?;
+                let remote_port = parse_forward_port(remote_raw)?;
+                Ok(Self {
+                    bind_host: LoopbackHost::Ipv4,
+                    local_port,
+                    remote_host,
+                    remote_port,
+                })
+            }
+            [bind_raw, local_raw, remote_host_raw, remote_raw] => {
+                let bind_host = LoopbackHost::parse(bind_raw)?;
+                let local_port = parse_forward_port(local_raw)?;
+                let remote_host = LoopbackHost::parse(remote_host_raw)?;
+                let remote_port = parse_forward_port(remote_raw)?;
+                Ok(Self {
+                    bind_host,
+                    local_port,
+                    remote_host,
+                    remote_port,
+                })
+            }
+            _ => Err(format!(
+                "invalid local forward spec {raw:?}; expected <port>, <local>:<remote>, or <bind_host>:<local>:<remote_host>:<remote>"
+            )),
+        }
+    }
+
+    /// Formats the canonical OpenSSH `-L` argument `<bind_host>:<local_port>:<remote_host>:<remote_port>`.
+    #[must_use]
+    pub fn to_ssh_spec(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.bind_host.as_str(),
+            self.local_port,
+            self.remote_host.as_str(),
+            self.remote_port
+        )
+    }
+}
+
+impl std::fmt::Display for LoopbackForward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_ssh_spec())
+    }
+}
+
+impl std::str::FromStr for LoopbackForward {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+fn split_forward_tokens(raw: &str) -> Result<Vec<&str>, String> {
+    let mut tokens = Vec::new();
+    let mut start = 0_usize;
+    let mut in_brackets = false;
+
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '[' => {
+                if in_brackets || idx != start {
+                    return Err(format!("malformed bracket in local forward spec {raw:?}"));
+                }
+                in_brackets = true;
+            }
+            ']' => {
+                if !in_brackets {
+                    return Err(format!("unmatched ']' in local forward spec {raw:?}"));
+                }
+                in_brackets = false;
+                let after = idx + 1;
+                if let Some(next_ch) = raw[after..].chars().next()
+                    && next_ch != ':'
+                {
+                    return Err(format!(
+                        "unexpected character after ']' in local forward spec {raw:?}"
+                    ));
+                }
+            }
+            ':' if !in_brackets => {
+                tokens.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if in_brackets {
+        return Err(format!("unclosed '[' in local forward spec {raw:?}"));
+    }
+    tokens.push(&raw[start..]);
+    Ok(tokens)
+}
+
+fn parse_forward_port(raw: &str) -> Result<u16, String> {
+    if raw.is_empty() || raw.len() > 5 || raw.starts_with('0') {
+        return Err(format!(
+            "invalid forward port {raw:?} (expected 1..=65535 without leading zeros)"
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid forward port {raw:?} (digits only)"));
+    }
+    let port = raw
+        .parse::<u16>()
+        .map_err(|_| format!("forward port out of range (1..=65535): {raw:?}"))?;
+    if port == 0 {
+        return Err("forward port must be 1..=65535".to_owned());
+    }
+    Ok(port)
+}
 
 /// Result of a bounded OpenSSH `ControlMaster` liveness check (`ssh -O check`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,12 +287,69 @@ pub struct ControlSocketSpec {
     pub persist_secs: u64,
 }
 
-/// Forward parameters needed by [`build_interactive_ssh_command`] when Clasp is active.
+/// Result of preparing a profile's `ControlMaster` socket before launching SSH.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ControlSocketState {
+    Disabled,
+    /// A live `ControlMaster` is already listening and verified via `ssh -O check`.
+    Live(ControlSocketSpec),
+    /// No live master exists yet (socket missing or stale socket was evicted).
+    Fresh(ControlSocketSpec),
+}
+
+/// Strategy for attaching loopback `-L` forwards without hitting OpenSSH's mux-slave trap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForwardAttachment {
+    /// Pass `-o ExitOnForwardFailure=yes -o GatewayPorts=no -L <spec>` directly on the `ssh`
+    /// command (and disable `ControlMaster` if no Clasp master is shared, so OpenSSH always binds
+    /// and tears down the port natively in a single connection).
+    Direct,
+    /// Forwards were explicitly bound on the live `ControlMaster` via [`LocalForwardGuard`]
+    /// (`ssh -O forward -o ExitOnForwardFailure=yes -L <spec>`) and will be cancelled on `Drop`;
+    /// omit duplicate `-L` flags on the multiplexed session client.
+    ManagedOnLiveMaster,
+}
+
+/// Configuration options when starting a per-session Clasp broker + tunnel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClaspSessionOptions {
+    pub allow_get: bool,
+    pub max_gets: Option<u32>,
+    pub allow_open: bool,
+    pub max_opens: u32,
+    pub max_bytes: usize,
+}
+
+/// Clasp tunnel parameters passed to interactive/exec SSH command builders (also usable for
+/// `--dry-run` previews and unit tests without launching a live broker).
 #[derive(Clone, Debug)]
-struct ClaspForwardSpec<'a> {
-    remote: &'a str,
-    local: PathBuf,
-    control: Option<&'a ControlSocketSpec>,
+pub struct ClaspCommandSpec {
+    pub remote_socket: String,
+    pub remote_token_file: String,
+    pub stable_socket_link: String,
+    pub stable_token_file: String,
+    pub local_socket: PathBuf,
+    pub allow_open: bool,
+    pub control: Option<ControlSocketSpec>,
+    /// `true` when `-R` was already bound on the live `ControlMaster` via `ssh -O forward`.
+    pub forward_managed_on_master: bool,
+}
+
+impl ClaspCommandSpec {
+    /// Creates a synthetic preview specification for `--dry-run` output.
+    #[must_use]
+    pub fn dry_run_preview(allow_open: bool) -> Self {
+        Self {
+            remote_socket: "$HOME/.cache/skiff/clasp-session.sock".to_owned(),
+            remote_token_file: "$HOME/.cache/skiff/clasp-session.tok".to_owned(),
+            stable_socket_link: "$HOME/.cache/skiff/clasp-current.sock".to_owned(),
+            stable_token_file: "$HOME/.cache/skiff/clasp-current.tok".to_owned(),
+            local_socket: PathBuf::from("<local-clasp.sock>"),
+            allow_open,
+            control: None,
+            forward_managed_on_master: false,
+        }
+    }
 }
 
 fn current_euid() -> Option<u32> {
@@ -812,9 +1081,38 @@ where
 }
 
 /// Ensures the `0700` control directory exists and safely evicts confirmed-dead `ControlMaster`
-/// sockets (e.g. after Android sleep or Wi-Fi/5G roam) using a bounded `ssh -O check`.
+/// sockets (e.g. after Android sleep or Wi-Fi/5G roam) using a bounded `ssh -O check`,
+/// distinguishing whether a live `ControlMaster` is already running.
 ///
 /// Refuses to delete a socket whose liveness check timed out (fail-closed against racing active masters).
+///
+/// # Errors
+/// Returns an error if the control directory is untrusted, path limits are exceeded, or the
+/// liveness check times out.
+pub fn prepare_control_socket_state(
+    ssh: &SshConfig,
+    destination: &str,
+) -> Result<ControlSocketState, String> {
+    let Some(spec) = resolve_control_socket(ssh, destination)? else {
+        return Ok(ControlSocketState::Disabled);
+    };
+    let cfg = ssh.config_file.as_deref();
+    match evict_if_stale_with(&spec, cfg, destination, |path| {
+        let mut check_cmd = build_control_ctl_command(cfg, path, destination, &["-O", "check"]);
+        run_bounded_check(&mut check_cmd, CONTROL_CHECK_TIMEOUT)
+            .unwrap_or(ControlCheckStatus::Timeout)
+    })? {
+        EvictOutcome::Live | EvictOutcome::ReplacedByPeer => Ok(ControlSocketState::Live(spec)),
+        EvictOutcome::Missing | EvictOutcome::Evicted => Ok(ControlSocketState::Fresh(spec)),
+        EvictOutcome::TimedOut => Err(format!(
+            "SSH ControlMaster liveness check timed out for {}; refusing to remove socket while state is uncertain",
+            spec.path.display()
+        )),
+    }
+}
+
+/// Ensures the `0700` control directory exists and safely evicts confirmed-dead `ControlMaster`
+/// sockets (e.g. after Android sleep or Wi-Fi/5G roam) using a bounded `ssh -O check`.
 ///
 /// # Errors
 /// Returns an error if the control directory is untrusted, path limits are exceeded, or the
@@ -823,23 +1121,9 @@ pub fn prepare_control_socket(
     ssh: &SshConfig,
     destination: &str,
 ) -> Result<Option<ControlSocketSpec>, String> {
-    let Some(spec) = resolve_control_socket(ssh, destination)? else {
-        return Ok(None);
-    };
-    let cfg = ssh.config_file.as_deref();
-    match evict_if_stale_with(&spec, cfg, destination, |path| {
-        let mut check_cmd = build_control_ctl_command(cfg, path, destination, &["-O", "check"]);
-        run_bounded_check(&mut check_cmd, CONTROL_CHECK_TIMEOUT)
-            .unwrap_or(ControlCheckStatus::Timeout)
-    })? {
-        EvictOutcome::Missing
-        | EvictOutcome::Live
-        | EvictOutcome::Evicted
-        | EvictOutcome::ReplacedByPeer => Ok(Some(spec)),
-        EvictOutcome::TimedOut => Err(format!(
-            "SSH ControlMaster liveness check timed out for {}; refusing to remove socket while state is uncertain",
-            spec.path.display()
-        )),
+    match prepare_control_socket_state(ssh, destination)? {
+        ControlSocketState::Disabled => Ok(None),
+        ControlSocketState::Live(spec) | ControlSocketState::Fresh(spec) => Ok(Some(spec)),
     }
 }
 
@@ -853,6 +1137,189 @@ pub fn append_control_master_args(cmd: &mut Command, spec: &ControlSocketSpec) {
         "ControlPersist=no".to_owned()
     };
     cmd.args(["-o", &persist]);
+}
+
+/// Builds `ssh -O forward -L <spec>` targeting a live `ControlMaster` with fail-closed
+/// `ExitOnForwardFailure=yes` and `GatewayPorts=no`.
+#[must_use]
+pub fn build_local_forward_ctl_command(
+    ssh_config_file: Option<&str>,
+    socket_path: &Path,
+    destination: &str,
+    forward: &LoopbackForward,
+) -> Command {
+    let spec = forward.to_ssh_spec();
+    build_control_ctl_command(
+        ssh_config_file,
+        socket_path,
+        destination,
+        &[
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "GatewayPorts=no",
+            "-O",
+            "forward",
+            "-L",
+            &spec,
+        ],
+    )
+}
+
+/// Builds `ssh -O cancel -L <spec>` targeting a live `ControlMaster` to release a forwarded port.
+#[must_use]
+pub fn build_local_cancel_ctl_command(
+    ssh_config_file: Option<&str>,
+    socket_path: &Path,
+    destination: &str,
+    forward: &LoopbackForward,
+) -> Command {
+    let spec = forward.to_ssh_spec();
+    build_control_ctl_command(
+        ssh_config_file,
+        socket_path,
+        destination,
+        &["-O", "cancel", "-L", &spec],
+    )
+}
+
+/// Builds `ssh -O forward -R <remote>:<local>` targeting a live `ControlMaster` for Clasp Unix
+/// socket forwarding with `ExitOnForwardFailure=yes` and `StreamLocalBindUnlink=yes`.
+#[must_use]
+pub fn build_remote_forward_ctl_command(
+    ssh_config_file: Option<&str>,
+    socket_path: &Path,
+    destination: &str,
+    remote_socket: &str,
+    local_socket: &Path,
+) -> Command {
+    let spec = format!("{remote_socket}:{}", local_socket.display());
+    build_control_ctl_command(
+        ssh_config_file,
+        socket_path,
+        destination,
+        &[
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "StreamLocalBindUnlink=yes",
+            "-O",
+            "forward",
+            "-R",
+            &spec,
+        ],
+    )
+}
+
+/// Testable control runner for attaching/cancelling `-L` forwards on a live `ControlMaster`.
+pub trait ForwardControlRunner {
+    /// Requests a loopback `-L` forward on the live `ControlMaster`.
+    ///
+    /// # Errors
+    /// Returns an error if binding failed or timed out.
+    fn open_local_forward(&self, forward: &LoopbackForward) -> Result<(), String>;
+
+    /// Best-effort cancellation of a previously bound `-L` forward on `Drop`.
+    fn cancel_local_forward(&self, forward: &LoopbackForward);
+}
+
+/// Real OpenSSH `-O forward` / `-O cancel` runner for [`LocalForwardGuard`].
+pub struct SshForwardControlRunner {
+    socket_path: PathBuf,
+    destination: String,
+    ssh_config_file: Option<String>,
+}
+
+impl ForwardControlRunner for SshForwardControlRunner {
+    fn open_local_forward(&self, forward: &LoopbackForward) -> Result<(), String> {
+        let mut cmd = build_local_forward_ctl_command(
+            self.ssh_config_file.as_deref(),
+            &self.socket_path,
+            &self.destination,
+            forward,
+        );
+        match run_bounded_check(&mut cmd, CONTROL_FORWARD_TIMEOUT)? {
+            ControlCheckStatus::Live => Ok(()),
+            ControlCheckStatus::Dead => Err(format!(
+                "SSH failed to bind loopback local forward {forward} on ControlMaster (ExitOnForwardFailure)"
+            )),
+            ControlCheckStatus::Timeout => Err(format!(
+                "timed out binding loopback local forward {forward} on ControlMaster"
+            )),
+        }
+    }
+
+    fn cancel_local_forward(&self, forward: &LoopbackForward) {
+        let mut cmd = build_local_cancel_ctl_command(
+            self.ssh_config_file.as_deref(),
+            &self.socket_path,
+            &self.destination,
+            forward,
+        );
+        let _ = run_bounded_check(&mut cmd, CONTROL_EXIT_TIMEOUT);
+    }
+}
+
+/// RAII guard managing `-L` loopback forwards on a live OpenSSH `ControlMaster`.
+///
+/// Opens every forward explicitly via `ssh -O forward -o ExitOnForwardFailure=yes -L <spec>`
+/// (avoiding OpenSSH's mux-slave silent `-L` ignore), rolls back any already-bound forwards if a
+/// subsequent forward fails, and cancels all forwards via `ssh -O cancel -L <spec>` on `Drop`.
+pub struct LocalForwardGuard<R: ForwardControlRunner = SshForwardControlRunner> {
+    runner: R,
+    active: Vec<LoopbackForward>,
+}
+
+impl LocalForwardGuard<SshForwardControlRunner> {
+    /// Attaches `forwards` to a live `ControlMaster` at `spec.path` (zero extra SSH auths).
+    ///
+    /// # Errors
+    /// Returns an error if any forward fails to bind (cancelling any previously bound forwards).
+    pub fn attach(
+        spec: &ControlSocketSpec,
+        ssh_config_file: Option<&str>,
+        destination: &str,
+        forwards: &[LoopbackForward],
+    ) -> Result<Self, String> {
+        let runner = SshForwardControlRunner {
+            socket_path: spec.path.clone(),
+            destination: destination.to_owned(),
+            ssh_config_file: ssh_config_file.map(str::to_owned),
+        };
+        Self::attach_with(runner, forwards)
+    }
+}
+
+impl<R: ForwardControlRunner> LocalForwardGuard<R> {
+    /// Attaches `forwards` through `runner` with atomic rollback on partial failure.
+    ///
+    /// # Errors
+    /// Returns an error if any forward fails; all previously opened forwards are cancelled before
+    /// returning.
+    pub fn attach_with(runner: R, forwards: &[LoopbackForward]) -> Result<Self, String> {
+        let mut guard = Self {
+            runner,
+            active: Vec::with_capacity(forwards.len()),
+        };
+        for &fwd in forwards {
+            guard.runner.open_local_forward(&fwd)?;
+            guard.active.push(fwd);
+        }
+        Ok(guard)
+    }
+
+    #[must_use]
+    pub fn active_forwards(&self) -> &[LoopbackForward] {
+        &self.active
+    }
+}
+
+impl<R: ForwardControlRunner> Drop for LocalForwardGuard<R> {
+    fn drop(&mut self) {
+        for fwd in self.active.iter().rev() {
+            self.runner.cancel_local_forward(fwd);
+        }
+    }
 }
 
 /// Builds the OpenSSH command used by [`ClaspSession::start`] to provision the remote runtime dir
@@ -921,6 +1388,7 @@ pub struct ClaspSession {
     pub remote_token_file: String,
     pub stable_socket_link: String,
     pub stable_token_file: String,
+    pub allow_open: bool,
     control_socket: Option<ControlSocketSpec>,
     ephemeral_control: bool,
     destination: String,
@@ -928,20 +1396,19 @@ pub struct ClaspSession {
 }
 
 impl ClaspSession {
-    /// Starts a local Clasp Unix-socket broker and provisions an owner-only remote runtime dir,
+    /// Starts a local Clasp Unix-socket broker, provisions an owner-only remote runtime dir,
     /// `0600` token file (over stdin, never in `argv`), and atomic `clasp-current.*` locators
-    /// over a shared `ControlMaster` connection (single auth / Signet-ready, bounded deadline).
+    /// over a shared `ControlMaster` connection (single auth / Signet-ready, bounded deadline),
+    /// and binds the remote Unix-socket `-R` forward explicitly via `ssh -O forward`.
     ///
     /// # Errors
-    /// Returns an error if agent-forwarding validation, policy validation, clipboard backend,
-    /// local socket, or remote provisioning fails or times out.
+    /// Returns an error if agent-forwarding validation, policy validation, clipboard/opener
+    /// backend, local socket, remote provisioning, or `-R` forwarding fails or times out.
     #[allow(clippy::too_many_lines)]
     pub fn start(
         ssh: &SshConfig,
         destination: &str,
-        allow_get: bool,
-        max_gets: Option<u32>,
-        max_bytes: usize,
+        opts: ClaspSessionOptions,
     ) -> Result<Self, String> {
         validate_clasp_ssh_extra_args(&ssh.extra_args)?;
 
@@ -969,13 +1436,15 @@ impl ClaspSession {
         let local_sock = temp_dir.path().join("clasp.sock");
 
         let mut policy = BrokerPolicy::set_only(token);
-        policy.allow_get = allow_get;
-        policy.max_gets = if allow_get {
-            Some(max_gets.unwrap_or(1))
+        policy.allow_get = opts.allow_get;
+        policy.max_gets = if opts.allow_get {
+            Some(opts.max_gets.unwrap_or(1))
         } else {
             None
         };
-        policy.max_bytes = clamp_max_bytes(max_bytes);
+        policy.allow_open = opts.allow_open;
+        policy.max_opens = if opts.allow_open { opts.max_opens } else { 0 };
+        policy.max_bytes = clamp_max_bytes(opts.max_bytes);
         policy
             .validate()
             .map_err(|err| format!("invalid Clasp policy: {err}"))?;
@@ -983,11 +1452,11 @@ impl ClaspSession {
         let broker = start_background(local_sock, policy, backend)
             .map_err(|err| format!("failed to start Clasp broker: {err}"))?;
 
-        // Guarantee single-connection multiplexing for Clasp provisioning + interactive shell:
+        // Guarantee single-connection multiplexing for Clasp provisioning + interactive/exec shell:
         // reuse the profile's ControlMaster socket (or create an ephemeral 0700 one if disabled).
         let (control_spec, ephemeral_control) =
             if let Some(mut spec) = prepare_control_socket(ssh, destination)? {
-                // Keep master alive across the immediate handoff to `build_interactive_ssh_command`.
+                // Keep master alive across the immediate handoff to the main SSH command.
                 if spec.persist_secs < 30 {
                     spec.persist_secs = 30;
                 }
@@ -1054,15 +1523,41 @@ impl ClaspSession {
             return Err("remote Clasp provisioning returned invalid directory path".to_owned());
         }
 
+        let remote_socket = format!("{remote_dir}/clasp-{id_hex}.sock");
+        // Explicitly bind `-R` on the now-live ControlMaster via `-O forward` so OpenSSH never
+        // ignores `-R` on a multiplexed session client and always enforces `ExitOnForwardFailure`.
+        let mut fwd_cmd = build_remote_forward_ctl_command(
+            ssh.config_file.as_deref(),
+            &control_spec.path,
+            destination,
+            &remote_socket,
+            broker.socket_path(),
+        );
+        match run_bounded_check(&mut fwd_cmd, CONTROL_FORWARD_TIMEOUT)? {
+            ControlCheckStatus::Live => {}
+            ControlCheckStatus::Dead => {
+                return Err(
+                    "SSH failed to bind remote Clasp Unix socket forward (-O forward -R)"
+                        .to_owned(),
+                );
+            }
+            ControlCheckStatus::Timeout => {
+                return Err(
+                    "timed out binding remote Clasp Unix socket forward (-O forward -R)".to_owned(),
+                );
+            }
+        }
+
         ephemeral_guard.disarm();
 
         Ok(Self {
             _temp_dir: temp_dir,
             broker,
-            remote_socket: format!("{remote_dir}/clasp-{id_hex}.sock"),
+            remote_socket,
             remote_token_file: format!("{remote_dir}/clasp-{id_hex}.tok"),
             stable_socket_link: format!("{remote_dir}/clasp-current.sock"),
             stable_token_file: format!("{remote_dir}/clasp-current.tok"),
+            allow_open: opts.allow_open,
             control_socket: Some(control_spec),
             ephemeral_control,
             destination: destination.to_owned(),
@@ -1078,6 +1573,22 @@ impl ClaspSession {
     #[must_use]
     pub fn control_socket(&self) -> Option<&ControlSocketSpec> {
         self.control_socket.as_ref()
+    }
+
+    /// Produces a [`ClaspCommandSpec`] for building interactive or exec SSH commands on this
+    /// session's live `ControlMaster`.
+    #[must_use]
+    pub fn command_spec(&self) -> ClaspCommandSpec {
+        ClaspCommandSpec {
+            remote_socket: self.remote_socket.clone(),
+            remote_token_file: self.remote_token_file.clone(),
+            stable_socket_link: self.stable_socket_link.clone(),
+            stable_token_file: self.stable_token_file.clone(),
+            local_socket: self.local_socket_path(),
+            allow_open: self.allow_open,
+            control: self.control_socket.clone(),
+            forward_managed_on_master: true,
+        }
     }
 }
 
@@ -1147,18 +1658,42 @@ pub fn append_base_ssh_args(cmd: &mut Command, ssh: &SshConfig, interactive: boo
     }
 }
 
-/// Builds the remote shell entrypoint command executed over `ssh -t`.
+fn format_clasp_env_export(spec: &ClaspCommandSpec) -> String {
+    let q_stable_sock = shell_single_quote(&spec.stable_socket_link);
+    let q_stable_tok = shell_single_quote(&spec.stable_token_file);
+    if spec.allow_open {
+        let q_browser = shell_single_quote("clasp open");
+        format!(
+            "export CLASP_SOCKET={q_stable_sock} CLASP_TOKEN_FILE={q_stable_tok} BROWSER={q_browser};"
+        )
+    } else {
+        format!("export CLASP_SOCKET={q_stable_sock} CLASP_TOKEN_FILE={q_stable_tok};")
+    }
+}
+
+fn wrap_with_clasp_env(core_cmd: &str, spec: &ClaspCommandSpec) -> String {
+    let q_sock = shell_single_quote(&spec.remote_socket);
+    let q_tok = shell_single_quote(&spec.remote_token_file);
+    let env_export = format_clasp_env_export(spec);
+    format!(
+        "{env_export} \
+         cleanup() {{ rm -f {q_tok} {q_sock}; }}; \
+         trap cleanup EXIT INT TERM; \
+         rc=0; ({core_cmd}) || rc=$?; \
+         cleanup; exit \"$rc\""
+    )
+}
+
+/// Builds the remote shell entrypoint command executed over `ssh -t` using a [`ClaspCommandSpec`].
 ///
-/// When Clasp is active, runs the entrypoint as a child of a supervising shell (NOT `exec`)
-/// so per-connection socket/token cleanup reliably executes on normal exit/detach, while exposing
-/// stable locators (`CLASP_SOCKET` + `CLASP_TOKEN_FILE`) that survive reconnects in existing panes.
+/// Exports `BROWSER='clasp open'` if and only if Clasp is active AND `allow_open == true`.
 ///
 /// # Errors
 /// Returns an error if the session name fails strict validation.
-pub fn build_remote_entrypoint(
+pub fn build_remote_entrypoint_for_spec(
     profile: &ProfileConfig,
     session_override: Option<&str>,
-    clasp: Option<&ClaspSession>,
+    clasp: Option<&ClaspCommandSpec>,
 ) -> Result<String, String> {
     let session = session_override.unwrap_or(&profile.zellij.session);
     validate_session_name(session)?;
@@ -1179,20 +1714,67 @@ pub fn build_remote_entrypoint(
         )
     };
 
-    if let Some(c) = clasp {
-        let q_sock = shell_single_quote(&c.remote_socket);
-        let q_tok = shell_single_quote(&c.remote_token_file);
-        let q_stable_sock = shell_single_quote(&c.stable_socket_link);
-        let q_stable_tok = shell_single_quote(&c.stable_token_file);
-        Ok(format!(
-            "export CLASP_SOCKET={q_stable_sock} CLASP_TOKEN_FILE={q_stable_tok}; \
-             cleanup() {{ rm -f {q_tok} {q_sock}; }}; \
-             trap cleanup EXIT INT TERM; \
-             rc=0; ({core_cmd}) || rc=$?; \
-             cleanup; exit \"$rc\""
-        ))
+    if let Some(spec) = clasp {
+        Ok(wrap_with_clasp_env(&core_cmd, spec))
     } else {
         Ok(core_cmd)
+    }
+}
+
+/// Builds the remote shell entrypoint command executed over `ssh -t`.
+///
+/// When Clasp is active, runs the entrypoint as a child of a supervising shell (NOT `exec`)
+/// so per-connection socket/token cleanup reliably executes on normal exit/detach, while exposing
+/// stable locators (`CLASP_SOCKET` + `CLASP_TOKEN_FILE`) that survive reconnects in existing panes.
+///
+/// # Errors
+/// Returns an error if the session name fails strict validation.
+pub fn build_remote_entrypoint(
+    profile: &ProfileConfig,
+    session_override: Option<&str>,
+    clasp: Option<&ClaspSession>,
+) -> Result<String, String> {
+    let spec = clasp.map(ClaspSession::command_spec);
+    build_remote_entrypoint_for_spec(profile, session_override, spec.as_ref())
+}
+
+fn append_mux_and_forwards(
+    cmd: &mut Command,
+    control_spec: Option<&ControlSocketSpec>,
+    clasp: Option<&ClaspCommandSpec>,
+    local_forwards: &[LoopbackForward],
+    forward_attachment: ForwardAttachment,
+) {
+    let has_direct_local_forwards =
+        !local_forwards.is_empty() && forward_attachment == ForwardAttachment::Direct;
+    let has_clasp_control = clasp.and_then(|c| c.control.as_ref()).is_some();
+
+    // If attaching `-L` directly WITHOUT a shared Clasp ControlMaster, disable ControlMaster on
+    // this connection so an existing/new persistent master never silently ignores or leaks `-L`.
+    if has_direct_local_forwards && !has_clasp_control {
+        cmd.args(["-o", "ControlMaster=no", "-o", "ControlPath=none"]);
+    } else if let Some(spec) = control_spec {
+        append_control_master_args(cmd, spec);
+    }
+
+    if clasp.is_some() || !local_forwards.is_empty() {
+        cmd.args(["-o", "ExitOnForwardFailure=yes"]);
+    }
+    if let Some(c) = clasp
+        && !c.forward_managed_on_master
+    {
+        cmd.args([
+            "-o",
+            "StreamLocalBindUnlink=yes",
+            "-R",
+            &format!("{}:{}", c.remote_socket, c.local_socket.display()),
+        ]);
+    }
+    if has_direct_local_forwards {
+        cmd.args(["-o", "GatewayPorts=no"]);
+        for fwd in local_forwards {
+            cmd.args(["-L", &fwd.to_ssh_spec()]);
+        }
     }
 }
 
@@ -1200,7 +1782,9 @@ fn build_interactive_ssh_command_inner(
     profile: &ProfileConfig,
     resolved_host: &str,
     remote_cmd: &str,
-    clasp: Option<&ClaspForwardSpec<'_>>,
+    clasp: Option<&ClaspCommandSpec>,
+    local_forwards: &[LoopbackForward],
+    forward_attachment: ForwardAttachment,
 ) -> Result<(Command, String), String> {
     let destination = profile
         .ssh
@@ -1211,8 +1795,8 @@ fn build_interactive_ssh_command_inner(
         validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
     }
 
-    let control_spec = match clasp.and_then(|c| c.control) {
-        Some(spec) => Some(spec.clone()),
+    let control_spec = match clasp.and_then(|c| c.control.clone()) {
+        Some(spec) => Some(spec),
         None => resolve_control_socket(&profile.ssh, &destination)?,
     };
 
@@ -1222,22 +1806,40 @@ fn build_interactive_ssh_command_inner(
         // Block remote SSH agent forwarding (Signet/ssh-agent) while keeping local auth intact.
         cmd.args(["-a", "-o", "ForwardAgent=no"]);
     }
-    if let Some(spec) = &control_spec {
-        append_control_master_args(&mut cmd, spec);
-    }
+    append_mux_and_forwards(
+        &mut cmd,
+        control_spec.as_ref(),
+        clasp,
+        local_forwards,
+        forward_attachment,
+    );
     cmd.arg("-t");
-    if let Some(fwd) = clasp {
-        cmd.args([
-            "-o",
-            "StreamLocalBindUnlink=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-R",
-            &format!("{}:{}", fwd.remote, fwd.local.display()),
-        ]);
-    }
     cmd.arg("--").arg(&destination).arg(remote_cmd);
     Ok((cmd, destination))
+}
+
+/// Builds the full interactive OpenSSH `Command` with optional Clasp and loopback `-L` forwards.
+///
+/// # Errors
+/// Returns an error if destination, agent-forwarding check, control socket, or remote entrypoint
+/// fails validation.
+pub fn build_interactive_ssh_command_with_options(
+    profile: &ProfileConfig,
+    resolved_host: &str,
+    session_override: Option<&str>,
+    clasp: Option<&ClaspCommandSpec>,
+    local_forwards: &[LoopbackForward],
+    forward_attachment: ForwardAttachment,
+) -> Result<(Command, String), String> {
+    let remote_cmd = build_remote_entrypoint_for_spec(profile, session_override, clasp)?;
+    build_interactive_ssh_command_inner(
+        profile,
+        resolved_host,
+        &remote_cmd,
+        clasp,
+        local_forwards,
+        forward_attachment,
+    )
 }
 
 /// Builds the full interactive OpenSSH `Command` ready to execute.
@@ -1255,13 +1857,15 @@ pub fn build_interactive_ssh_command(
     session_override: Option<&str>,
     clasp: Option<&ClaspSession>,
 ) -> Result<(Command, String), String> {
-    let remote_cmd = build_remote_entrypoint(profile, session_override, clasp)?;
-    let fwd = clasp.map(|session| ClaspForwardSpec {
-        remote: &session.remote_socket,
-        local: session.local_socket_path(),
-        control: session.control_socket(),
-    });
-    build_interactive_ssh_command_inner(profile, resolved_host, &remote_cmd, fwd.as_ref())
+    let spec = clasp.map(ClaspSession::command_spec);
+    build_interactive_ssh_command_with_options(
+        profile,
+        resolved_host,
+        session_override,
+        spec.as_ref(),
+        &[],
+        ForwardAttachment::Direct,
+    )
 }
 
 /// Safely joins an arbitrary argv slice into a single POSIX-quoted remote shell command.
@@ -1274,6 +1878,65 @@ pub fn quote_remote_argv(argv: &[String]) -> Result<String, String> {
     }
     let quoted: Vec<String> = argv.iter().map(|arg| shell_single_quote(arg)).collect();
     Ok(quoted.join(" "))
+}
+
+/// Builds a non-interactive (or optional `-t` TTY) OpenSSH command to execute `argv` remotely,
+/// with optional Clasp bridge (`-a`, `ForwardAgent=no`, optional `BROWSER='clasp open'`) and
+/// loopback-only `-L` port forwarding.
+///
+/// # Errors
+/// Returns an error if destination cannot be determined, `argv` is empty, or `extra_args`
+/// enables SSH agent forwarding while Clasp is active.
+pub fn build_exec_ssh_command_with_options(
+    profile: &ProfileConfig,
+    resolved_host: Option<&str>,
+    allocate_tty: bool,
+    argv: &[String],
+    clasp: Option<&ClaspCommandSpec>,
+    local_forwards: &[LoopbackForward],
+    forward_attachment: ForwardAttachment,
+) -> Result<(Command, String, String), String> {
+    let destination = profile
+        .ssh
+        .destination(resolved_host)
+        .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
+    if clasp.is_some() {
+        validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
+    }
+
+    let quoted_argv = quote_remote_argv(argv)?;
+    let remote_cmd = if let Some(spec) = clasp {
+        let core = format!("{REMOTE_PATH_EXPORT} {quoted_argv}");
+        wrap_with_clasp_env(&core, spec)
+    } else {
+        format!("{REMOTE_PATH_EXPORT} {quoted_argv}")
+    };
+
+    let control_spec = match clasp.and_then(|c| c.control.clone()) {
+        Some(spec) => Some(spec),
+        None => resolve_control_socket(&profile.ssh, &destination)?,
+    };
+
+    let mut cmd = Command::new("ssh");
+    append_base_ssh_args(&mut cmd, &profile.ssh, allocate_tty);
+    if clasp.is_some() {
+        // Block remote SSH agent forwarding (Signet/ssh-agent) after `extra_args`.
+        cmd.args(["-a", "-o", "ForwardAgent=no"]);
+    }
+    append_mux_and_forwards(
+        &mut cmd,
+        control_spec.as_ref(),
+        clasp,
+        local_forwards,
+        forward_attachment,
+    );
+    if allocate_tty {
+        cmd.arg("-t");
+    } else {
+        cmd.arg("-T");
+    }
+    cmd.arg("--").arg(&destination).arg(&remote_cmd);
+    Ok((cmd, destination, remote_cmd))
 }
 
 /// Builds a non-interactive (or optional `-t` TTY) OpenSSH command to execute `argv` remotely.
@@ -1289,26 +1952,15 @@ pub fn build_exec_ssh_command(
     allocate_tty: bool,
     argv: &[String],
 ) -> Result<(Command, String, String), String> {
-    let destination = profile
-        .ssh
-        .destination(resolved_host)
-        .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
-    let quoted_argv = quote_remote_argv(argv)?;
-    let remote_cmd = format!("{REMOTE_PATH_EXPORT} {quoted_argv}");
-    let control_spec = resolve_control_socket(&profile.ssh, &destination)?;
-
-    let mut cmd = Command::new("ssh");
-    append_base_ssh_args(&mut cmd, &profile.ssh, allocate_tty);
-    if let Some(spec) = &control_spec {
-        append_control_master_args(&mut cmd, spec);
-    }
-    if allocate_tty {
-        cmd.arg("-t");
-    } else {
-        cmd.arg("-T");
-    }
-    cmd.arg("--").arg(&destination).arg(&remote_cmd);
-    Ok((cmd, destination, remote_cmd))
+    build_exec_ssh_command_with_options(
+        profile,
+        resolved_host,
+        allocate_tty,
+        argv,
+        None,
+        &[],
+        ForwardAttachment::Direct,
+    )
 }
 
 /// Builds an OpenSSH command that lists active remote Zellij sessions without ANSI formatting.
@@ -1343,11 +1995,15 @@ pub fn build_list_sessions_ssh_command(
 #[cfg(test)]
 mod tests {
     use super::{
-        ClaspForwardSpec, ControlCheckStatus, ControlSocketSpec, EvictOutcome,
+        ClaspCommandSpec, ControlCheckStatus, ControlSocketSpec, EvictOutcome, ForwardAttachment,
+        ForwardControlRunner, LocalForwardGuard, LoopbackForward, LoopbackHost,
         MAX_CONTROL_PATH_BYTES, REMOTE_PATH_EXPORT, build_clasp_provision_ssh_command,
-        build_exec_ssh_command, build_interactive_ssh_command, build_interactive_ssh_command_inner,
-        build_remote_entrypoint, compute_control_socket_name, ensure_secure_control_dir,
-        evict_if_stale_with, quote_remote_argv, resolve_control_socket_with_env, run_bounded_check,
+        build_exec_ssh_command, build_exec_ssh_command_with_options, build_interactive_ssh_command,
+        build_interactive_ssh_command_inner, build_interactive_ssh_command_with_options,
+        build_local_cancel_ctl_command, build_local_forward_ctl_command, build_remote_entrypoint,
+        build_remote_entrypoint_for_spec, build_remote_forward_ctl_command,
+        compute_control_socket_name, ensure_secure_control_dir, evict_if_stale_with,
+        quote_remote_argv, resolve_control_socket_with_env, run_bounded_check,
         run_bounded_stdin_stdout, safe_remove_stale_socket, safe_remove_stale_socket_inner, sha256,
         shell_single_quote, validate_clasp_ssh_extra_args,
     };
@@ -1358,6 +2014,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
@@ -1381,6 +2038,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn clasp_blocks_agent_forwarding_in_both_commands_and_rejects_extra_args_conflicts() {
         let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
         let (_, mut profile) = cfg.resolve_profile(None).unwrap();
@@ -1418,16 +2076,23 @@ mod tests {
         assert!(!prov_args.iter().any(|a| a.contains("IdentityAgent=none")));
 
         // 2. Interactive Clasp command has `-a`, `ForwardAgent=no`, and `ExitOnForwardFailure=yes`
-        let fwd = ClaspForwardSpec {
-            remote: "/home/example/.cache/skiff/clasp-test.sock",
-            local: PathBuf::from("/tmp/skiff-clasp/clasp.sock"),
-            control: Some(&control),
+        let fwd = ClaspCommandSpec {
+            remote_socket: "/home/example/.cache/skiff/clasp-test.sock".to_owned(),
+            remote_token_file: "/home/example/.cache/skiff/clasp-test.tok".to_owned(),
+            stable_socket_link: "/home/example/.cache/skiff/clasp-current.sock".to_owned(),
+            stable_token_file: "/home/example/.cache/skiff/clasp-current.tok".to_owned(),
+            local_socket: PathBuf::from("/tmp/skiff-clasp/clasp.sock"),
+            allow_open: false,
+            control: Some(control.clone()),
+            forward_managed_on_master: false,
         };
         let (inter, _) = build_interactive_ssh_command_inner(
             &profile,
             "192.0.2.10",
             "zellij attach -c 'work'",
             Some(&fwd),
+            &[],
+            ForwardAttachment::Direct,
         )
         .expect("build interactive clasp cmd");
         let inter_args: Vec<String> = inter
@@ -1468,8 +2133,15 @@ mod tests {
                     .is_err()
             );
             assert!(
-                build_interactive_ssh_command_inner(&profile, "192.0.2.10", "true", Some(&fwd))
-                    .is_err()
+                build_interactive_ssh_command_inner(
+                    &profile,
+                    "192.0.2.10",
+                    "true",
+                    Some(&fwd),
+                    &[],
+                    ForwardAttachment::Direct,
+                )
+                .is_err()
             );
         }
 
@@ -1815,5 +2487,307 @@ mod tests {
         let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
         let (_, profile) = cfg.resolve_profile(None).unwrap();
         assert!(build_remote_entrypoint(&profile, Some("bad;rm -rf /"), None).is_err());
+    }
+
+    #[test]
+    fn loopback_forward_parser_accepts_loopback_forms_and_rejects_non_loopback() {
+        // 1. Short form `<port>`
+        let f1 = LoopbackForward::parse("53682").expect("short port");
+        assert_eq!(f1.to_ssh_spec(), "127.0.0.1:53682:127.0.0.1:53682");
+
+        // 2. Two-part `<local>:<remote>`
+        let f2 = LoopbackForward::parse("18080:8080").expect("two-part");
+        assert_eq!(f2.to_ssh_spec(), "127.0.0.1:18080:127.0.0.1:8080");
+
+        // 3. Three-part `<local>:<loopback_host>:<remote>`
+        let f3 = LoopbackForward::parse("53682:localhost:53682").expect("three-part");
+        assert_eq!(f3.to_ssh_spec(), "127.0.0.1:53682:localhost:53682");
+
+        // 4. Full four-part including IPv6 loopback `[::1]`
+        let f4 = LoopbackForward::parse("[::1]:53682:[::1]:53682").expect("ipv6 full");
+        assert_eq!(f4.bind_host, LoopbackHost::Ipv6);
+        assert_eq!(f4.remote_host, LoopbackHost::Ipv6);
+        assert_eq!(f4.to_ssh_spec(), "[::1]:53682:[::1]:53682");
+
+        let f5 = LoopbackForward::parse("localhost:8080:127.0.0.1:9090").expect("mixed loopback");
+        assert_eq!(f5.to_ssh_spec(), "localhost:8080:127.0.0.1:9090");
+
+        // 5. Reject wildcards, LAN/DNS hosts, Unix sockets, port 0, leading zeros, leading `-`
+        for bad in [
+            "",
+            "0",
+            "0:8080",
+            "8080:0",
+            "08080",
+            "65536",
+            "-8080",
+            "0.0.0.0:8080:127.0.0.1:8080",
+            "*:8080:127.0.0.1:8080",
+            ":8080:127.0.0.1:8080",
+            "[::]:8080:127.0.0.1:8080",
+            ":::8080:127.0.0.1:8080",
+            "::1:8080:127.0.0.1:8080",
+            "192.0.2.10:8080:127.0.0.1:8080",
+            "127.0.0.1:8080:192.0.2.10:8080",
+            "127.0.0.1:8080:example.com:8080",
+            "127.0.0.1:8080:localhost.evil.com:8080",
+            "8080:192.0.2.10:8080",
+            "/tmp/local.sock:/tmp/remote.sock",
+            "127.0.0.1:8080:/tmp/remote.sock",
+            "127.0.0.1:8080:127.0.0.1:8080\n",
+            "127.0.0.1:8080:127.0.0.1: 8080",
+            "[::1]foo:8080:127.0.0.1:8080",
+            "[::1:8080:127.0.0.1:8080",
+        ] {
+            assert!(
+                LoopbackForward::parse(bad).is_err(),
+                "expected invalid local forward to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn exec_with_clasp_allow_open_and_local_forward_enforces_security_invariants() {
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, mut profile) = cfg.resolve_profile(None).unwrap();
+        profile.ssh.extra_args = vec!["-J".to_owned(), "bastion.home.arpa".to_owned()];
+
+        let fwd = LoopbackForward::parse("53682").unwrap();
+        let clasp_open = ClaspCommandSpec::dry_run_preview(true);
+        let argv = vec!["codex".to_owned(), "login".to_owned()];
+
+        let (cmd, dest, remote) = build_exec_ssh_command_with_options(
+            &profile,
+            Some("192.0.2.10"),
+            true,
+            &argv,
+            Some(&clasp_open),
+            &[fwd],
+            ForwardAttachment::Direct,
+        )
+        .expect("build exec clasp open + -L");
+        assert_eq!(dest, "workstation");
+        assert!(
+            remote.contains("BROWSER='clasp open'"),
+            "BROWSER must be exported when Clasp + allow_open=true: {remote}"
+        );
+        assert!(remote.contains("CLASP_SOCKET="));
+        assert!(remote.contains("CLASP_TOKEN_FILE="));
+        assert!(remote.contains("'codex' 'login'"));
+
+        let ssh_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos_extra = ssh_args
+            .iter()
+            .position(|a| a == "bastion.home.arpa")
+            .unwrap();
+        assert!(ssh_args.iter().position(|a| a == "-a").unwrap() > pos_extra);
+        assert!(
+            ssh_args
+                .iter()
+                .position(|a| a == "ForwardAgent=no")
+                .unwrap()
+                > pos_extra
+        );
+        assert!(ssh_args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
+        assert!(ssh_args.iter().any(|a| a == "GatewayPorts=no"));
+        assert!(
+            ssh_args
+                .windows(2)
+                .any(|w| w[0] == "-L" && w[1] == "127.0.0.1:53682:127.0.0.1:53682"),
+            "expected canonical loopback -L in args: {ssh_args:?}"
+        );
+        // Without a shared Clasp ControlMaster, direct `-L` disables ControlMaster to avoid mux trap
+        assert!(ssh_args.iter().any(|a| a == "ControlMaster=no"));
+        assert!(ssh_args.iter().any(|a| a == "ControlPath=none"));
+
+        // When allow_open=false, BROWSER MUST NOT be exported
+        let clasp_no_open = ClaspCommandSpec::dry_run_preview(false);
+        let (_, _, remote_no_open) = build_exec_ssh_command_with_options(
+            &profile,
+            Some("192.0.2.10"),
+            false,
+            &argv,
+            Some(&clasp_no_open),
+            &[],
+            ForwardAttachment::Direct,
+        )
+        .expect("build exec clasp no-open");
+        assert!(
+            !remote_no_open.contains("BROWSER="),
+            "BROWSER must NOT be set when allow_open=false: {remote_no_open}"
+        );
+
+        // Same invariant on interactive connect entrypoint
+        let inter_open =
+            build_remote_entrypoint_for_spec(&profile, None, Some(&clasp_open)).unwrap();
+        assert!(inter_open.contains("BROWSER='clasp open'"));
+        let inter_no_open =
+            build_remote_entrypoint_for_spec(&profile, None, Some(&clasp_no_open)).unwrap();
+        assert!(!inter_no_open.contains("BROWSER="));
+
+        // When managed on a live ControlMaster, reuse ControlMaster and omit duplicate `-L`/`-R`
+        let live_ctrl = ControlSocketSpec {
+            dir: PathBuf::from("/tmp/skf-1000"),
+            path: PathBuf::from("/tmp/skf-1000/s-0123456789abcdef.sock"),
+            persist_secs: 600,
+        };
+        let mut live_clasp = ClaspCommandSpec::dry_run_preview(true);
+        live_clasp.control = Some(live_ctrl.clone());
+        live_clasp.forward_managed_on_master = true;
+        let (mux_cmd, _) = build_interactive_ssh_command_with_options(
+            &profile,
+            "192.0.2.10",
+            None,
+            Some(&live_clasp),
+            &[fwd],
+            ForwardAttachment::ManagedOnLiveMaster,
+        )
+        .expect("build managed live master cmd");
+        let mux_args: Vec<String> = mux_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(mux_args.iter().any(|a| a == "ControlMaster=auto"));
+        assert!(mux_args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
+        assert!(!mux_args.iter().any(|a| a == "-L"));
+        assert!(!mux_args.iter().any(|a| a == "-R"));
+
+        // Conflicting `-A` in extra_args is rejected in `skiff exec --clasp`
+        profile.ssh.extra_args = vec!["-A".to_owned()];
+        assert!(
+            build_exec_ssh_command_with_options(
+                &profile,
+                Some("192.0.2.10"),
+                false,
+                &argv,
+                Some(&clasp_open),
+                &[fwd],
+                ForwardAttachment::Direct,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn local_forward_guard_cancels_on_drop_and_rolls_back_partial_failure() {
+        struct MockRunner {
+            fail_on_port: Option<u16>,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ForwardControlRunner for MockRunner {
+            fn open_local_forward(&self, forward: &LoopbackForward) -> Result<(), String> {
+                if self.fail_on_port == Some(forward.local_port) {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("fail:{}", forward.local_port));
+                    return Err(format!("port {} in use", forward.local_port));
+                }
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("open:{}", forward.local_port));
+                Ok(())
+            }
+
+            fn cancel_local_forward(&self, forward: &LoopbackForward) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("cancel:{}", forward.local_port));
+            }
+        }
+
+        let f1 = LoopbackForward::parse("53682").unwrap();
+        let f2 = LoopbackForward::parse("8080").unwrap();
+
+        // 1. Happy path: opens f1, f2 -> Drop cancels f2, f1
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let guard = LocalForwardGuard::attach_with(
+                MockRunner {
+                    fail_on_port: None,
+                    events: Arc::clone(&events),
+                },
+                &[f1, f2],
+            )
+            .expect("attach ok");
+            assert_eq!(guard.active_forwards(), &[f1, f2]);
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["open:53682", "open:8080", "cancel:8080", "cancel:53682"]
+        );
+
+        // 2. Partial failure: f1 opens, f2 fails -> f1 is rolled back automatically
+        let rollback_events = Arc::new(Mutex::new(Vec::new()));
+        let res = LocalForwardGuard::attach_with(
+            MockRunner {
+                fail_on_port: Some(8080),
+                events: Arc::clone(&rollback_events),
+            },
+            &[f1, f2],
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            *rollback_events.lock().unwrap(),
+            vec!["open:53682", "fail:8080", "cancel:53682"]
+        );
+    }
+
+    #[test]
+    fn forward_ctl_commands_enforce_exit_on_forward_failure_and_gateway_ports_no() {
+        let f1 = LoopbackForward::parse("53682").unwrap();
+        let ctl_sock = PathBuf::from("/tmp/skf-1000/s-0123456789abcdef.sock");
+        let fwd_cmd = build_local_forward_ctl_command(None, &ctl_sock, "workstation", &f1);
+        let fwd_args: Vec<String> = fwd_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(fwd_args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
+        assert!(fwd_args.iter().any(|a| a == "GatewayPorts=no"));
+        assert!(fwd_args.windows(2).any(|w| w == ["-O", "forward"]));
+        assert!(
+            fwd_args
+                .windows(2)
+                .any(|w| w == ["-L", "127.0.0.1:53682:127.0.0.1:53682"])
+        );
+
+        let cancel_cmd = build_local_cancel_ctl_command(None, &ctl_sock, "workstation", &f1);
+        let cancel_args: Vec<String> = cancel_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(cancel_args.windows(2).any(|w| w == ["-O", "cancel"]));
+        assert!(
+            cancel_args
+                .windows(2)
+                .any(|w| w == ["-L", "127.0.0.1:53682:127.0.0.1:53682"])
+        );
+
+        let rem_cmd = build_remote_forward_ctl_command(
+            None,
+            &ctl_sock,
+            "workstation",
+            "/home/example/.cache/skiff/clasp-1.sock",
+            PathBuf::from("/tmp/clasp.sock").as_path(),
+        );
+        let rem_args: Vec<String> = rem_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(rem_args.iter().any(|a| a == "ExitOnForwardFailure=yes"));
+        assert!(rem_args.iter().any(|a| a == "StreamLocalBindUnlink=yes"));
+        assert!(rem_args.windows(2).any(|w| w == ["-O", "forward"]));
+        assert!(rem_args.windows(2).any(|w| w
+            == [
+                "-R",
+                "/home/example/.cache/skiff/clasp-1.sock:/tmp/clasp.sock"
+            ]));
     }
 }

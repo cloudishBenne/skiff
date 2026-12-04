@@ -327,6 +327,12 @@ pub struct ClaspConfig {
     /// Positive finite read budget required whenever `allow_get = true`.
     #[serde(default)]
     pub max_gets: Option<u32>,
+    /// Explicit opt-in for bounded remote `clasp open` URL dispatches (default: `false`).
+    #[serde(default)]
+    pub allow_open: bool,
+    /// Positive finite URL-open budget required whenever `allow_open = true` (default: `0`).
+    #[serde(default)]
+    pub max_opens: u32,
     #[serde(default = "default_clasp_max_bytes")]
     pub max_bytes: usize,
 }
@@ -337,6 +343,8 @@ impl Default for ClaspConfig {
             enabled: false,
             allow_get: false,
             max_gets: None,
+            allow_open: false,
+            max_opens: 0,
             max_bytes: default_clasp_max_bytes(),
         }
     }
@@ -670,6 +678,11 @@ impl ProfileConfig {
                 "profile {name}: clasp.allow_get = true requires a positive finite clasp.max_gets"
             ));
         }
+        if self.clasp.allow_open && self.clasp.max_opens == 0 {
+            return Err(format!(
+                "profile {name}: clasp.allow_open = true requires a positive finite clasp.max_opens (>= 1)"
+            ));
+        }
         validate_session_name(&self.zellij.session)?;
         if self.timeouts.probe_ms == 0 || self.timeouts.ssh_seconds == 0 {
             return Err(format!(
@@ -721,9 +734,11 @@ control_persist_secs = 600
 session = "work"
 
 [profiles.workstation.clasp]
-# Explicit SSH Unix-socket clipboard bridge (set-only by default; allow_get requires positive max_gets).
+# Explicit SSH Unix-socket clipboard/URL bridge (set-only by default; allow_get / allow_open require positive budgets).
 enabled = false
 allow_get = false
+allow_open = false
+max_opens = 0
 max_bytes = 1048576
 
 [profiles.workstation.timeouts]
@@ -826,5 +841,35 @@ alias = "workstation"
         assert_eq!(profile.ssh.control_dir, None);
         assert_eq!(profile.ssh.server_alive_interval, 15);
         assert_eq!(profile.ssh.server_alive_count_max, 3);
+        assert!(!profile.clasp.allow_open);
+        assert_eq!(profile.clasp.max_opens, 0);
+    }
+
+    #[test]
+    fn clasp_allow_open_requires_positive_max_opens() {
+        let bad = r#"
+schema_version = 1
+[ssh]
+alias = "workstation"
+[clasp]
+enabled = true
+allow_open = true
+"#;
+        let cfg = SkiffConfig::parse_str(bad).unwrap();
+        assert!(cfg.resolve_profile(None).is_err());
+
+        let good = r#"
+schema_version = 1
+[ssh]
+alias = "workstation"
+[clasp]
+enabled = true
+allow_open = true
+max_opens = 3
+"#;
+        let ok_cfg = SkiffConfig::parse_str(good).unwrap();
+        let (_, profile) = ok_cfg.resolve_profile(None).expect("valid allow_open");
+        assert!(profile.clasp.allow_open);
+        assert_eq!(profile.clasp.max_opens, 3);
     }
 }

@@ -13,8 +13,8 @@ clipboard bridging (`clasp`).
     with automatic transport-loss reconvergence (`exit 255`).
   - `skiff wake [PROFILE]` — pure-Rust multi-broadcast Wake-on-LAN with dual-boot multi-host
     probing.
-  - `skiff exec [PROFILE] [--wake] [-t] -- <CMD...>` — safely execute single remote commands over
-    SSH with POSIX per-arg quoting and exact exit-code passthrough.
+  - `skiff exec [PROFILE] [--wake] [-t] [--clasp --allow-clasp-open] [-L <SPEC>] [--wake-lock] -- <CMD...>` — safely execute single remote commands over
+    SSH with POSIX per-arg quoting, optional Clasp bridge + `BROWSER='clasp open'`, loopback-only `-L` OAuth callback tunnels, optional `termux-wake-lock`, and exact exit-code passthrough.
   - `skiff clip [--local | --ssh] [-t|--tty] [--target PROFILE] [SCRIPT]` — unified local + remote
     Bash runner with live output streaming, collision-proof CommonMark tilde fences, interactive
     `-t`/`--tty` mode (real TTY for `sudo`/Signet prompts without copying live terminal I/O),
@@ -34,8 +34,15 @@ clipboard bridging (`clasp`).
     `-R` (never exposes a LAN TCP port).
   - Constant-time 32-byte CSPRNG session token authentication (atomically created `0600`, never
     passed in `argv`), authenticated before payload allocation, with bounded concurrent handlers.
-  - Default **set-only** broker (`allow_get = false`); enabling reads (`--allow-get`) requires a
-    positive finite `--max-gets` budget (default `1`).
+  - Default **set-only** broker (`allow_get = false`, `allow_open = false`); enabling reads
+    (`--allow-get`) or remote browser dispatch (`--allow-open`) requires a positive finite budget
+    (`--max-gets` default `1`, `--max-opens` default `3`).
+  - **`clasp open <URL>`:** strictly allowlists `https://` and loopback `http://127.0.0.1:<port>` /
+    `localhost:<port>` / `[::1]:<port>` (rejecting `file://`, `javascript:`, `intent:`, userinfo,
+    control/bidi characters, and non-loopback HTTP), launches `termux-open-url` / `xdg-open` /
+    macOS `open` directly via `argv` (never a shell), and redacts `?query` / `#fragment` secrets
+    from all logs and `--json` output. When `skiff connect`/`exec` runs with `--clasp --allow-clasp-open`,
+    `BROWSER='clasp open'` is exported remotely alongside loopback-only `-L` port forwarding.
   - **`clasp copy` (Zellij `copy_command "clasp copy"`):** seamlessly routes copies to an active
     Clasp broker (`$HOME/.cache/skiff/clasp-current.sock` / `$XDG_RUNTIME_DIR/skiff/...`) when
     connected remotely, and falls back to the local OS clipboard (`wl-copy` / `xclip` /

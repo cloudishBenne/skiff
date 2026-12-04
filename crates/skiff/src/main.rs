@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clasp::backend::{BackendKind, detect_backend, detect_backend_name};
+use clasp::protocol::DEFAULT_MAX_OPENS;
 use serde::Serialize;
 use skiff::clip::{
     ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, acquire_source, run_clip, status_to_exit_code,
@@ -12,10 +13,13 @@ use skiff::config::{
 use skiff::converge::{ConvergeOptions, converge};
 use skiff::probe::{NetworkProber, SystemProber};
 use skiff::ssh::{
-    ClaspSession, build_exec_ssh_command, build_interactive_ssh_command,
-    build_list_sessions_ssh_command, prepare_control_socket, validate_clasp_ssh_extra_args,
+    ClaspCommandSpec, ClaspSession, ClaspSessionOptions, ControlSocketState, ForwardAttachment,
+    LocalForwardGuard, LoopbackForward, build_exec_ssh_command_with_options,
+    build_interactive_ssh_command_with_options, build_list_sessions_ssh_command,
+    prepare_control_socket, prepare_control_socket_state, validate_clasp_ssh_extra_args,
 };
 use skiff::style::{Renderer, parse_cli_styled};
+use skiff::wakelock::WakeLockGuard;
 use skiff::wol::UdpWolSender;
 use std::env;
 use std::fs::{self, Permissions};
@@ -86,6 +90,7 @@ enum Commands {
     Wake(WakeArgs),
     /// Run one remote command over SSH
     #[command(
+        override_usage = "skiff exec [OPTS] [PROFILE] -- <CMD>...",
         long_about = "Execute a single remote command over SSH (`skiff exec [PROFILE] -- <CMD...>`)."
     )]
     Exec(ExecArgs),
@@ -133,25 +138,67 @@ struct ProfileArg {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Args, Debug, Default)]
 struct ConnectArgs {
-    /// Profile name from config.toml (defaults to `default_profile`).
+    /// Profile name from config.toml
+    #[arg(long_help = "Profile name from config.toml (defaults to `default_profile`).")]
     profile: Option<String>,
-    /// Override remote Zellij session name.
-    #[arg(short, long)]
+    /// Override remote Zellij session
+    #[arg(short, long, long_help = "Override remote Zellij session name.")]
     session: Option<String>,
-    /// Enable per-connection Clasp SSH Unix-socket clipboard bridge (set-only by default).
-    #[arg(long)]
+    /// Enable Clasp clipboard/URL bridge
+    #[arg(
+        long,
+        long_help = "Enable per-connection Clasp SSH Unix-socket bridge (set-only by default; disables remote SSH agent forwarding)."
+    )]
     clasp: bool,
-    /// Explicitly allow bounded remote `clasp get` reads (defaults to `--clasp-max-gets 1`).
-    #[arg(long)]
+    /// Allow bounded remote `clasp get`
+    #[arg(
+        long,
+        long_help = "Explicitly allow bounded remote `clasp get` reads (defaults to `--clasp-max-gets 1`)."
+    )]
     allow_clasp_get: bool,
-    /// Finite remote `clasp get` budget when `--allow-clasp-get` is active (must be >= 1).
-    #[arg(long)]
+    /// Max remote `clasp get` count (>= 1)
+    #[arg(
+        long,
+        long_help = "Finite remote `clasp get` budget when `--allow-clasp-get` is active (must be >= 1)."
+    )]
     clasp_max_gets: Option<u32>,
-    /// Converge prerequisites and print the resolved SSH command without connecting.
-    #[arg(long)]
+    /// Allow bounded remote `clasp open`
+    #[arg(
+        long,
+        long_help = "Explicitly allow bounded remote `clasp open` URL dispatches and export `BROWSER='clasp open'` remotely (requires `--clasp` or `clasp.enabled = true`)."
+    )]
+    allow_clasp_open: bool,
+    /// Max remote `clasp open` count (>= 1)
+    #[arg(
+        long,
+        long_help = "Finite remote `clasp open` budget (defaults to 3 when `--allow-clasp-open` is active; must be >= 1)."
+    )]
+    clasp_max_opens: Option<u32>,
+    /// Loopback-only local port forward
+    #[arg(
+        short = 'L',
+        long = "local-forward",
+        value_name = "SPEC",
+        long_help = "Loopback-only SSH local port forward (`<port>`, `<local>:<remote>`, or `<bind_host>:<local>:<remote_host>:<remote>` using strictly `127.0.0.1`, `localhost`, or `[::1]`). Repeatable."
+    )]
+    local_forward: Vec<String>,
+    /// Hold Termux wake lock while running
+    #[arg(
+        long,
+        long_help = "Acquire `termux-wake-lock` before SSH and release via `termux-wake-unlock` on exit (graceful no-op on desktop Linux)."
+    )]
+    wake_lock: bool,
+    /// Print SSH command without connecting
+    #[arg(
+        long,
+        long_help = "Converge prerequisites and print the resolved SSH command without connecting."
+    )]
     dry_run: bool,
-    /// Disable automatic transport-loss reconvergence on SSH exit 255.
-    #[arg(long)]
+    /// Disable reconnect on SSH exit 255
+    #[arg(
+        long,
+        long_help = "Disable automatic transport-loss reconvergence on SSH exit 255."
+    )]
     no_reconnect: bool,
 }
 
@@ -261,21 +308,70 @@ struct InitArgs {
     force: bool,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Args, Debug)]
 struct ExecArgs {
-    /// Profile name from config.toml (defaults to `default_profile`).
+    /// Profile name from config.toml
+    #[arg(long_help = "Profile name from config.toml (defaults to `default_profile`).")]
     profile: Option<String>,
-    /// Wake and converge target host before executing the remote command.
-    #[arg(long)]
+    /// Wake & converge target before exec
+    #[arg(
+        long,
+        long_help = "Wake and converge target host before executing the remote command."
+    )]
     wake: bool,
-    /// Allocate an interactive remote pseudo-TTY (`ssh -t`).
-    #[arg(short, long)]
+    /// Allocate interactive remote TTY
+    #[arg(
+        short,
+        long,
+        long_help = "Allocate an interactive remote pseudo-TTY (`ssh -t`)."
+    )]
     tty: bool,
-    /// Print the resolved SSH command without executing it.
-    #[arg(long)]
+    /// Enable Clasp clipboard/URL bridge
+    #[arg(
+        long,
+        long_help = "Enable per-run Clasp SSH Unix-socket bridge (disables remote SSH agent forwarding)."
+    )]
+    clasp: bool,
+    /// Allow bounded remote `clasp open`
+    #[arg(
+        long,
+        long_help = "Explicitly allow bounded remote `clasp open` URL dispatches and export `BROWSER='clasp open'` (requires `--clasp`)."
+    )]
+    allow_clasp_open: bool,
+    /// Max remote `clasp open` count (>= 1)
+    #[arg(
+        long,
+        long_help = "Finite remote `clasp open` budget (defaults to 3 when `--allow-clasp-open` is active; must be >= 1)."
+    )]
+    clasp_max_opens: Option<u32>,
+    /// Loopback-only local port forward
+    #[arg(
+        short = 'L',
+        long = "local-forward",
+        value_name = "SPEC",
+        long_help = "Loopback-only SSH local port forward (`<port>`, `<local>:<remote>`, or `<bind_host>:<local>:<remote_host>:<remote>` using strictly `127.0.0.1`, `localhost`, or `[::1]`). Repeatable."
+    )]
+    local_forward: Vec<String>,
+    /// Hold Termux wake lock while running
+    #[arg(
+        long,
+        long_help = "Acquire `termux-wake-lock` before SSH and release via `termux-wake-unlock` on exit (graceful no-op on desktop Linux)."
+    )]
+    wake_lock: bool,
+    /// Print SSH command without running
+    #[arg(
+        long,
+        long_help = "Print the resolved SSH command without executing it."
+    )]
     dry_run: bool,
-    /// Remote command and arguments (passed after `--`).
-    #[arg(required = true, last = true)]
+    /// Remote command & args (after `--`)
+    #[arg(
+        required = true,
+        last = true,
+        value_name = "CMD",
+        long_help = "Remote command and arguments (passed after `--`)."
+    )]
     command: Vec<String>,
 }
 
@@ -321,6 +417,7 @@ struct ProfileSummary {
     zellij_session: String,
     clasp_enabled: bool,
     clasp_allow_get: bool,
+    clasp_allow_open: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<StatusReport>,
 }
@@ -639,6 +736,58 @@ fn cmd_wake(
     Ok(0)
 }
 
+fn parse_local_forwards(raw: &[String]) -> Result<Vec<LoopbackForward>, String> {
+    raw.iter().map(|s| LoopbackForward::parse(s)).collect()
+}
+
+fn resolve_clasp_open_policy(
+    use_clasp: bool,
+    cli_allow_open: bool,
+    cli_max_opens: Option<u32>,
+    cfg_allow_open: bool,
+    cfg_max_opens: u32,
+    require_clasp_hint: &str,
+) -> Result<(bool, u32), String> {
+    if cli_allow_open && !use_clasp {
+        return Err(format!("--allow-clasp-open requires {require_clasp_hint}"));
+    }
+    if cli_max_opens.is_some() && !use_clasp {
+        return Err(format!("--clasp-max-opens requires {require_clasp_hint}"));
+    }
+    let allow_open = use_clasp && (cli_allow_open || cfg_allow_open);
+    if cli_max_opens.is_some() && !allow_open {
+        return Err(
+            "--clasp-max-opens requires --allow-clasp-open (or clasp.allow_open = true)".to_owned(),
+        );
+    }
+    if !allow_open {
+        return Ok((false, 0));
+    }
+    let default_budget = if cfg_max_opens > 0 {
+        cfg_max_opens
+    } else {
+        DEFAULT_MAX_OPENS
+    };
+    let budget = cli_max_opens.unwrap_or(default_budget);
+    if budget == 0 {
+        return Err("--clasp-max-opens must be >= 1 when --allow-clasp-open is set".to_owned());
+    }
+    Ok((true, budget))
+}
+
+fn maybe_acquire_wake_lock(enabled: bool, r: &Renderer, json: bool) -> Option<WakeLockGuard> {
+    if !enabled {
+        return None;
+    }
+    let (guard, note) = WakeLockGuard::acquire_termux();
+    if let Some(msg) = note
+        && !json
+    {
+        r.emit_stderr_line(&r.info_line(&msg));
+    }
+    Some(guard)
+}
+
 #[allow(clippy::too_many_lines)]
 fn cmd_connect(
     config: Option<&Path>,
@@ -648,11 +797,12 @@ fn cmd_connect(
     verbose: bool,
 ) -> Result<i32, String> {
     let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
+    let local_forwards = parse_local_forwards(&args.local_forward)?;
     let use_clasp = args.clasp || profile.clasp.enabled;
     if use_clasp {
         validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
     }
-    let allow_get = args.allow_clasp_get || profile.clasp.allow_get;
+    let allow_get = use_clasp && (args.allow_clasp_get || profile.clasp.allow_get);
     let max_gets = if allow_get {
         let budget = args.clasp_max_gets.or(profile.clasp.max_gets).unwrap_or(1);
         if budget == 0 {
@@ -661,6 +811,20 @@ fn cmd_connect(
         Some(budget)
     } else {
         None
+    };
+    let (allow_open, max_opens) = resolve_clasp_open_policy(
+        use_clasp,
+        args.allow_clasp_open,
+        args.clasp_max_opens,
+        profile.clasp.allow_open,
+        profile.clasp.max_opens,
+        "--clasp (or clasp.enabled = true in profile)",
+    )?;
+
+    let _wake_lock = if args.dry_run {
+        None
+    } else {
+        maybe_acquire_wake_lock(args.wake_lock, r, json)
     };
 
     let mut attempt: u32 = 0;
@@ -705,12 +869,19 @@ fn cmd_connect(
         };
 
         if args.dry_run {
-            let (cmd, dest) = build_interactive_ssh_command(
+            let clasp_preview = use_clasp.then(|| ClaspCommandSpec::dry_run_preview(allow_open));
+            let (cmd, dest) = build_interactive_ssh_command_with_options(
                 &profile,
                 &outcome.resolved_host,
                 args.session.as_deref(),
-                None,
+                clasp_preview.as_ref(),
+                &local_forwards,
+                ForwardAttachment::Direct,
             )?;
+            let forward_specs: Vec<String> = local_forwards
+                .iter()
+                .map(LoopbackForward::to_ssh_spec)
+                .collect();
             if json {
                 println!(
                     "{}",
@@ -721,6 +892,10 @@ fn cmd_connect(
                         "clasp_enabled": use_clasp,
                         "clasp_allow_get": allow_get,
                         "clasp_max_gets": max_gets,
+                        "clasp_allow_open": allow_open,
+                        "clasp_max_opens": max_opens,
+                        "local_forwards": forward_specs,
+                        "wake_lock": args.wake_lock,
                         "command": format!("{cmd:?}"),
                     })
                 );
@@ -744,30 +919,76 @@ fn cmd_connect(
                 eprintln!(
                     "{}",
                     r.info_line(&format!(
-                        "starting Clasp bridge (allow_get={allow_get}, max_gets={max_gets:?})"
+                        "starting Clasp bridge (allow_get={allow_get}, max_gets={max_gets:?}, allow_open={allow_open}, max_opens={max_opens})"
                     ))
                 );
             }
             Some(ClaspSession::start(
                 &profile.ssh,
                 &dest,
-                allow_get,
-                max_gets,
-                profile.clasp.max_bytes,
+                ClaspSessionOptions {
+                    allow_get,
+                    max_gets,
+                    allow_open,
+                    max_opens,
+                    max_bytes: profile.clasp.max_bytes,
+                },
             )?)
         } else {
             None
         };
 
-        let (mut cmd, dest) = build_interactive_ssh_command(
+        let clasp_spec = clasp_session.as_ref().map(ClaspSession::command_spec);
+        let dest_for_ctrl = profile
+            .ssh
+            .destination(Some(&outcome.resolved_host))
+            .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
+
+        // Attach loopback `-L` cleanly:
+        // - If Clasp is active, attach onto Clasp's live ControlMaster via `-O forward` (1 Signet touch!).
+        // - Else if a live ControlMaster already exists, attach onto it via `-O forward` (0 Signet touches!).
+        // - Else use a direct dedicated tunnel (`ControlMaster=no`, `ControlPath=none`, 1 Signet touch!).
+        let (forward_guard, forward_attachment) = if local_forwards.is_empty() {
+            if clasp_session.is_none() {
+                let _ = prepare_control_socket(&profile.ssh, &dest_for_ctrl)?;
+            }
+            (None, ForwardAttachment::Direct)
+        } else if let Some(ctrl) = clasp_session
+            .as_ref()
+            .and_then(ClaspSession::control_socket)
+        {
+            let guard = LocalForwardGuard::attach(
+                ctrl,
+                profile.ssh.config_file.as_deref(),
+                &dest_for_ctrl,
+                &local_forwards,
+            )?;
+            (Some(guard), ForwardAttachment::ManagedOnLiveMaster)
+        } else {
+            match prepare_control_socket_state(&profile.ssh, &dest_for_ctrl)? {
+                ControlSocketState::Live(ctrl) => {
+                    let guard = LocalForwardGuard::attach(
+                        &ctrl,
+                        profile.ssh.config_file.as_deref(),
+                        &dest_for_ctrl,
+                        &local_forwards,
+                    )?;
+                    (Some(guard), ForwardAttachment::ManagedOnLiveMaster)
+                }
+                ControlSocketState::Fresh(_) | ControlSocketState::Disabled => {
+                    (None, ForwardAttachment::Direct)
+                }
+            }
+        };
+
+        let (mut cmd, dest) = build_interactive_ssh_command_with_options(
             &profile,
             &outcome.resolved_host,
             args.session.as_deref(),
-            clasp_session.as_ref(),
+            clasp_spec.as_ref(),
+            &local_forwards,
+            forward_attachment,
         )?;
-        if clasp_session.is_none() {
-            let _ = prepare_control_socket(&profile.ssh, &dest)?;
-        }
 
         if !json {
             r.emit_stderr_line(&r.ok_line(&format!(
@@ -780,6 +1001,7 @@ fn cmd_connect(
         let status = cmd
             .status()
             .map_err(|err| format!("failed to launch ssh: {err}"))?;
+        drop(forward_guard);
         drop(clasp_session);
 
         let (code, _) = status_to_exit_code(status);
@@ -969,13 +1191,29 @@ fn cmd_clip(
     Ok(result.exit_code)
 }
 
+#[allow(clippy::too_many_lines)]
 fn cmd_exec(
     config: Option<&Path>,
     args: &ExecArgs,
     r: &Renderer,
     json: bool,
+    verbose: bool,
 ) -> Result<i32, String> {
     let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
+    let local_forwards = parse_local_forwards(&args.local_forward)?;
+    let use_clasp = args.clasp;
+    if use_clasp {
+        validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
+    }
+    let (allow_open, max_opens) = resolve_clasp_open_policy(
+        use_clasp,
+        args.allow_clasp_open,
+        args.clasp_max_opens,
+        profile.clasp.allow_open,
+        profile.clasp.max_opens,
+        "--clasp",
+    )?;
+
     let resolved_host = if args.wake {
         let outcome = converge(
             &name,
@@ -997,10 +1235,21 @@ fn cmd_exec(
         None
     };
 
-    let (mut cmd, dest, remote_cmd) =
-        build_exec_ssh_command(&profile, resolved_host.as_deref(), args.tty, &args.command)?;
-
     if args.dry_run {
+        let clasp_preview = use_clasp.then(|| ClaspCommandSpec::dry_run_preview(allow_open));
+        let (cmd, dest, remote_cmd) = build_exec_ssh_command_with_options(
+            &profile,
+            resolved_host.as_deref(),
+            args.tty,
+            &args.command,
+            clasp_preview.as_ref(),
+            &local_forwards,
+            ForwardAttachment::Direct,
+        )?;
+        let forward_specs: Vec<String> = local_forwards
+            .iter()
+            .map(LoopbackForward::to_ssh_spec)
+            .collect();
         if json {
             println!(
                 "{}",
@@ -1009,6 +1258,11 @@ fn cmd_exec(
                     "profile": name,
                     "destination": dest,
                     "tty": args.tty,
+                    "clasp_enabled": use_clasp,
+                    "clasp_allow_open": allow_open,
+                    "clasp_max_opens": max_opens,
+                    "local_forwards": forward_specs,
+                    "wake_lock": args.wake_lock,
                     "remote_command": remote_cmd,
                     "command": format!("{cmd:?}"),
                 })
@@ -1019,15 +1273,93 @@ fn cmd_exec(
                 String::new(),
                 r.ok_line(&format!("destination: {dest}")),
                 r.info_line(&format!("remote: {remote_cmd}")),
+                r.info_line(&format!("command: {cmd:?}")),
             ]);
         }
         return Ok(0);
     }
 
-    let _ = prepare_control_socket(&profile.ssh, &dest)?;
+    let _wake_lock = maybe_acquire_wake_lock(args.wake_lock, r, json);
+
+    let dest_for_ctrl = profile
+        .ssh
+        .destination(resolved_host.as_deref())
+        .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
+
+    let clasp_session = if use_clasp {
+        if !json && verbose {
+            eprintln!(
+                "{}",
+                r.info_line(&format!(
+                    "starting Clasp bridge (allow_open={allow_open}, max_opens={max_opens})"
+                ))
+            );
+        }
+        Some(ClaspSession::start(
+            &profile.ssh,
+            &dest_for_ctrl,
+            ClaspSessionOptions {
+                allow_get: false,
+                max_gets: None,
+                allow_open,
+                max_opens,
+                max_bytes: profile.clasp.max_bytes,
+            },
+        )?)
+    } else {
+        None
+    };
+
+    let clasp_spec = clasp_session.as_ref().map(ClaspSession::command_spec);
+
+    let (forward_guard, forward_attachment) = if local_forwards.is_empty() {
+        if clasp_session.is_none() {
+            let _ = prepare_control_socket(&profile.ssh, &dest_for_ctrl)?;
+        }
+        (None, ForwardAttachment::Direct)
+    } else if let Some(ctrl) = clasp_session
+        .as_ref()
+        .and_then(ClaspSession::control_socket)
+    {
+        let guard = LocalForwardGuard::attach(
+            ctrl,
+            profile.ssh.config_file.as_deref(),
+            &dest_for_ctrl,
+            &local_forwards,
+        )?;
+        (Some(guard), ForwardAttachment::ManagedOnLiveMaster)
+    } else {
+        match prepare_control_socket_state(&profile.ssh, &dest_for_ctrl)? {
+            ControlSocketState::Live(ctrl) => {
+                let guard = LocalForwardGuard::attach(
+                    &ctrl,
+                    profile.ssh.config_file.as_deref(),
+                    &dest_for_ctrl,
+                    &local_forwards,
+                )?;
+                (Some(guard), ForwardAttachment::ManagedOnLiveMaster)
+            }
+            ControlSocketState::Fresh(_) | ControlSocketState::Disabled => {
+                (None, ForwardAttachment::Direct)
+            }
+        }
+    };
+
+    let (mut cmd, _, _) = build_exec_ssh_command_with_options(
+        &profile,
+        resolved_host.as_deref(),
+        args.tty,
+        &args.command,
+        clasp_spec.as_ref(),
+        &local_forwards,
+        forward_attachment,
+    )?;
+
     let status = cmd
         .status()
         .map_err(|err| format!("failed to launch ssh: {err}"))?;
+    drop(forward_guard);
+    drop(clasp_session);
     let (code, _) = status_to_exit_code(status);
     Ok(code)
 }
@@ -1080,6 +1412,7 @@ fn cmd_profiles(
                 zellij_session: profile.zellij.session,
                 clasp_enabled: profile.clasp.enabled,
                 clasp_allow_get: profile.clasp.allow_get,
+                clasp_allow_open: profile.clasp.allow_open,
                 status,
             }
         })
@@ -1299,7 +1632,13 @@ fn main() -> ExitCode {
             cli.verbose,
         ),
         Commands::Wake(sub) => cmd_wake(cli.config.as_deref(), &sub, &renderer, cli.json),
-        Commands::Exec(sub) => cmd_exec(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Exec(sub) => cmd_exec(
+            cli.config.as_deref(),
+            &sub,
+            &renderer,
+            cli.json,
+            cli.verbose,
+        ),
         Commands::Clip(sub) => cmd_clip(cli.config.as_deref(), &sub, &renderer, cli.json),
         Commands::Status(sub) => cmd_status(cli.config.as_deref(), &sub, &renderer, cli.json),
         Commands::Doctor(sub) => cmd_doctor(cli.config.as_deref(), &sub, &renderer, cli.json),
@@ -1358,6 +1697,8 @@ mod tests {
         for argv in [
             vec!["skiff", "-h"],
             vec!["skiff", "--help"],
+            vec!["skiff", "connect", "-h"],
+            vec!["skiff", "exec", "-h"],
             vec!["skiff", "clip", "-h"],
         ] {
             let wrapped_err = style_clap_command(Cli::command(), &Palette::default(), false)
@@ -1497,5 +1838,69 @@ mod tests {
             }
             other => panic!("expected Exec command, got {other:?}"),
         }
+
+        let oauth_cli = Cli::parse_from([
+            "skiff",
+            "exec",
+            "--clasp",
+            "--allow-clasp-open",
+            "--clasp-max-opens",
+            "2",
+            "-L",
+            "53682",
+            "-L",
+            "[::1]:8080:[::1]:8080",
+            "--wake-lock",
+            "workstation",
+            "--",
+            "codex",
+            "login",
+        ]);
+        match oauth_cli.command {
+            Some(Commands::Exec(exec)) => {
+                assert_eq!(exec.profile.as_deref(), Some("workstation"));
+                assert!(exec.clasp);
+                assert!(exec.allow_clasp_open);
+                assert_eq!(exec.clasp_max_opens, Some(2));
+                assert_eq!(exec.local_forward, vec!["53682", "[::1]:8080:[::1]:8080"]);
+                assert!(exec.wake_lock);
+                assert_eq!(exec.command, vec!["codex", "login"]);
+            }
+            other => panic!("expected Exec command, got {other:?}"),
+        }
+
+        // Verify `skiff clip` remains strictly isolated (no -L / no --allow-clasp-open)
+        assert!(Cli::try_parse_from(["skiff", "clip", "-L", "53682", "echo hi"]).is_err());
+        assert!(Cli::try_parse_from(["skiff", "clip", "--allow-clasp-open", "echo hi"]).is_err());
+    }
+
+    #[test]
+    fn resolve_clasp_open_policy_fails_closed() {
+        use super::resolve_clasp_open_policy;
+
+        assert!(
+            resolve_clasp_open_policy(false, true, None, false, 0, "--clasp").is_err(),
+            "--allow-clasp-open without --clasp must fail"
+        );
+        assert!(
+            resolve_clasp_open_policy(true, false, Some(2), false, 0, "--clasp").is_err(),
+            "--clasp-max-opens without --allow-clasp-open must fail"
+        );
+        assert!(
+            resolve_clasp_open_policy(true, true, Some(0), false, 0, "--clasp").is_err(),
+            "--clasp-max-opens 0 must fail"
+        );
+        assert_eq!(
+            resolve_clasp_open_policy(true, true, None, false, 0, "--clasp").unwrap(),
+            (true, 3)
+        );
+        assert_eq!(
+            resolve_clasp_open_policy(true, true, Some(5), false, 0, "--clasp").unwrap(),
+            (true, 5)
+        );
+        assert_eq!(
+            resolve_clasp_open_policy(true, false, None, false, 0, "--clasp").unwrap(),
+            (false, 0)
+        );
     }
 }

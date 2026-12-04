@@ -48,7 +48,7 @@ _skiff_completions() {
     case "$sub" in
         connect)
             if [[ $cur == -* ]]; then
-                COMPREPLY=( $(compgen -W "-s --session --clasp --allow-clasp-get --clasp-max-gets --dry-run --no-reconnect --json --no-color --verbose" -- "$cur") )
+                COMPREPLY=( $(compgen -W "-s --session --clasp --allow-clasp-get --clasp-max-gets --allow-clasp-open --clasp-max-opens -L --local-forward --wake-lock --dry-run --no-reconnect --json --no-color --verbose" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -W "$(_skiff_profiles)" -- "$cur") )
             fi
@@ -62,7 +62,7 @@ _skiff_completions() {
             ;;
         exec)
             if [[ $cur == -* ]]; then
-                COMPREPLY=( $(compgen -W "--wake -t --tty --dry-run --json --no-color --verbose" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--wake -t --tty --clasp --allow-clasp-open --clasp-max-opens -L --local-forward --wake-lock --dry-run --json --no-color --verbose" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -W "$(_skiff_profiles)" -- "$cur") )
             fi
@@ -125,6 +125,10 @@ complete -c skiff -n "__fish_seen_subcommand_from connect" -s s -l session -r -d
 complete -c skiff -n "__fish_seen_subcommand_from connect" -l clasp -d "Enable Clasp SSH clipboard bridge"
 complete -c skiff -n "__fish_seen_subcommand_from connect" -l allow-clasp-get -d "Allow bounded remote clasp get"
 complete -c skiff -n "__fish_seen_subcommand_from connect" -l clasp-max-gets -r -d "Finite clasp get budget"
+complete -c skiff -n "__fish_seen_subcommand_from connect" -l allow-clasp-open -d "Allow bounded remote clasp open URLs"
+complete -c skiff -n "__fish_seen_subcommand_from connect" -l clasp-max-opens -r -d "Finite clasp open budget"
+complete -c skiff -n "__fish_seen_subcommand_from connect" -s L -l local-forward -r -d "Loopback-only local port forward"
+complete -c skiff -n "__fish_seen_subcommand_from connect" -l wake-lock -d "Hold termux-wake-lock during session"
 complete -c skiff -n "__fish_seen_subcommand_from connect" -l dry-run -d "Print resolved SSH command without connecting"
 complete -c skiff -n "__fish_seen_subcommand_from connect" -l no-reconnect -d "Disable automatic reconvergence"
 
@@ -133,6 +137,11 @@ complete -c skiff -n "__fish_seen_subcommand_from wake" -l timeout -r -d "Overri
 
 complete -c skiff -n "__fish_seen_subcommand_from exec" -l wake -d "Wake and converge target before executing"
 complete -c skiff -n "__fish_seen_subcommand_from exec" -s t -l tty -d "Allocate interactive remote TTY"
+complete -c skiff -n "__fish_seen_subcommand_from exec" -l clasp -d "Enable Clasp clipboard/URL bridge"
+complete -c skiff -n "__fish_seen_subcommand_from exec" -l allow-clasp-open -d "Allow bounded remote clasp open URLs"
+complete -c skiff -n "__fish_seen_subcommand_from exec" -l clasp-max-opens -r -d "Finite clasp open budget"
+complete -c skiff -n "__fish_seen_subcommand_from exec" -s L -l local-forward -r -d "Loopback-only local port forward"
+complete -c skiff -n "__fish_seen_subcommand_from exec" -l wake-lock -d "Hold termux-wake-lock during exec"
 complete -c skiff -n "__fish_seen_subcommand_from exec" -l dry-run -d "Print resolved SSH command without executing"
 
 complete -c skiff -n "__fish_seen_subcommand_from clip" -l local -d "Run locally (runclip)"
@@ -190,13 +199,13 @@ _skiff() {
         args)
             case "$words[1]" in
                 connect)
-                    _arguments '1:profile:_skiff_profiles' '(-s --session)'{-s,--session}'[Override Zellij session]:name:' '--clasp[Enable Clasp bridge]' '--allow-clasp-get[Allow bounded clasp get]' '--clasp-max-gets[Finite get budget]:count:' '--dry-run[Print command only]' '--no-reconnect[Disable reconnect]'
+                    _arguments '1:profile:_skiff_profiles' '(-s --session)'{-s,--session}'[Override Zellij session]:name:' '--clasp[Enable Clasp bridge]' '--allow-clasp-get[Allow bounded clasp get]' '--clasp-max-gets[Finite get budget]:count:' '--allow-clasp-open[Allow bounded clasp open]' '--clasp-max-opens[Finite open budget]:count:' '*'{-L,--local-forward}'[Loopback-only local port forward]:spec:' '--wake-lock[Hold termux-wake-lock]' '--dry-run[Print command only]' '--no-reconnect[Disable reconnect]'
                     ;;
                 wake)
                     _arguments '1:profile:_skiff_profiles' '--no-wait[Do not wait]' '--timeout[Wait timeout seconds]:seconds:'
                     ;;
                 exec)
-                    _arguments '--wake[Wake before exec]' '(-t --tty)'{-t,--tty}'[Allocate TTY]' '--dry-run[Print command only]' '1:profile:_skiff_profiles'
+                    _arguments '--wake[Wake before exec]' '(-t --tty)'{-t,--tty}'[Allocate TTY]' '--clasp[Enable Clasp bridge]' '--allow-clasp-open[Allow bounded clasp open]' '--clasp-max-opens[Finite open budget]:count:' '*'{-L,--local-forward}'[Loopback-only local port forward]:spec:' '--wake-lock[Hold termux-wake-lock]' '--dry-run[Print command only]' '1:profile:_skiff_profiles'
                     ;;
                 clip)
                     _arguments '--local[Run locally]' '--ssh[Run over SSH]' '(-t --tty)'{-t,--tty}'[Interactive TTY mode]' '--target[Target profile]:profile:_skiff_profiles' '--wake[Wake before run]' '(-f --file)'{-f,--file}'[Script file]:file:_files' '--no-source[Omit source]' '--sanitize-urls[Defang URLs]' '--no-redact[Disable secret redaction]' '--no-clipboard[Skip clipboard]' '--print-transcript[Print transcript]'
