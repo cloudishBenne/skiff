@@ -40,8 +40,9 @@ pub fn redact_secrets(text: &str) -> (String, usize) {
         if matches!(bytes[i], b'A' | b'a')
             && is_left_boundary(bytes, i)
             && let Some((prefix_end, token_end)) = match_bearer_header(text, i)
+            && let Some(prefix) = text.get(i..prefix_end)
         {
-            out.push_str(&text[i..prefix_end]);
+            out.push_str(prefix);
             out.push_str("[REDACTED:bearer]");
             count += 1;
             i = token_end;
@@ -52,8 +53,9 @@ pub fn redact_secrets(text: &str) -> (String, usize) {
         if bytes[i] == b'A'
             && is_left_boundary(bytes, i)
             && let Some((val_start, val_end, label)) = match_aws_env_assignment(text, i)
+            && let Some(prefix) = text.get(i..val_start)
         {
-            out.push_str(&text[i..val_start]);
+            out.push_str(prefix);
             out.push_str("[REDACTED:");
             out.push_str(label);
             out.push(']');
@@ -74,8 +76,9 @@ pub fn redact_secrets(text: &str) -> (String, usize) {
             continue;
         }
 
-        // Advance cleanly by one UTF-8 scalar value.
-        if let Some(ch) = text[i..].chars().next() {
+        // Advance cleanly by one UTF-8 scalar value. Every matcher returns an end index just past
+        // an ASCII byte, so `i` stays on a char boundary; `get` keeps that invariant panic-free.
+        if let Some(ch) = text.get(i..).and_then(|tail| tail.chars().next()) {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -84,6 +87,16 @@ pub fn redact_secrets(text: &str) -> (String, usize) {
     }
 
     (out, count)
+}
+
+/// Byte-level, case-insensitive ASCII prefix test at `idx`.
+///
+/// Works on raw bytes so it never slices a `&str` inside a multi-byte UTF-8 scalar value
+/// (issue #73): a non-ASCII byte simply fails the comparison against the ASCII pattern.
+fn starts_with_ignore_ascii_case(bytes: &[u8], idx: usize, pattern: &[u8]) -> bool {
+    idx.checked_add(pattern.len())
+        .and_then(|end| bytes.get(idx..end))
+        .is_some_and(|window| window.eq_ignore_ascii_case(pattern))
 }
 
 fn is_left_boundary(bytes: &[u8], idx: usize) -> bool {
@@ -131,7 +144,10 @@ fn match_pem_header(text: &str, start: usize, prefix: &str) -> Option<usize> {
 fn match_private_key_block(text: &str, start: usize) -> Option<usize> {
     let begin_end = match_pem_header(text, start, PEM_BEGIN_PREFIX)?;
     let mut search = begin_end;
-    while let Some(rel) = text[search..].find(PEM_END_PREFIX) {
+    while let Some(rel) = text
+        .get(search..)
+        .and_then(|tail| tail.find(PEM_END_PREFIX))
+    {
         let candidate = search + rel;
         if let Some(end_marker_end) = match_pem_header(text, candidate, PEM_END_PREFIX) {
             return Some(end_marker_end);
@@ -145,19 +161,20 @@ fn match_private_key_block(text: &str, start: usize) -> Option<usize> {
 /// Matches `Authorization:\s*Bearer\s+\S{12,}` (case-insensitive header/scheme).
 /// Returns `(token_start, token_end)` so the caller retains the header prefix.
 fn match_bearer_header(text: &str, start: usize) -> Option<(usize, usize)> {
-    let rest = text.get(start..)?;
-    if rest.len() < 14 || !rest[..14].eq_ignore_ascii_case("authorization:") {
+    const HEADER: &[u8] = b"authorization:";
+    const SCHEME: &[u8] = b"bearer";
+    let bytes = text.as_bytes();
+    if !starts_with_ignore_ascii_case(bytes, start, HEADER) {
         return None;
     }
-    let bytes = text.as_bytes();
-    let mut idx = start + 14;
+    let mut idx = start + HEADER.len();
     while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
         idx += 1;
     }
-    if text.len().saturating_sub(idx) < 6 || !text[idx..idx + 6].eq_ignore_ascii_case("bearer") {
+    if !starts_with_ignore_ascii_case(bytes, idx, SCHEME) {
         return None;
     }
-    idx += 6;
+    idx += SCHEME.len();
     let ws_start = idx;
     while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
         idx += 1;
@@ -698,6 +715,110 @@ umlaut ÄÖÜäöüß ✓ → ! ✗ · ▎\n";
             let (out, n) = redact_secrets(&sample);
             assert_eq!(n, 1, "failed on {pfx}");
             assert_eq!(out, "slack=[REDACTED:slack-token]");
+        }
+    }
+    /// Multi-byte symbols from the shared CLI style palette plus German umlauts (issue #73).
+    const UTF8_SYMBOLS: [&str; 10] = ["·", "✓", "→", "✗", "▎", "ä", "ö", "ü", "ß", "Ä"];
+
+    #[test]
+    fn issue_73_header_probe_never_splits_multibyte_scalar() {
+        // Exact #73 shape: an `A`/`a` at a word boundary followed by 13 ASCII bytes and a
+        // two-byte U+00B7, so byte 14 lands inside the middle dot.
+        let panicking = "Authorizatio\u{00b7}x · done";
+        assert_eq!(&panicking.as_bytes()[12..14], "\u{00b7}".as_bytes());
+        let (out, n) = redact_secrets(panicking);
+        assert_eq!((out.as_str(), n), (panicking, 0));
+
+        for sym in UTF8_SYMBOLS {
+            for len in 0..=14 {
+                let ascii: String = "authorization:".chars().take(len).collect();
+                for head in ["A", "a"] {
+                    let tail: String = ascii.chars().skip(1).collect();
+                    let sample = format!("{sym}{head}{tail}{sym}{sym} bearer{sym}");
+                    let (out, n) = redact_secrets(&sample);
+                    assert_eq!(n, 0, "unexpected redaction in {sample:?}");
+                    assert_eq!(out, sample);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scheme_probe_never_splits_multibyte_scalar() {
+        for sym in UTF8_SYMBOLS {
+            for cut in 0..=6 {
+                let scheme: String = "Bearer".chars().take(cut).collect();
+                let sample = format!("Authorization: {scheme}{sym}tail {sym}");
+                let (out, n) = redact_secrets(&sample);
+                assert_eq!(n, 0, "unexpected redaction in {sample:?}");
+                assert_eq!(out, sample);
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_secrets_adjacent_to_multibyte_symbols() {
+        let token = ["ghp_", "AbCdEf0123456789GhIjKlMn"].concat();
+        let bearer_value = ["secretToken", "Value123456789"].concat();
+        let aws_secret = ["wJalrXUtnFEMI/K7MDEN", "G/bPxRfiCYEXAMPLEKEY"].concat();
+        for sym in UTF8_SYMBOLS {
+            let prefixed = format!("{sym}{token}{sym} ok");
+            let (out, n) = redact_secrets(&prefixed);
+            assert_eq!(n, 1, "{prefixed:?}");
+            assert_eq!(out, format!("{sym}[REDACTED:github-token]{sym} ok"));
+
+            let bearer = format!("{sym} Authorization: Bearer {bearer_value}{sym}");
+            let (out, n) = redact_secrets(&bearer);
+            assert_eq!(n, 1, "{bearer:?}");
+            assert_eq!(
+                out,
+                format!("{sym} Authorization: Bearer [REDACTED:bearer]{sym}")
+            );
+
+            let aws = format!("{sym} AWS_SECRET_ACCESS_KEY={aws_secret}{sym}");
+            let (out, n) = redact_secrets(&aws);
+            assert_eq!(n, 1, "{aws:?}");
+            assert_eq!(
+                out,
+                format!("{sym} AWS_SECRET_ACCESS_KEY=[REDACTED:aws-secret]{sym}")
+            );
+
+            let pem = format!(
+                "{sym}{}{sym}",
+                synthetic_pem("OPENSSH ", &format!("b3Bl{sym}bnNz"), true)
+            );
+            let (out, n) = redact_secrets(&pem);
+            assert_eq!(n, 1, "{pem:?}");
+            assert_eq!(out, format!("{sym}[REDACTED:private-key]{sym}"));
+        }
+    }
+
+    #[test]
+    fn multibyte_symbols_inside_token_runs_end_the_match_cleanly() {
+        for sym in UTF8_SYMBOLS {
+            // A symbol inside a too-short candidate must neither panic nor redact.
+            let short = format!("ghp_0123456789{sym}abcdefghij glpat-abc{sym}def");
+            let (out, n) = redact_secrets(&short);
+            assert_eq!((out.as_str(), n), (short.as_str(), 0));
+
+            // A symbol right after a full-length run terminates the token at a char boundary.
+            let long = format!("sk-ant-api03-abcdEFGH0123456789_xyz{sym}rest");
+            let (out, n) = redact_secrets(&long);
+            assert_eq!(n, 1, "{long:?}");
+            assert_eq!(out, format!("[REDACTED:api-key]{sym}rest"));
+        }
+    }
+
+    #[test]
+    fn every_byte_offset_of_styled_output_is_panic_free() {
+        // Typical styled skiff/sshclip transcript; exercising every suffix starts the scan
+        // at every scalar boundary next to multi-byte symbols.
+        let styled = "▎ skiff · Status\n  ✓ Authorization ok · ÄÖÜäöüß\n  → \
+                      AWS_SESSION_TOKEN·x\n  ✗ Authorization:·Bearer·x\n  ! a·b ✓";
+        for (offset, _) in styled.char_indices() {
+            let (out, n) = redact_secrets(&styled[offset..]);
+            assert_eq!(n, 0);
+            assert_eq!(out, &styled[offset..]);
         }
     }
 }
