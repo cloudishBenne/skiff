@@ -722,10 +722,10 @@ umlaut ÄÖÜäöüß ✓ → ! ✗ · ▎\n";
 
     #[test]
     fn issue_73_header_probe_never_splits_multibyte_scalar() {
-        // Exact #73 shape: an `A`/`a` at a word boundary followed by 13 ASCII bytes and a
-        // two-byte U+00B7, so byte 14 lands inside the middle dot.
-        let panicking = "Authorizatio\u{00b7}x · done";
-        assert_eq!(&panicking.as_bytes()[12..14], "\u{00b7}".as_bytes());
+        // Exact #73 shape: 13 ASCII bytes starting with `A` at a word boundary, then a
+        // two-byte U+00B7 at bytes 13..15, so the old fixed 14-byte probe ended inside it.
+        let panicking = "Authorization\u{00b7} ok \u{2713}";
+        assert_eq!(&panicking.as_bytes()[13..15], "\u{00b7}".as_bytes());
         let (out, n) = redact_secrets(panicking);
         assert_eq!((out.as_str(), n), (panicking, 0));
 
