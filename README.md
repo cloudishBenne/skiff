@@ -1,55 +1,77 @@
-# Skiff
+# Skiff v1.1
 
-Skiff is a Rust workspace for resilient remote-shell access across changing network paths.
+Skiff is a Rust workspace unifying resilient remote-shell orchestration (`skiff`), pure-Rust
+Wake-on-LAN (`skiff wake`), safe remote command execution (`skiff exec`), local/SSH clipboard Bash
+execution (`skiff clip`, replacing `runclip` and `sshclip`), and explicit bounded Android/remote
+clipboard bridging (`clasp`).
 
-> **Status:** bootstrap only. The architecture and implementation are tracked in the native issue
-> hierarchy under [roadmap issue #1](https://github.com/cloudishBenne/skiff/issues/1).
+## Highlights
 
-The intended default experience is a single `skiff` command that converges from an unknown network
-state to a persistent Zellij session without losing remote work when the client changes networks.
-The same repository also owns Clasp, an explicit Android/remote clipboard bridge, a small Zellij
-plugin for deliberate paste, and a pinned patch set for the `lla` file lister.
+- **Single daily-driver Rust CLI (`skiff`):**
+  - `skiff` / `skiff connect [PROFILE]` — prerequisite-driven convergence:
+    `home path -> concurrent host/SSH probes -> UDP WoL (only if offline) -> distinct host wait -> distinct SSH wait -> native russh (fail-closed known_hosts + in-process connection reuse + Clasp forwarding) -> persistent Zellij session`
+    with automatic transport-loss reconvergence (`exit 255`).
+  - `skiff wake [PROFILE]` — pure-Rust multi-broadcast Wake-on-LAN with dual-boot multi-host
+    probing.
+  - `skiff exec [PROFILE] [--wake] [-t] [--clasp --allow-clasp-open] [-L <SPEC>] [--wake-lock] -- <CMD...>` — safely execute single remote commands over
+    SSH with POSIX per-arg quoting, optional Clasp bridge + `BROWSER='clasp open'`, loopback-only `-L` OAuth callback tunnels, optional `termux-wake-lock`, and exact exit-code passthrough.
+  - `skiff clip [--local | --ssh] [-t|--tty] [--target PROFILE] [SCRIPT]` — unified local + remote
+    Bash runner with live output streaming, collision-proof CommonMark tilde fences, interactive
+    `-t`/`--tty` mode (real TTY for `sudo`/Signet prompts without copying live terminal I/O),
+    automatic secret redaction (`--no-redact` opt-out), `--no-source`, `--sanitize-urls`, local &
+    remote nesting guards, and exact aggregate capture bounds (replaces both `runclip` and
+    `sshclip`; `runclip --ssh` and `sshclip --local` override cleanly).
+  - `skiff profiles [--probe]` (`ls`), `skiff sessions [PROFILE]`, `skiff status [PROFILE]`,
+    `skiff doctor [PROFILE]` — structured human output (`CLI_STYLE.md` +
+    `~/.config/cloudishbenne/cli-style.toml`) and strict `--json` machine output.
+  - `skiff init` — generates a clean `0600` `~/.config/skiff/config.toml` from synthetic defaults.
+  - `skiff completions <bash|fish|zsh>` — zero-dependency shell completions with dynamic profile
+    lookup.
+  - **Multi-call symlinks:** symlinks named `runclip`, `sshclip`, or `skiff-wake` pointing to
+    `skiff` dispatch directly into the matching subcommand.
+- **Explicit Clipboard Bridge (`clasp`):**
+  - Mode-`0600` local Unix-domain socket inside an owner-only `0700` directory forwarded over SSH
+    `-R` (never exposes a LAN TCP port).
+  - Constant-time 32-byte CSPRNG session token authentication (atomically created `0600`, never
+    passed in `argv`), authenticated before payload allocation, with bounded concurrent handlers.
+  - Default **set-only** broker (`allow_get = false`, `allow_open = false`); enabling reads
+    (`--allow-get`) or remote browser dispatch (`--allow-open`) requires a positive finite budget
+    (`--max-gets` default `1`, `--max-opens` default `3`).
+  - **`clasp open <URL>`:** strictly allowlists `https://` and loopback `http://127.0.0.1:<port>` /
+    `localhost:<port>` / `[::1]:<port>` (rejecting `file://`, `javascript:`, `intent:`, userinfo,
+    control/bidi characters, and non-loopback HTTP), launches `termux-open-url` / `xdg-open` /
+    macOS `open` directly via `argv` (never a shell), and never echoes URL hosts, paths, queries,
+    or fragments to stderr/logs/`--json` (emitting scheme-only status). When `skiff connect`/`exec`
+    runs with `--clasp --allow-clasp-open`, `BROWSER='clasp open'` is exported remotely alongside
+    loopback-only `-L` port forwarding.
+  - **`clasp copy` (Zellij `copy_command "clasp copy"`):** seamlessly routes copies to an active
+    Clasp broker (`$HOME/.cache/skiff/clasp-current.sock` / `$XDG_RUNTIME_DIR/skiff/...`) when
+    connected remotely, and falls back to pure-Rust Wayland/X11 clipboard access or the permitted
+    `termux-clipboard-set` helper when sitting at the host locally. On X11/Wayland the same binary
+    keeps serving the selection as a detached owner until another application copies, so content
+    survives the short-lived `clasp copy` / `skiff clip` process.
+  - Hard 4 MiB ceiling, zero clipboard logging, plus `--osc52`.
 
-## Design constraints
+## Public-repository safety
 
-- Real topology, device identifiers, credentials, keys, tunnel names, and user-specific paths never
-  belong in this public repository.
-- User configuration lives outside the repository, normally under `~/.config/skiff/`.
-- OpenSSH remains the transport and Zellij owns remote session persistence.
-- Network convergence follows prerequisites: home path -> target host -> SSH -> Zellij.
-- Third-party source identities used by derived builds are owned by [`upstream.lock.toml`](upstream.lock.toml).
-- Linux, Android/Termux, WASM, and patched `lla` release artifacts are produced by GitHub Actions.
-- The patched `lla` is intended for normal interactive use on both Termux and the Linux host, not
-  only inside Skiff's Zellij session.
-- Installation consumes verified GitHub Release artifacts; final releases use signed/attested,
-  immutable publication policy.
+- Real topology, MAC addresses, hostnames, SSH identities, and credentials live exclusively outside
+  this repository in `~/.config/skiff/config.toml` (mode `0600`, write-trust verified on load).
+- [`config.example.toml`](config.example.toml) uses RFC-reserved synthetic values only.
+- `unsafe_code = "forbid"` workspace-wide; `cargo xtask check` enforces public-repo secret scanning,
+  `rustfmt`, `clippy::pedantic -D warnings`, and the full workspace test suite.
 
-## Workstream model
+## Quick start
 
-Roadmap #1 aggregates **fresh-chat workstream parents**. Each substantial implementation chat owns
-one parent and works through its native child issues. Governance #8 is intentionally the first
-workstream after foundation #2 so later chats inherit deterministic branch/PR/change gates.
+```bash
+cargo build --release --workspace
+skiff init
+skiff doctor
+skiff profiles --probe
+skiff
+```
 
-## Repository map
-
-- `crates/skiff/` — network/SSH/Zellij orchestrator (parent issue #3).
-- `crates/clasp/` — explicit clipboard broker/client (parent issue #5).
-- `plugins/clasp-zellij/` — Zellij WASM UX integration (parent issue #5).
-- `patches/lla/` — minimal pinned `lla` patch set (parent issue #6).
-- `xtask/` — repository-local deterministic automation.
-- `docs/` — architecture and CLI policy.
-- issue #7 — reproducible builds/artifact provenance.
-- issue #11 — Termux/Linux install/update/uninstall flows.
-- issue #12 — signed, attested, immutable releases.
-
-Repository agents must start with [`AGENTS.md`](AGENTS.md). Human contributors should start with
-[`CONTRIBUTING.md`](CONTRIBUTING.md).
-
-## Bootstrap verification
+## Verification
 
 ```bash
 cargo xtask check
 ```
-
-The placeholder binaries intentionally do not implement product behavior yet. Substantial feature
-work belongs in the corresponding workstream parent, native child issue, and Draft PR.

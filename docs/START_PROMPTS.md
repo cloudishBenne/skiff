@@ -61,7 +61,7 @@ crates/skiff/AGENTS.md. Confirm Governance #8 is complete before implementation.
 
 Post ACTIVATION / PLAN on #3 before code. Preserve the canonical prerequisite order:
 functional private/home-path proof → optional path activation → concurrent host/SSH probes →
-WoL only when appropriate → distinct host-ready and SSH-ready waits → OpenSSH → existing/new
+WoL only when appropriate → distinct host-ready and SSH-ready waits → native russh → existing/new
 Zellij session → configured remote-entrypoint contract → transport-loss reconvergence. Core #19
 must test that entrypoint boundary with a synthetic/stub command; do not require downstream Shell #4
 to be implemented before Core can close. DNS-answer assertions must support split/local DNS without
@@ -102,7 +102,7 @@ all #6 children are complete/closed, post the final parent summary and close #6.
 Work on cloudishBenne/skiff parent issue #5 (Clasp) as one focused implementation chat.
 
 Cold-boot from live repo/GitHub state; read root/scoped AGENTS.md, roadmap #1, parent #5,
-children #24–#27, dependencies, Core interfaces, and relevant OpenSSH/Zellij/Termux primary
+children #24–#27, dependencies, Core interfaces, and relevant russh/Zellij/Termux primary
 sources. Confirm #8 and #3 are complete before implementation.
 
 Post ACTIVATION / PLAN on #5. Preserve the trust model: remote→Android copy uses OSC 52;
