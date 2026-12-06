@@ -22,12 +22,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 const TRANSPORT_EXIT_CODE: i32 = 255;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-route TCP budget when a profile declares several network routes.
+const ROUTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownSignal {
@@ -876,6 +878,8 @@ struct ResolvedTarget {
     proxy_jump: Option<String>,
     keepalive_interval: u16,
     keepalive_max: u8,
+    /// Profile routes replacing a configured `ProxyCommand`; empty means connect to `host`.
+    routes: Vec<String>,
 }
 
 impl ResolvedTarget {
@@ -889,8 +893,15 @@ impl ResolvedTarget {
             .map_or_else(default_ssh_config, PathBuf::from);
         let parsed = if config_path.is_file() {
             Some(
-                russh_config::parse_path(&config_path, &alias)
-                    .map_err(|err| format!("failed to parse {}: {err}", config_path.display()))?,
+                russh_config::parse(
+                    &crate::ssh_config::load_normalized(
+                        &config_path,
+                        &home_dir().join(".ssh"),
+                        &home_dir(),
+                    )?,
+                    &alias,
+                )
+                .map_err(|err| format!("failed to parse {}: {err}", config_path.display()))?,
             )
         } else if ssh.config_file.is_some() {
             return Err(format!(
@@ -909,10 +920,11 @@ impl ResolvedTarget {
                 "SSH host {alias:?} disables StrictHostKeyChecking; native Skiff requires fail-closed verification"
             ));
         }
-        if parsed
-            .as_ref()
-            .and_then(|cfg| cfg.host_config.proxy_command.as_ref())
-            .is_some()
+        if ssh.routes.is_empty()
+            && parsed
+                .as_ref()
+                .and_then(|cfg| cfg.host_config.proxy_command.as_ref())
+                .is_some()
         {
             return Err("ProxyCommand is refused because it would execute an external helper; use ProxyJump".to_owned());
         }
@@ -967,12 +979,14 @@ impl ResolvedTarget {
             proxy_jump,
             keepalive_interval: ssh.server_alive_interval,
             keepalive_max: ssh.server_alive_count_max,
+            routes: ssh.routes.clone(),
         })
     }
 
     fn handler(&self, forward: Arc<RwLock<Option<ForwardBinding>>>) -> ClientHandler {
         ClientHandler {
-            host: self.host.clone(),
+            // OpenSSH lowercases the host name before known_hosts lookup and when recording keys.
+            host: self.host.to_ascii_lowercase(),
             port: self.port,
             known_hosts: self.known_hosts.clone(),
             forward,
@@ -1095,17 +1109,32 @@ impl NativeSession {
                 jump_handles: vec![jump_handle],
             });
         }
-        let mut handle = tokio::time::timeout(
-            DEFAULT_CONNECT_TIMEOUT,
-            client::connect(
-                resolved.client_config(),
-                (resolved.host.as_str(), resolved.port),
-                resolved.handler(Arc::clone(&forward)),
-            ),
-        )
-        .await
-        .map_err(|_| "SSH connection timed out".to_owned())?
-        .map_err(|err| format!("SSH connection failed: {err}"))?;
+        let mut handle = if resolved.routes.is_empty() {
+            tokio::time::timeout(
+                DEFAULT_CONNECT_TIMEOUT,
+                client::connect(
+                    resolved.client_config(),
+                    (resolved.host.as_str(), resolved.port),
+                    resolved.handler(Arc::clone(&forward)),
+                ),
+            )
+            .await
+            .map_err(|_| "SSH connection timed out".to_owned())?
+            .map_err(|err| format!("SSH connection failed: {err}"))?
+        } else {
+            let stream = connect_first_route(&resolved.routes, resolved.port).await?;
+            tokio::time::timeout(
+                DEFAULT_CONNECT_TIMEOUT,
+                client::connect_stream(
+                    resolved.client_config(),
+                    stream,
+                    resolved.handler(Arc::clone(&forward)),
+                ),
+            )
+            .await
+            .map_err(|_| "SSH connection timed out".to_owned())?
+            .map_err(|err| format!("SSH connection failed: {err}"))?
+        };
         authenticate(&mut handle, &resolved).await?;
         Ok(Self {
             handle: Arc::new(AsyncMutex::new(handle)),
@@ -1125,6 +1154,25 @@ impl NativeSession {
             let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
         }
     }
+}
+
+/// Opens TCP to the first reachable profile route (in declared order).
+async fn connect_first_route(routes: &[String], port: u16) -> Result<TcpStream, String> {
+    for route in routes {
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            ROUTE_CONNECT_TIMEOUT,
+            TcpStream::connect((route.as_str(), port)),
+        )
+        .await
+        {
+            let _ = stream.set_nodelay(true);
+            return Ok(stream);
+        }
+    }
+    Err(format!(
+        "SSH connection failed: none of {} profile route(s) reachable on port {port}",
+        routes.len()
+    ))
 }
 
 async fn authenticate(
