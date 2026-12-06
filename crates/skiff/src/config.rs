@@ -223,7 +223,7 @@ impl WakeConfig {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SshConfig {
-    /// Optional OpenSSH `~/.ssh/config` host alias (preferred when set).
+    /// Optional `~/.ssh/config` host alias parsed by the native russh transport.
     #[serde(default)]
     pub alias: Option<String>,
     #[serde(default)]
@@ -242,13 +242,13 @@ pub struct SshConfig {
     pub server_alive_interval: u16,
     #[serde(default = "default_alive_count_max")]
     pub server_alive_count_max: u8,
-    /// Enable OpenSSH `ControlMaster=auto` connection multiplexing (default: `true`).
+    /// Legacy compatibility field; native russh reuses one in-process connection.
     #[serde(default = "default_control_master")]
     pub control_master: bool,
-    /// OpenSSH `ControlPersist` idle duration in seconds (default: `600` = 10m; `0` = `no`).
+    /// Legacy compatibility field retained for existing configuration files.
     #[serde(default = "default_control_persist_secs")]
     pub control_persist_secs: u64,
-    /// Optional custom owner-only `0700` directory for short hashed `ControlPath` sockets.
+    /// Legacy compatibility field retained for existing configuration files.
     #[serde(default)]
     pub control_dir: Option<PathBuf>,
 }
@@ -273,7 +273,7 @@ impl Default for SshConfig {
 }
 
 impl SshConfig {
-    /// Returns the OpenSSH destination string.
+    /// Returns the SSH destination string used by the native transport.
     ///
     /// Precedence:
     /// 1. Explicit `ssh.alias` (when configured for `~/.ssh/config` lookup).

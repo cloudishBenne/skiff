@@ -13,6 +13,10 @@ anstyle.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+arboard.workspace = true
+wl-clipboard-rs.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

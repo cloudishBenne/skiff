@@ -1,7 +1,7 @@
 use crate::config::SshConfig;
 use crate::redact::redact_secrets;
 use crate::ssh::{
-    ControlSocketSpec, append_base_ssh_args, append_control_master_args, prepare_control_socket,
+    ControlSocketSpec, NativeCommand, ShutdownSignal, WaitOutcome, build_clip_native_command,
 };
 use clasp::backend::{ClipboardBackend, base64_encode};
 use std::env;
@@ -238,7 +238,7 @@ pub fn build_clip_tty_remote_wrapper(source: &str) -> Result<String, String> {
     ))
 }
 
-/// Builds the OpenSSH `Command` for remote `skiff clip` (both batch `-T` and interactive `-t`).
+/// Builds the native russh operation for remote `skiff clip` (batch or interactive PTY).
 ///
 /// In interactive `--tty` mode:
 /// - passes `-t` instead of `-T`,
@@ -254,9 +254,8 @@ pub fn build_clip_remote_command(
     destination: &str,
     tty: bool,
     source: &str,
-    control: Option<&ControlSocketSpec>,
-) -> Result<Command, String> {
-    let mut cmd = Command::new("ssh");
+    _control: Option<&ControlSocketSpec>,
+) -> Result<NativeCommand, String> {
     if tty {
         let remote_wrapper = build_clip_tty_remote_wrapper(source)?;
         let mut interactive_ssh = ssh.clone();
@@ -264,31 +263,20 @@ pub fn build_clip_remote_command(
             interactive_ssh.server_alive_interval = interactive_ssh.server_alive_interval.max(30);
             interactive_ssh.server_alive_count_max = interactive_ssh.server_alive_count_max.max(6);
         }
-        append_base_ssh_args(&mut cmd, &interactive_ssh, true);
-        cmd.args(["-o", "ConnectTimeout=30"]);
-        if let Some(spec) = control {
-            append_control_master_args(&mut cmd, spec);
-        }
-        cmd.arg("-t")
-            .arg("--")
-            .arg(destination)
-            .arg(remote_wrapper)
-            .env("SKIFF_CLIP_ACTIVE", "1")
-            .env("RUNCLIP_ACTIVE", "1");
+        build_clip_native_command(&interactive_ssh, destination, true, remote_wrapper, None)
     } else {
-        append_base_ssh_args(&mut cmd, ssh, false);
-        if let Some(spec) = control {
-            append_control_master_args(&mut cmd, spec);
+        let mut payload = source.as_bytes().to_vec();
+        if !payload.ends_with(b"\n") {
+            payload.push(b'\n');
         }
-        cmd.arg("-T")
-            .arg("--")
-            .arg(destination)
-            // Install recursion guard remotely without relying on SSH SendEnv/AcceptEnv.
-            .arg("SKIFF_CLIP_ACTIVE=1 RUNCLIP_ACTIVE=1 bash -se")
-            .env("SKIFF_CLIP_ACTIVE", "1")
-            .env("RUNCLIP_ACTIVE", "1");
+        build_clip_native_command(
+            ssh,
+            destination,
+            false,
+            "SKIFF_CLIP_ACTIVE=1 RUNCLIP_ACTIVE=1 bash -se".to_owned(),
+            Some(payload),
+        )
     }
-    Ok(cmd)
 }
 
 /// Acquires Bash source from explicit arg, file, piped stdin, or clipboard (read BEFORE any write).
@@ -431,7 +419,7 @@ fn run_clip_tty(
         .map_err(|err| format!("failed to create temp dir: {err}"))?;
     let _ = fs::set_permissions(temp_dir.path(), Permissions::from_mode(0o700));
 
-    let mut cmd = match &options.target {
+    let (exit_code, signal) = match &options.target {
         ClipTarget::Local => {
             let script_file = temp_dir.path().join("input.sh");
             fs::write(&script_file, source)
@@ -441,24 +429,24 @@ fn run_clip_tty(
             c.arg(&script_file)
                 .env("SKIFF_CLIP_ACTIVE", "1")
                 .env("RUNCLIP_ACTIVE", "1");
-            c
+            c.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            let status = c
+                .status()
+                .map_err(|err| format!("failed to run interactive runner process: {err}"))?;
+            status_to_exit_code(status)
         }
         ClipTarget::Remote { ssh, destination } => {
-            let control = prepare_control_socket(ssh, destination)?;
-            build_clip_remote_command(ssh, destination, true, source, control.as_ref())?
+            let mut command = build_clip_remote_command(ssh, destination, true, source, None)?;
+            let shutdown = ShutdownSignal::install()?;
+            match command.run_live(&shutdown)? {
+                WaitOutcome::Exited(status) => (status.code().unwrap_or(1), None),
+                WaitOutcome::Interrupted(code) => (code, code.checked_sub(128)),
+            }
         }
     };
-
-    // Inherit real TTY so password/auth prompts work naturally and are NEVER captured or copied.
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    let status = cmd
-        .status()
-        .map_err(|err| format!("failed to run interactive runner process: {err}"))?;
     let duration_ms = started.elapsed().as_millis();
-    let (exit_code, signal) = status_to_exit_code(status);
 
     let (transcript, redactions) = format_transcript(
         source,
@@ -477,6 +465,59 @@ fn run_clip_tty(
         signal,
         duration_ms,
         truncated: false,
+        redactions,
+        transcript,
+    })
+}
+
+fn run_remote_clip_batch(
+    source: &str,
+    options: &ClipOptions,
+    clipboard: Option<&dyn ClipboardBackend>,
+    ssh: &SshConfig,
+    destination: &str,
+) -> Result<ClipResult, String> {
+    let started = Instant::now();
+    let mut command = build_clip_remote_command(ssh, destination, false, source, None)?;
+    let output = command.run_capture()?;
+    if options.live_stream {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(&output.combined);
+        let _ = stdout.flush();
+    }
+    let mut combined = output.combined;
+    let truncated = combined.len() > options.max_bytes;
+    if truncated {
+        combined.truncate(options.max_bytes);
+    }
+    let mut combined = String::from_utf8_lossy(&combined).into_owned();
+    if truncated {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        let _ = writeln!(
+            combined,
+            "[SKIFF_CLIP_TRUNCATED: output exceeded {} bytes]",
+            options.max_bytes
+        );
+    }
+    let exit_code = output.status.code().unwrap_or(1);
+    let duration_ms = started.elapsed().as_millis();
+    let (transcript, redactions) = format_transcript(
+        source,
+        &combined,
+        exit_code,
+        duration_ms,
+        options.no_source,
+        options.sanitize_urls,
+        options.redact_secrets,
+    )?;
+    finalize_clip_transcript(&transcript, options, clipboard)?;
+    Ok(ClipResult {
+        exit_code,
+        signal: None,
+        duration_ms,
+        truncated,
         redactions,
         transcript,
     })
@@ -512,23 +553,44 @@ fn finalize_clip_transcript(
 /// # Errors
 /// Returns an error if nesting is detected, `max_bytes == 0`, `--tty` has no terminal,
 /// execution fails, or clipboard write fails.
-#[allow(clippy::too_many_lines)]
 pub fn run_clip(
     source: &str,
     options: &ClipOptions,
     clipboard: Option<&dyn ClipboardBackend>,
 ) -> Result<ClipResult, String> {
+    run_clip_inner(source, options, clipboard, true)
+}
+
+fn validate_clip_request(
+    source: &str,
+    options: &ClipOptions,
+    enforce_nesting_guard: bool,
+) -> Result<(), String> {
     if options.max_bytes == 0 {
         return Err("max_bytes must be >= 1".to_owned());
     }
-    if env::var_os("SKIFF_CLIP_ACTIVE").is_some() || env::var_os("RUNCLIP_ACTIVE").is_some() {
+    if enforce_nesting_guard
+        && (env::var_os("SKIFF_CLIP_ACTIVE").is_some() || env::var_os("RUNCLIP_ACTIVE").is_some())
+    {
         return Err("SKIFF_CLIP_NESTED: recursive clip invocation refused".to_owned());
     }
-    validate_source(source)?;
+    validate_source(source)
+}
+
+fn run_clip_inner(
+    source: &str,
+    options: &ClipOptions,
+    clipboard: Option<&dyn ClipboardBackend>,
+    enforce_nesting_guard: bool,
+) -> Result<ClipResult, String> {
+    validate_clip_request(source, options, enforce_nesting_guard)?;
 
     if options.tty {
         let has_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
         return run_clip_tty(source, options, clipboard, has_tty);
+    }
+    if let ClipTarget::Remote { ssh, destination } = &options.target {
+        return run_remote_clip_batch(source, options, clipboard, ssh, destination);
     }
 
     let started = Instant::now();
@@ -538,7 +600,6 @@ pub fn run_clip(
         .map_err(|err| format!("failed to create temp dir: {err}"))?;
     let _ = fs::set_permissions(temp_dir.path(), Permissions::from_mode(0o700));
 
-    let is_remote = matches!(options.target, ClipTarget::Remote { .. });
     let mut cmd = match &options.target {
         ClipTarget::Local => {
             let script_file = temp_dir.path().join("input.sh");
@@ -552,13 +613,7 @@ pub fn run_clip(
                 .stdin(Stdio::null());
             c
         }
-        ClipTarget::Remote { ssh, destination } => {
-            let control = prepare_control_socket(ssh, destination)?;
-            let mut c =
-                build_clip_remote_command(ssh, destination, false, source, control.as_ref())?;
-            c.stdin(Stdio::piped());
-            c
-        }
+        ClipTarget::Remote { .. } => unreachable!("remote clip returned above"),
     };
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -574,7 +629,6 @@ pub fn run_clip(
         .stderr
         .take()
         .ok_or_else(|| "missing stderr pipe".to_owned())?;
-    let remote_stdin = if is_remote { child.stdin.take() } else { None };
     let guard = ChildGuard::new(child);
 
     // Spawn BOTH output readers BEFORE feeding remote stdin to eliminate pipe deadlocks!
@@ -588,18 +642,6 @@ pub fn run_clip(
     let err_handle =
         thread::spawn(move || drain_pipe(stderr_pipe, live.then(io::stderr), &cap_err));
 
-    let stdin_handle = remote_stdin.map(|mut stdin| {
-        let mut payload = source.as_bytes().to_vec();
-        if !payload.ends_with(b"\n") {
-            payload.push(b'\n');
-        }
-        thread::spawn(move || -> io::Result<()> {
-            let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
-            drop(stdin);
-            res
-        })
-    });
-
     let status = guard
         .wait()
         .map_err(|err| format!("failed waiting for runner process: {err}"))?;
@@ -611,14 +653,6 @@ pub fn run_clip(
         .join()
         .map_err(|_| "stderr reader thread panicked".to_owned())?
         .map_err(|err| format!("stderr read error: {err}"))?;
-    if let Some(feeder) = stdin_handle {
-        // Ignore BrokenPipe if remote exited early (e.g. `exit 0` before reading trailing comments).
-        if let Ok(Err(err)) = feeder.join()
-            && err.kind() != io::ErrorKind::BrokenPipe
-        {
-            return Err(format!("failed to send Bash source over SSH: {err}"));
-        }
-    }
 
     let duration_ms = started.elapsed().as_millis();
     let (exit_code, signal) = status_to_exit_code(status);
@@ -668,12 +702,10 @@ mod tests {
     use super::{
         ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, INTERACTIVE_TTY_OUTPUT_MARKER,
         MAX_TTY_REMOTE_SCRIPT_BYTES, build_clip_remote_command, build_clip_tty_remote_wrapper,
-        format_transcript, run_clip, run_clip_tty, sanitize_urls, validate_source,
+        format_transcript, run_clip_inner, run_clip_tty, sanitize_urls, validate_source,
     };
     use crate::config::SshConfig;
-    use crate::ssh::ControlSocketSpec;
     use clasp::backend::MemoryClipboard;
-    use std::path::PathBuf;
     use std::process::Command;
 
     #[test]
@@ -722,33 +754,15 @@ mod tests {
             alias: Some("workstation".to_owned()),
             ..SshConfig::default()
         };
-        let control = ControlSocketSpec {
-            dir: PathBuf::from("/tmp/skf-1000"),
-            path: PathBuf::from("/tmp/skf-1000/s-0123456789abcdef.sock"),
-            persist_secs: 600,
-        };
         let tricky_script = "echo \"hello 'world' $(id); `uname`\"\nexit 7\n";
-        let cmd =
-            build_clip_remote_command(&ssh, "workstation", true, tricky_script, Some(&control))
-                .expect("build tty cmd");
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let cmd = build_clip_remote_command(&ssh, "workstation", true, tricky_script, None)
+            .expect("build tty command");
+        let description = format!("{cmd:?}");
+        assert!(description.contains("NativeRusshCommand"));
+        assert!(description.contains("allocate_pty: true"));
+        assert!(description.contains("target: \"workstation\""));
 
-        assert!(args.iter().any(|a| a == "-t"));
-        assert!(!args.iter().any(|a| a == "-T"));
-        assert!(!args.iter().any(|a| a == "BatchMode=yes"));
-        assert!(args.iter().any(|a| a == "ConnectTimeout=30"));
-        assert!(args.iter().any(|a| a == "ServerAliveInterval=30"));
-        assert!(args.iter().any(|a| a == "ServerAliveCountMax=6"));
-        assert!(args.iter().any(|a| a == "ControlMaster=auto"));
-        assert!(
-            args.iter()
-                .any(|a| a == "ControlPath=/tmp/skf-1000/s-0123456789abcdef.sock")
-        );
-
-        let remote_cmd = args.last().expect("remote wrapper");
+        let remote_cmd = cmd.remote_command();
         assert!(remote_cmd.contains("umask 077"));
         assert!(remote_cmd.contains("mktemp"));
         assert!(remote_cmd.contains("chmod 600"));
@@ -817,10 +831,11 @@ mod tests {
             print_transcript: false,
             max_bytes: DEFAULT_CLIP_MAX_BYTES,
         };
-        let res = run_clip(
+        let res = run_clip_inner(
             "printf 'first\\n' >&2; sleep 0.02; printf 'second\\n'",
             &opts,
             Some(&clip),
+            false,
         )
         .expect("run clip");
         assert_eq!(res.exit_code, 0);
@@ -839,10 +854,34 @@ mod tests {
             copy_to_clipboard: false,
             ..opts
         };
-        let tiny = run_clip("printf '1234567890'", &tiny_opts, None).expect("tiny cap");
+        let tiny =
+            run_clip_inner("printf '1234567890'", &tiny_opts, None, false).expect("tiny cap");
         assert!(tiny.truncated);
         assert!(tiny.transcript.contains("12345"));
         assert!(!tiny.transcript.contains("123456"));
+    }
+
+    #[test]
+    fn remote_batch_routes_through_native_transport_without_panicking() {
+        let opts = ClipOptions {
+            target: ClipTarget::Remote {
+                ssh: Box::new(SshConfig {
+                    extra_args: vec!["-oExternalHelper=yes".to_owned()],
+                    ..SshConfig::default()
+                }),
+                destination: "synthetic.invalid".to_owned(),
+            },
+            tty: false,
+            no_source: true,
+            sanitize_urls: false,
+            redact_secrets: true,
+            copy_to_clipboard: false,
+            live_stream: false,
+            print_transcript: false,
+            max_bytes: DEFAULT_CLIP_MAX_BYTES,
+        };
+        let err = run_clip_inner("printf ok", &opts, None, false).unwrap_err();
+        assert!(err.contains("unsupported by the native transport"));
     }
 
     #[test]
@@ -858,7 +897,7 @@ mod tests {
             print_transcript: false,
             max_bytes: DEFAULT_CLIP_MAX_BYTES,
         };
-        let res = run_clip("kill -TERM $$", &opts, None).expect("signal run");
+        let res = run_clip_inner("kill -TERM $$", &opts, None, false).expect("signal run");
         assert_eq!(res.exit_code, 143);
         assert_eq!(res.signal, Some(15));
     }

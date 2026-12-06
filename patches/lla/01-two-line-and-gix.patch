@@ -3666,10 +3666,10 @@ index 8c6c362..24ac113 100644
 +pub use two_line::TwoLineFormatter;
 diff --git a/lla/src/formatter/two_line.rs b/lla/src/formatter/two_line.rs
 new file mode 100644
-index 0000000..08dbf1f
+index 0000000..081b5f8
 --- /dev/null
 +++ b/lla/src/formatter/two_line.rs
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,477 @@
 +use super::FileFormatter;
 +use crate::config::DEFAULT_LONG_DATE_FORMAT;
 +use crate::error::Result;
@@ -3691,8 +3691,8 @@ index 0000000..08dbf1f
 +use std::time::{Duration, SystemTime};
 +
 +/// Compact strict two-line formatter:
-+///   Line 1: [Git XY ]<icon ><filename>[ -> <target>]
-+///   Line 2: <indent><permissions>  <size>  <date>
++///   Line 1: <permissions>  <size>  <date>
++///   Line 2: <two spaces>[Git XY ]<icon ><filename>[ -> <target>]
 +///
 +/// Guarantees exactly two physical lines per entry, including in narrow terminals (e.g. 45 cols).
 +pub struct TwoLineFormatter {
@@ -3887,8 +3887,6 @@ index 0000000..08dbf1f
 +        #[cfg(not(test))]
 +        let git_map: Option<&GitStatusMap> = loaded_git_map.as_ref();
 +
-+        let indent = if git_map.is_some() { "   " } else { "  " };
-+
 +        let mut prepared = Vec::with_capacity(files.len());
 +        let mut max_size_width = 0usize;
 +
@@ -3917,12 +3915,12 @@ index 0000000..08dbf1f
 +            };
 +            let icon_prefix = self.render_icon_prefix(path, &metadata);
 +            let name_body = self.render_name_body(entry, &metadata);
-+            let raw_line1 = format!("{}{}{}", git_prefix, icon_prefix, name_body);
-+            let line1 = match max_width {
-+                Some(limit) => truncate_to_width(&raw_line1, limit),
-+                None => raw_line1,
++            let line1 = self.render_line2("", &perms, &size, max_size_width, &date, max_width);
++            let raw_line2 = format!("  {}{}{}", git_prefix, icon_prefix, name_body);
++            let line2 = match max_width {
++                Some(limit) => truncate_to_width(&raw_line2, limit),
++                None => raw_line2,
 +            };
-+            let line2 = self.render_line2(indent, &perms, &size, max_size_width, &date, max_width);
 +            lines.push(line1);
 +            lines.push(line2);
 +        }
@@ -4049,18 +4047,18 @@ index 0000000..08dbf1f
 +            );
 +        }
 +
-+        // Entry 1: directory rolled-up status "-M" before icon and name.
-+        assert!(lines[0].starts_with("-M \u{f121} src/"), "line 0: {:?}", lines[0]);
-+        assert!(lines[1].starts_with("   drwxr-xr-x"), "line 1: {:?}", lines[1]);
++        // Entry 1: metadata first, then an indented status/icon/name line.
++        assert!(lines[0].starts_with("drwxr-xr-x"), "line 0: {:?}", lines[0]);
++        assert!(lines[1].starts_with("  -M \u{f121} src/"), "line 1: {:?}", lines[1]);
 +
 +        // Entry 2: staged status "A-" before icon, long filename truncated cleanly to 45 cols.
-+        assert!(lines[2].starts_with("A- \u{e60b} extremely_long"), "line 2: {:?}", lines[2]);
-+        assert!(lines[2].ends_with('…'), "line 2 should end with ellipsis: {:?}", lines[2]);
-+        assert!(lines[3].starts_with("   -rw-r--r--"), "line 3: {:?}", lines[3]);
++        assert!(lines[2].starts_with("-rw-r--r--"), "line 2: {:?}", lines[2]);
++        assert!(lines[3].starts_with("  A- \u{e60b} extremely_long"), "line 3: {:?}", lines[3]);
++        assert!(lines[3].ends_with('…'), "line 3 should end with ellipsis: {:?}", lines[3]);
 +    }
 +
 +    #[test]
-+    fn two_line_without_git_uses_two_space_indent_and_no_xy_prefix() {
++    fn two_line_without_git_indents_name_and_has_no_xy_prefix() {
 +        theme::set_no_color(true);
 +        let dir = tempfile::tempdir().unwrap();
 +        let f1 = dir.path().join("notes.txt");
@@ -4081,9 +4079,9 @@ index 0000000..08dbf1f
 +        let lines: Vec<&str> = output.lines().collect();
 +
 +        assert_eq!(lines.len(), 2);
-+        assert_eq!(lines[0], "\u{f0f6} notes.txt");
-+        assert!(lines[1].starts_with("  -rw-r--r--  3B  "), "line 1: {:?}", lines[1]);
-+        assert!(visible_width(lines[1]) <= 45);
++        assert!(lines[0].starts_with("-rw-r--r--  3B  "), "line 0: {:?}", lines[0]);
++        assert_eq!(lines[1], "  \u{f0f6} notes.txt");
++        assert!(visible_width(lines[0]) <= 45);
 +    }
 +
 +    #[test]
@@ -4137,12 +4135,12 @@ index 0000000..08dbf1f
 +        let actual = formatter.format_files(&entries, &mut pm, None).unwrap();
 +
 +        let expected = [
-+            "-- \u{f02d} docs/".to_string(),
-+            format!("   drwxr-xr-x  4.0K  {}", date_str),
-+            "-M \u{e7a8} main.rs".to_string(),
-+            format!("   -rw-r--r--  2.0K  {}", date_str),
-+            "?? \u{f0f6} a_very_long_filename_that_must_truncate…".to_string(),
-+            format!("   -rw-r--r--    1B  {}", date_str),
++            format!("drwxr-xr-x  4.0K  {}", date_str),
++            "  -- \u{f02d} docs/".to_string(),
++            format!("-rw-r--r--  2.0K  {}", date_str),
++            "  -M \u{e7a8} main.rs".to_string(),
++            format!("-rw-r--r--    1B  {}", date_str),
++            "  ?? \u{f0f6} a_very_long_filename_that_must_trunca…".to_string(),
 +        ]
 +        .join("\n");
 +

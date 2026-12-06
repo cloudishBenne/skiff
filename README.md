@@ -9,7 +9,7 @@ clipboard bridging (`clasp`).
 
 - **Single daily-driver Rust CLI (`skiff`):**
   - `skiff` / `skiff connect [PROFILE]` — prerequisite-driven convergence:
-    `home path -> concurrent host/SSH probes -> UDP WoL (only if offline) -> distinct host wait -> distinct SSH wait -> OpenSSH (ControlMaster multiplexing + stale-socket auto-evict + single-connection Clasp forwarding) -> persistent Zellij session`
+    `home path -> concurrent host/SSH probes -> UDP WoL (only if offline) -> distinct host wait -> distinct SSH wait -> native russh (fail-closed known_hosts + in-process connection reuse + Clasp forwarding) -> persistent Zellij session`
     with automatic transport-loss reconvergence (`exit 255`).
   - `skiff wake [PROFILE]` — pure-Rust multi-broadcast Wake-on-LAN with dual-boot multi-host
     probing.
@@ -46,8 +46,10 @@ clipboard bridging (`clasp`).
     loopback-only `-L` port forwarding.
   - **`clasp copy` (Zellij `copy_command "clasp copy"`):** seamlessly routes copies to an active
     Clasp broker (`$HOME/.cache/skiff/clasp-current.sock` / `$XDG_RUNTIME_DIR/skiff/...`) when
-    connected remotely, and falls back to the local OS clipboard (`wl-copy` / `xclip` /
-    `termux-clipboard-set`) when sitting at the host locally.
+    connected remotely, and falls back to pure-Rust Wayland/X11 clipboard access or the permitted
+    `termux-clipboard-set` helper when sitting at the host locally. On X11/Wayland the same binary
+    keeps serving the selection as a detached owner until another application copies, so content
+    survives the short-lived `clasp copy` / `skiff clip` process.
   - Hard 4 MiB ceiling, zero clipboard logging, plus `--osc52`.
 
 ## Public-repository safety

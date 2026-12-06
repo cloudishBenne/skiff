@@ -5,3 +5,9 @@ issue = 8
 roadmap = 1
 planned_max = "internal"
 decision = "https://github.com/cloudishBenne/skiff/issues/8#issuecomment-6027635482"
+
+[[workstream]]
+issue = 3
+roadmap = 1
+planned_max = "feature"
+decision = "https://github.com/cloudishBenne/skiff/issues/3#issuecomment-7450167680"

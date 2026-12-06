@@ -412,7 +412,7 @@ fn copy_smart(
         }
     }
 
-    // 2. Fall back to local OS clipboard (wl-copy / xclip / termux-clipboard-set).
+    // 2. Fall back to native Wayland/X11 or the permitted Termux clipboard helper.
     if !no_local_fallback
         && let Ok(local) = detect_backend(backend_kind)
         && local.set(data).is_ok()
@@ -609,6 +609,9 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = clasp::backend::run_native_owner_if_requested() {
+        return code;
+    }
     let cli = match parse_cli_styled::<Cli>(env::args().collect()) {
         Ok(cli) => cli,
         Err(code) => {

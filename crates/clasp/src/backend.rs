@@ -300,39 +300,271 @@ fn make_termux() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
     }))
 }
 
-fn make_wayland() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
-    if !command_exists("wl-paste") || !command_exists("wl-copy") {
-        return Err(ClaspError::ClipboardUnavailable(
-            "wl-paste/wl-copy not found in PATH (install wl-clipboard)".to_owned(),
-        ));
+#[cfg(all(unix, not(target_os = "android")))]
+#[derive(Debug, Default)]
+struct WaylandClipboard;
+
+#[cfg(all(unix, not(target_os = "android")))]
+impl ClipboardBackend for WaylandClipboard {
+    fn name(&self) -> &'static str {
+        "wayland-native"
     }
-    Ok(Box::new(CommandClipboard {
-        name: "wayland",
-        get_cmd: ("wl-paste", &["--no-newline"]),
-        set_cmd: ("wl-copy", &[]),
-        timeout: HELPER_TIMEOUT,
-    }))
+
+    fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+        use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
+
+        let limit = clamp_max_bytes(max_bytes);
+        let (reader, _) = get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text)
+            .map_err(|err| ClaspError::ClipboardUnavailable(err.to_string()))?;
+        let mut bytes = Vec::new();
+        reader
+            .take(u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(ClaspError::PayloadTooLarge {
+                size: bytes.len(),
+                limit,
+            });
+        }
+        Ok(bytes)
+    }
+
+    fn set(&self, data: &[u8]) -> Result<(), ClaspError> {
+        spawn_native_owner(NativeOwner::Wayland, data)
+    }
+}
+
+fn make_wayland() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        if env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Err(ClaspError::ClipboardUnavailable(
+                "WAYLAND_DISPLAY is not set".to_owned(),
+            ));
+        }
+        Ok(Box::new(WaylandClipboard))
+    }
+    #[cfg(any(not(unix), target_os = "android"))]
+    Err(ClaspError::ClipboardUnavailable(
+        "native Wayland clipboard is unavailable on this target".to_owned(),
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[derive(Debug, Default)]
+struct X11Clipboard;
+
+#[cfg(all(unix, not(target_os = "android")))]
+impl ClipboardBackend for X11Clipboard {
+    fn name(&self) -> &'static str {
+        "x11-native"
+    }
+
+    fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+        let limit = clamp_max_bytes(max_bytes);
+        let text = arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_text())
+            .map_err(|err| ClaspError::ClipboardUnavailable(err.to_string()))?;
+        let bytes = text.into_bytes();
+        if bytes.len() > limit {
+            return Err(ClaspError::PayloadTooLarge {
+                size: bytes.len(),
+                limit,
+            });
+        }
+        Ok(bytes)
+    }
+
+    fn set(&self, data: &[u8]) -> Result<(), ClaspError> {
+        if std::str::from_utf8(data).is_err() {
+            return Err(ClaspError::ClipboardUnavailable(
+                "clipboard text is not UTF-8".to_owned(),
+            ));
+        }
+        spawn_native_owner(NativeOwner::X11, data)
+    }
+}
+
+/// Environment marker that turns a Clasp-embedding binary into a detached native clipboard owner.
+#[cfg(all(unix, not(target_os = "android")))]
+const NATIVE_OWNER_ENV: &str = "CLASP_INTERNAL_CLIPBOARD_OWNER";
+
+/// Readiness handshake written by the owner after it holds the selection.
+#[cfg(all(unix, not(target_os = "android")))]
+const NATIVE_OWNER_READY: &[u8; 6] = b"ready\n";
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeOwner {
+    Wayland,
+    X11,
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+impl NativeOwner {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "wayland" => Some(Self::Wayland),
+            "x11" => Some(Self::X11),
+            _ => None,
+        }
+    }
+}
+
+/// Hands `data` to a detached copy of the current executable that owns the native selection.
+///
+/// X11 and Wayland clipboards are served by the owning process; a short-lived CLI such as
+/// `skiff clip` would otherwise lose the content on exit. The owner is the same pure-Rust binary
+/// (no `xclip`/`wl-copy`), runs in its own process group, and exits once another client takes the
+/// selection.
+#[cfg(all(unix, not(target_os = "android")))]
+fn spawn_native_owner(owner: NativeOwner, data: &[u8]) -> Result<(), ClaspError> {
+    use std::os::unix::process::CommandExt;
+
+    if data.len() > crate::protocol::HARD_MAX_BYTES {
+        return Err(ClaspError::PayloadTooLarge {
+            size: data.len(),
+            limit: crate::protocol::HARD_MAX_BYTES,
+        });
+    }
+    let exe = env::current_exe().map_err(|err| {
+        ClaspError::ClipboardUnavailable(format!("cannot locate clipboard owner executable: {err}"))
+    })?;
+    let mut child = Command::new(exe)
+        .env(NATIVE_OWNER_ENV, owner.as_str())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|err| {
+            ClaspError::ClipboardUnavailable(format!("failed to start clipboard owner: {err}"))
+        })?;
+    let handshake = (|| -> Result<(), ClaspError> {
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            ClaspError::ClipboardUnavailable("clipboard owner stdin unavailable".to_owned())
+        })?;
+        stdin.write_all(data)?;
+        drop(stdin);
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            ClaspError::ClipboardUnavailable("clipboard owner stdout unavailable".to_owned())
+        })?;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut ready = [0_u8; NATIVE_OWNER_READY.len()];
+            let _ = tx.send(stdout.read_exact(&mut ready).map(|()| ready));
+        });
+        match rx.recv_timeout(HELPER_TIMEOUT) {
+            Ok(Ok(ready)) if &ready == NATIVE_OWNER_READY => Ok(()),
+            Ok(_) => Err(ClaspError::ClipboardUnavailable(format!(
+                "native {} clipboard owner failed to take the selection",
+                owner.as_str()
+            ))),
+            Err(_) => Err(ClaspError::ClipboardUnavailable(format!(
+                "native {} clipboard owner timed out",
+                owner.as_str()
+            ))),
+        }
+    })();
+    if let Err(err) = handshake {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    // Reap the owner once it loses the selection so long-lived brokers never accumulate zombies;
+    // a short-lived caller simply exits and the owner is reparented.
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Serves a native desktop clipboard payload when this process was started as a detached owner.
+///
+/// Every binary that can construct the native Wayland/X11 backends must call this first in `main`
+/// and exit with the returned code when it is `Some`.
+#[must_use]
+pub fn run_native_owner_if_requested() -> Option<std::process::ExitCode> {
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        let raw = env::var_os(NATIVE_OWNER_ENV)?;
+        let owner = raw.to_str().and_then(NativeOwner::parse);
+        let mut data = Vec::new();
+        let limit = crate::protocol::HARD_MAX_BYTES;
+        let read = std::io::stdin()
+            .lock()
+            .take(u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX))
+            .read_to_end(&mut data);
+        let served = match (owner, read) {
+            (Some(_), Ok(_)) if data.len() > limit => Err(()),
+            (Some(NativeOwner::Wayland), Ok(_)) => serve_wayland_owner(data),
+            (Some(NativeOwner::X11), Ok(_)) => serve_x11_owner(data),
+            _ => Err(()),
+        };
+        Some(if served.is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        })
+    }
+    #[cfg(any(not(unix), target_os = "android"))]
+    None
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn signal_native_owner_ready() -> Result<(), ()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(NATIVE_OWNER_READY)
+        .and_then(|()| stdout.flush())
+        .map_err(|_| ())
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn serve_wayland_owner(data: Vec<u8>) -> Result<(), ()> {
+    use wl_clipboard_rs::copy::{MimeType, Options, Source};
+
+    let mut options = Options::new();
+    options.foreground(true);
+    let prepared = options
+        .prepare_copy(Source::Bytes(data.into_boxed_slice()), MimeType::Text)
+        .map_err(|_| ())?;
+    signal_native_owner_ready()?;
+    prepared.serve().map_err(|_| ())
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn serve_x11_owner(data: Vec<u8>) -> Result<(), ()> {
+    use arboard::SetExtLinux;
+
+    let text = String::from_utf8(data).map_err(|_| ())?;
+    let mut clipboard = arboard::Clipboard::new().map_err(|_| ())?;
+    clipboard.set_text(text.as_str()).map_err(|_| ())?;
+    signal_native_owner_ready()?;
+    // Re-assert the same content and block until another client replaces the selection.
+    clipboard.set().wait().text(text).map_err(|_| ())
 }
 
 fn make_x11() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
-    if command_exists("xclip") {
-        return Ok(Box::new(CommandClipboard {
-            name: "xclip",
-            get_cmd: ("xclip", &["-selection", "clipboard", "-o"]),
-            set_cmd: ("xclip", &["-selection", "clipboard", "-i"]),
-            timeout: HELPER_TIMEOUT,
-        }));
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        if env::var_os("DISPLAY").is_none() {
+            return Err(ClaspError::ClipboardUnavailable(
+                "DISPLAY is not set".to_owned(),
+            ));
+        }
+        Ok(Box::new(X11Clipboard))
     }
-    if command_exists("xsel") {
-        return Ok(Box::new(CommandClipboard {
-            name: "xsel",
-            get_cmd: ("xsel", &["--clipboard", "--output"]),
-            set_cmd: ("xsel", &["--clipboard", "--input"]),
-            timeout: HELPER_TIMEOUT,
-        }));
-    }
+    #[cfg(any(not(unix), target_os = "android"))]
     Err(ClaspError::ClipboardUnavailable(
-        "neither xclip nor xsel found in PATH".to_owned(),
+        "native X11 clipboard is unavailable on this target".to_owned(),
     ))
 }
 
@@ -371,7 +603,7 @@ pub fn detect_backend(kind: BackendKind) -> Result<Box<dyn ClipboardBackend>, Cl
                 return Ok(backend);
             }
             Err(ClaspError::ClipboardUnavailable(
-                "no supported clipboard tool found (need termux-api, wl-clipboard, xclip, or xsel)"
+                "no clipboard backend available (Termux API, native Wayland, or native X11)"
                     .to_owned(),
             ))
         }

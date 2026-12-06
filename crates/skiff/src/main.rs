@@ -2,9 +2,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use clasp::backend::{BackendKind, detect_backend, detect_backend_name};
 use clasp::protocol::DEFAULT_MAX_OPENS;
 use serde::Serialize;
-use skiff::clip::{
-    ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, acquire_source, run_clip, status_to_exit_code,
-};
+use skiff::clip::{ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, acquire_source, run_clip};
 use skiff::completions::{CompletionShell, render_completions};
 use skiff::config::{
     ConfigLoadError, ProfileConfig, SkiffConfig, SshConfig, default_config_path,
@@ -75,6 +73,26 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum ClipboardBackendArg {
+    #[default]
+    Auto,
+    Termux,
+    Wayland,
+    X11,
+}
+
+impl From<ClipboardBackendArg> for BackendKind {
+    fn from(value: ClipboardBackendArg) -> Self {
+        match value {
+            ClipboardBackendArg::Auto => Self::Auto,
+            ClipboardBackendArg::Termux => Self::Termux,
+            ClipboardBackendArg::Wayland => Self::Wayland,
+            ClipboardBackendArg::X11 => Self::X11,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -282,6 +300,14 @@ struct ClipArgs {
         long_help = "Do not write the finished transcript to the system clipboard."
     )]
     no_clipboard: bool,
+    /// Select the clipboard implementation explicitly
+    #[arg(
+        long,
+        value_enum,
+        default_value_t,
+        long_help = "Clipboard backend: auto (Termux first), termux, wayland, or x11."
+    )]
+    clipboard_backend: ClipboardBackendArg,
     /// Print formatted Markdown transcript
     #[arg(
         long,
@@ -440,7 +466,7 @@ struct StatusReport {
 struct DoctorReport {
     config_path: String,
     config_valid: bool,
-    ssh_binary: bool,
+    native_ssh_transport: bool,
     clasp_binary: bool,
     zellij_binary: bool,
     clipboard_backend: Option<String>,
@@ -602,7 +628,6 @@ fn cmd_doctor(
     json: bool,
 ) -> Result<i32, String> {
     let cfg_path = config.map_or_else(default_config_path, Path::to_path_buf);
-    let ssh_ok = command_in_path("ssh");
     let clasp_ok = command_in_path("clasp");
     let zellij_ok = command_in_path("zellij");
     let clipboard = detect_backend_name().map(str::to_owned);
@@ -615,7 +640,7 @@ fn cmd_doctor(
     let report = DoctorReport {
         config_path: cfg_path.display().to_string(),
         config_valid,
-        ssh_binary: ssh_ok,
+        native_ssh_transport: true,
         clasp_binary: clasp_ok,
         zellij_binary: zellij_ok,
         clipboard_backend: clipboard.clone(),
@@ -627,7 +652,7 @@ fn cmd_doctor(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
-        return Ok(i32::from(!(config_valid && ssh_ok)));
+        return Ok(i32::from(!config_valid));
     }
 
     let mut lines = vec![
@@ -639,11 +664,7 @@ fn cmd_doctor(
         } else {
             r.err_line(cfg_err.as_deref().unwrap_or("config invalid"))
         },
-        if ssh_ok {
-            r.ok_line("ssh binary available")
-        } else {
-            r.err_line("ssh binary missing in PATH")
-        },
+        r.ok_line("native russh transport available (no ssh/scp helper)"),
         if zellij_ok {
             r.ok_line("zellij binary available locally")
         } else {
@@ -656,9 +677,9 @@ fn cmd_doctor(
         },
         match &clipboard {
             Some(name) => r.ok_line(&format!("clipboard backend: {name}")),
-            None => {
-                r.warn_line("no clipboard backend detected (termux-api / wl-clipboard / xclip)")
-            }
+            None => r.warn_line(
+                "no clipboard backend detected (Termux API / native Wayland / native X11)",
+            ),
         },
     ];
 
@@ -685,7 +706,7 @@ fn cmd_doctor(
     }
 
     r.emit_stderr_block(&lines);
-    Ok(i32::from(!(config_valid && ssh_ok)))
+    Ok(i32::from(!config_valid))
 }
 
 fn cmd_wake(
@@ -1003,10 +1024,7 @@ fn cmd_connect(
             .destination(Some(&outcome.resolved_host))
             .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
 
-        // Attach loopback `-L` cleanly:
-        // - If Clasp is active, attach onto Clasp's live ControlMaster via `-O forward` (1 Signet touch!).
-        // - Else if a live ControlMaster already exists, attach onto it via `-O forward` (0 Signet touches!).
-        // - Else use a direct dedicated tunnel (`ControlMaster=no`, `ControlPath=none`, 1 Signet touch!).
+        // Native russh keeps Clasp, local forwards, and the foreground channel on one connection.
         let (forward_guard, forward_attachment) = if local_forwards.is_empty() {
             if clasp_session.is_none() {
                 let _ = prepare_control_socket(&profile.ssh, &dest_for_ctrl)?;
@@ -1065,7 +1083,7 @@ fn cmd_connect(
                 teardown_wake_lock(wake_lock, r, json);
                 return Ok(sig_code);
             }
-            Ok(WaitOutcome::Exited(status)) => status_to_exit_code(status).0,
+            Ok(WaitOutcome::Exited(status)) => status.code().unwrap_or(1),
             Err(err) => {
                 teardown_wake_lock(wake_lock, r, json);
                 return Err(err);
@@ -1183,7 +1201,12 @@ fn cmd_clip(
         ClipTarget::Local
     };
 
-    let clipboard_backend = detect_backend(BackendKind::Auto).ok();
+    let backend_kind = BackendKind::from(args.clipboard_backend);
+    let clipboard_backend = match detect_backend(backend_kind) {
+        Ok(backend) => Some(backend),
+        Err(_) if args.clipboard_backend == ClipboardBackendArg::Auto => None,
+        Err(err) => return Err(format!("requested clipboard backend is unavailable: {err}")),
+    };
     let (source, _from_clipboard) = acquire_source(
         args.script.as_deref(),
         args.file.as_deref(),
@@ -1442,7 +1465,7 @@ fn cmd_exec(
 
     match run_res? {
         WaitOutcome::Interrupted(sig_code) => Ok(sig_code),
-        WaitOutcome::Exited(status) => Ok(status_to_exit_code(status).0),
+        WaitOutcome::Exited(status) => Ok(status.code().unwrap_or(1)),
     }
 }
 
@@ -1692,6 +1715,9 @@ fn rewrite_multicall_args(raw: Vec<String>) -> Vec<String> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = clasp::backend::run_native_owner_if_requested() {
+        return code;
+    }
     let raw_argv = rewrite_multicall_args(env::args().collect());
     let cli = match parse_cli_styled::<Cli>(raw_argv) {
         Ok(cli) => cli,
