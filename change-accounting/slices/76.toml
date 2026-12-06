@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 76
+pr = 77
+subject = "fix(skiff): resolve ssh_config Include and profile routes natively"
+changelog = "changes/76.fixed.md"
+breaking_evidence = []
+
+[[target]]
+name = "skiff"
+observed = "patch"

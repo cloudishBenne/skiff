@@ -251,6 +251,12 @@ pub struct SshConfig {
     /// Legacy compatibility field retained for existing configuration files.
     #[serde(default)]
     pub control_dir: Option<PathBuf>,
+    /// Runtime-only network routes (profile `target.hosts`) tried in order for an aliased target.
+    ///
+    /// The alias still supplies user, identity, and the `known_hosts` name, so host-key
+    /// verification stays pinned to the configured `HostName` whichever route answers.
+    #[serde(skip)]
+    pub routes: Vec<String>,
 }
 
 impl Default for SshConfig {
@@ -268,6 +274,7 @@ impl Default for SshConfig {
             control_master: default_control_master(),
             control_persist_secs: default_control_persist_secs(),
             control_dir: None,
+            routes: Vec::new(),
         }
     }
 }
@@ -612,6 +619,10 @@ impl SkiffConfig {
         };
 
         profile.validate(&name)?;
+        let mut profile = profile;
+        if profile.ssh.alias.is_some() {
+            profile.ssh.routes = profile.target.candidate_hosts(None);
+        }
         Ok((name, profile))
     }
 }
@@ -843,6 +854,37 @@ alias = "workstation"
         assert_eq!(profile.ssh.server_alive_count_max, 3);
         assert!(!profile.clasp.allow_open);
         assert_eq!(profile.clasp.max_opens, 0);
+    }
+
+    #[test]
+    fn aliased_profiles_expose_target_hosts_as_native_routes() {
+        let aliased = r#"
+schema_version = 1
+[target]
+hosts = ["route-a.example.invalid", "192.0.2.10", "route-a.example.invalid"]
+[ssh]
+alias = "workstation"
+"#;
+        let cfg = SkiffConfig::parse_str(aliased).unwrap();
+        let (_, profile) = cfg.resolve_profile(None).unwrap();
+        assert_eq!(
+            profile.ssh.routes,
+            vec![
+                "route-a.example.invalid".to_owned(),
+                "192.0.2.10".to_owned()
+            ]
+        );
+
+        let direct = r#"
+schema_version = 1
+[target]
+hosts = ["192.0.2.11"]
+[ssh]
+host = "192.0.2.11"
+"#;
+        let cfg = SkiffConfig::parse_str(direct).unwrap();
+        let (_, profile) = cfg.resolve_profile(None).unwrap();
+        assert_eq!(profile.ssh.routes, Vec::<String>::new());
     }
 
     #[test]
