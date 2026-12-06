@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 6
+slice = 78
+pr = 79
+subject = "fix(lla): render Nerd Font icons in two-line view by default"
+changelog = "changes/78.fixed.md"
+breaking_evidence = []
+
+[[target]]
+name = "lla-patch"
+observed = "patch"
