@@ -1,34 +1,49 @@
-# Synthetic example only. Never commit real runtime topology or credentials.
+# Synthetic example only (RFC 5737 / RFC 8375). Never commit real runtime topology or credentials.
 schema_version = 1
+default_profile = "workstation"
 
-[home]
-# Probe details are intentionally draft until issue #3 finalizes the schema.
+[profiles.workstation.home]
 probe_kind = "tcp"
 probe_host = "gateway.home.arpa"
 probe_port = 443
 activator = "manual"
 
-[target]
-host = "workstation.home.arpa"
-probe_kind = "icmp"
+[profiles.workstation.target]
+hosts = ["workstation.home.arpa", "192.0.2.10"]
+probe_kind = "tcp"
 
-[target.wake]
+[profiles.workstation.target.wake]
 kind = "udp-wol"
 mac = "02:00:00:00:00:01"
-broadcast = "192.0.2.255"
-port = 9
+broadcasts = ["192.0.2.255", "255.255.255.255"]
+ports = [9, 7]
+attempts = 3
+interval_ms = 250
 
-[ssh]
+[profiles.workstation.ssh]
+alias = "workstation"
 host = "workstation.home.arpa"
 user = "example"
 port = 22
+server_alive_interval = 15
+server_alive_count_max = 3
+control_master = true
+control_persist_secs = 600
 
-[zellij]
+[profiles.workstation.zellij]
 session = "work"
-remote_shell = "~/.local/bin/skiff-shell"
 
-[timeouts]
+[profiles.workstation.clasp]
+enabled = false
+allow_get = false
+allow_open = false
+max_opens = 0
+max_bytes = 1048576
+
+[profiles.workstation.timeouts]
 home_seconds = 10
+probe_ms = 1500
 host_seconds = 90
 ssh_seconds = 30
 reconnect_backoff_seconds = 2
+max_reconnects = 0

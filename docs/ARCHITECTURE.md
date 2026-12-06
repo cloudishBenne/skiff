@@ -11,7 +11,7 @@ Implementation details belong in the owning parent/child issue, crate, tests, an
 flowchart LR
   T[Termux normal shell] --> S[skiff]
   S --> N[Path / readiness orchestration]
-  N --> SSH[OpenSSH]
+  N --> SSH[native russh]
   SSH --> Z[Persistent Zellij session]
   Z --> R[Dedicated remote shell + Starship]
 
@@ -51,7 +51,7 @@ home/private path reachable
   -> Wake-on-LAN only when target+SSH are unavailable
   -> host-ready wait
   -> separate SSH-ready wait
-  -> OpenSSH
+  -> native russh with fail-closed known_hosts verification
   -> attach/create Zellij
 ```
 

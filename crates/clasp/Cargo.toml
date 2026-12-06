@@ -1,11 +1,24 @@
 [package]
 name = "clasp"
-description = "Explicit clipboard bridge for Skiff remote sessions"
+description = "Explicit bounded Android/remote clipboard bridge over SSH Unix-socket forwarding"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+
+[dependencies]
+anstream.workspace = true
+anstyle.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+arboard.workspace = true
+wl-clipboard-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

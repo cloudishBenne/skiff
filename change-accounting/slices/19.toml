@@ -1,0 +1,24 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 19
+pr = 75
+subject = "feat(core): replace OpenSSH helpers with native Rust transport"
+changelog = "changes/19.added.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "feature"
+
+[[target]]
+name = "lla-patch"
+observed = "feature"
+
+[[target]]
+name = "repository"
+observed = "internal"
+
+[[target]]
+name = "skiff"
+observed = "feature"
