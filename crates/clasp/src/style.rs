@@ -311,6 +311,19 @@ impl Renderer {
         )
     }
 
+    /// Creates a renderer targeting `stdout`.
+    #[must_use]
+    pub fn for_stdout(no_color_flag: bool) -> Self {
+        let is_tty = io::stdout().is_terminal();
+        let (no_color_env, term_dumb) = env_color_suppression();
+        Self::with_caps(
+            Palette::load_default(),
+            is_tty,
+            no_color_flag || no_color_env,
+            term_dumb,
+        )
+    }
+
     /// Constructs a renderer with explicit capabilities (pure & deterministic for tests).
     ///
     /// Strict contract: when `!is_tty`, `no_color`, or `term_dumb`, emits **zero ANSI escapes**.
@@ -450,6 +463,21 @@ impl Renderer {
             let _ = writeln!(stderr, "{line}");
         }
         let _ = writeln!(stderr);
+    }
+
+    /// Writes a full framed document to `stdout` with leading and trailing blank line.
+    pub fn emit_stdout_block(&self, lines: &[String]) {
+        let choice = if self.ansi_ok {
+            ColorChoice::Always
+        } else {
+            ColorChoice::Never
+        };
+        let mut stdout = AutoStream::new(io::stdout().lock(), choice);
+        let _ = writeln!(stdout);
+        for line in lines {
+            let _ = writeln!(stdout, "{line}");
+        }
+        let _ = writeln!(stdout);
     }
 }
 

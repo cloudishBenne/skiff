@@ -1,0 +1,16 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 80
+pr = 82
+subject = "fix(core): stdout listings, empty-stdin guard, clip -h wrap"
+changelog = "changes/80.fixed.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "patch"
+
+[[target]]
+name = "skiff"
+observed = "patch"
