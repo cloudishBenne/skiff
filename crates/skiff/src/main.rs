@@ -115,6 +115,7 @@ enum Commands {
     Exec(ExecArgs),
     /// Run clipboard Bash (local/SSH)
     #[command(
+        next_line_help = true,
         long_about = "Execute Bash from clipboard/stdin/arg locally (runclip) or over SSH (sshclip) \
                       and copy the CommonMark transcript."
     )]
@@ -304,6 +305,7 @@ struct ClipArgs {
     #[arg(
         long,
         value_enum,
+        value_name = "BACKEND",
         default_value_t,
         long_help = "Clipboard backend: auto (Termux first), termux, wayland, or x11."
     )]
@@ -317,6 +319,7 @@ struct ClipArgs {
     /// Max captured output bytes
     #[arg(
         long,
+        value_name = "BYTES",
         default_value_t = DEFAULT_CLIP_MAX_BYTES,
         long_help = "Maximum aggregate captured output size in bytes (default 2 MiB)."
     )]
@@ -617,7 +620,7 @@ fn cmd_status(
     } else {
         lines.push(r.next_line(&format!("skiff doctor {name}")));
     }
-    r.emit_stderr_block(&lines);
+    r.emit_stdout_block(&lines);
     Ok(i32::from(!report.ssh_ready))
 }
 
@@ -705,7 +708,7 @@ fn cmd_doctor(
         });
     }
 
-    r.emit_stderr_block(&lines);
+    r.emit_stdout_block(&lines);
     Ok(i32::from(!config_valid))
 }
 
@@ -1570,7 +1573,7 @@ fn cmd_profiles(
             lines.push(r.info_line(&summary));
         }
     }
-    r.emit_stderr_block(&lines);
+    r.emit_stdout_block(&lines);
     Ok(0)
 }
 
@@ -1655,7 +1658,7 @@ fn cmd_sessions(
         "skiff connect {name} -s {}",
         profile.zellij.session
     )));
-    r.emit_stderr_block(&lines);
+    r.emit_stdout_block(&lines);
     Ok(0)
 }
 
@@ -1727,6 +1730,7 @@ fn main() -> ExitCode {
         }
     };
     let renderer = Renderer::for_stderr(cli.no_color);
+    let stdout_renderer = Renderer::for_stdout(cli.no_color);
 
     let result = match cli
         .command
@@ -1748,10 +1752,18 @@ fn main() -> ExitCode {
             cli.verbose,
         ),
         Commands::Clip(sub) => cmd_clip(cli.config.as_deref(), &sub, &renderer, cli.json),
-        Commands::Status(sub) => cmd_status(cli.config.as_deref(), &sub, &renderer, cli.json),
-        Commands::Doctor(sub) => cmd_doctor(cli.config.as_deref(), &sub, &renderer, cli.json),
-        Commands::Profiles(sub) => cmd_profiles(cli.config.as_deref(), &sub, &renderer, cli.json),
-        Commands::Sessions(sub) => cmd_sessions(cli.config.as_deref(), &sub, &renderer, cli.json),
+        Commands::Status(sub) => {
+            cmd_status(cli.config.as_deref(), &sub, &stdout_renderer, cli.json)
+        }
+        Commands::Doctor(sub) => {
+            cmd_doctor(cli.config.as_deref(), &sub, &stdout_renderer, cli.json)
+        }
+        Commands::Profiles(sub) => {
+            cmd_profiles(cli.config.as_deref(), &sub, &stdout_renderer, cli.json)
+        }
+        Commands::Sessions(sub) => {
+            cmd_sessions(cli.config.as_deref(), &sub, &stdout_renderer, cli.json)
+        }
         Commands::Init(sub) => cmd_init(&sub, &renderer, cli.json),
         Commands::Completions(sub) => Ok(cmd_completions(&sub)),
     };
@@ -1822,6 +1834,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clip_short_help_wraps_readably_on_narrow_termux_width() {
+        let err = style_clap_command(Cli::command(), &Palette::default(), false)
+            .term_width(44)
+            .try_get_matches_from(["skiff", "clip", "-h"])
+            .unwrap_err();
+        let rendered = render_clap_error(&err, false);
+        assert!(
+            rendered.contains("--clipboard-backend <BACKEND>"),
+            "expected compact value_name in clip -h:\n{rendered}"
+        );
+        for line in rendered.lines() {
+            assert!(
+                line.chars().count() <= 44,
+                "clip -h line exceeds 44 cols ({} chars): {line:?}",
+                line.chars().count()
+            );
+        }
+        assert!(
+            rendered.lines().count() <= 75,
+            "clip -h wrapped too tall ({} lines):\n{rendered}",
+            rendered.lines().count()
+        );
     }
 
     #[test]

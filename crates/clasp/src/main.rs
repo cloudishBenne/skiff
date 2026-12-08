@@ -149,6 +149,12 @@ enum Commands {
         /// Max payload size in bytes
         #[arg(long, default_value_t = DEFAULT_MAX_BYTES)]
         max_bytes: usize,
+        /// Allow writing 0-byte empty stdin
+        #[arg(
+            long,
+            long_help = "Explicitly allow writing 0-byte empty stdin (otherwise empty stdin fails fail-closed)."
+        )]
+        allow_empty: bool,
     },
     /// Smart copy (broker -> local fallback)
     #[command(
@@ -169,6 +175,12 @@ enum Commands {
             long_help = "Maximum payload size in bytes (clamped to 4 MiB hard ceiling)."
         )]
         max_bytes: usize,
+        /// Allow copying 0-byte empty stdin
+        #[arg(
+            long,
+            long_help = "Explicitly allow copying 0-byte empty stdin (otherwise empty stdin fails fail-closed)."
+        )]
+        allow_empty: bool,
         /// Disable local OS clipboard fallback
         #[arg(
             long,
@@ -368,18 +380,33 @@ fn load_or_create_server_token(token_file: Option<&Path>) -> Result<[u8; TOKEN_L
     generate_token()
 }
 
-fn read_bounded_stdin(max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+fn read_bounded_reader<R: io::Read>(
+    reader: R,
+    max_bytes: usize,
+    allow_empty: bool,
+) -> Result<Vec<u8>, ClaspError> {
     let limit = clamp_max_bytes(max_bytes);
     let mut buf = Vec::new();
     let cap = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
-    io::stdin().take(cap).read_to_end(&mut buf)?;
+    reader.take(cap).read_to_end(&mut buf)?;
     if buf.len() > limit {
         return Err(ClaspError::PayloadTooLarge {
             size: buf.len(),
             limit,
         });
     }
+    if buf.is_empty() && !allow_empty {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty stdin (0 bytes); pass --allow-empty to write an empty clipboard",
+        )
+        .into());
+    }
     Ok(buf)
+}
+
+fn read_bounded_stdin(max_bytes: usize, allow_empty: bool) -> Result<Vec<u8>, ClaspError> {
+    read_bounded_reader(io::stdin(), max_bytes, allow_empty)
 }
 
 fn copy_smart(
@@ -546,8 +573,9 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
             token_file,
             osc52,
             max_bytes,
+            allow_empty,
         } => {
-            let data = read_bounded_stdin(max_bytes)?;
+            let data = read_bounded_stdin(max_bytes, allow_empty)?;
             if osc52 {
                 let seq = osc52_sequence(&data, max_bytes)?;
                 let mut stdout = io::stdout().lock();
@@ -564,11 +592,12 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
             socket,
             token_file,
             max_bytes,
+            allow_empty,
             no_local_fallback,
             osc52_fallback,
             backend,
         } => {
-            let data = read_bounded_stdin(max_bytes)?;
+            let data = read_bounded_stdin(max_bytes, allow_empty)?;
             copy_smart(
                 &data,
                 socket,
@@ -640,7 +669,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, copy_smart};
+    use super::{Cli, copy_smart, read_bounded_reader};
     use clap::CommandFactory;
     use clasp::backend::{BackendKind, ClipboardBackend, MemoryClipboard};
     use clasp::broker::{BrokerPolicy, start_background};
@@ -679,6 +708,8 @@ mod tests {
             vec!["clasp", "-h"],
             vec!["clasp", "--help"],
             vec!["clasp", "serve", "-h"],
+            vec!["clasp", "set", "-h"],
+            vec!["clasp", "copy", "-h"],
             vec!["clasp", "open", "-h"],
         ] {
             let wrapped_err = style_clap_command(Cli::command(), &Palette::default(), false)
@@ -694,6 +725,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empty_stdin_is_rejected_unless_allow_empty_is_set() {
+        let err = read_bounded_reader(&b""[..], DEFAULT_MAX_BYTES, false)
+            .expect_err("0-byte stdin must fail by default");
+        assert!(
+            err.to_string().contains("--allow-empty"),
+            "error should hint --allow-empty: {err}"
+        );
+        let ok = read_bounded_reader(&b""[..], DEFAULT_MAX_BYTES, true)
+            .expect("0-byte stdin must succeed with --allow-empty");
+        assert_eq!(ok, b"");
+        let data = read_bounded_reader(&b"ok"[..], DEFAULT_MAX_BYTES, false)
+            .expect("non-empty stdin must succeed");
+        assert_eq!(data, b"ok");
     }
 
     #[test]
