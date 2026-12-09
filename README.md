@@ -1,4 +1,8 @@
-# Skiff
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/skiff-hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/skiff-hero-light.svg">
+  <img alt="Skiff — Pure-Rust SSH, Wake-on-LAN and Clipboard Bridge" src="docs/assets/skiff-hero-dark.svg" width="100%">
+</picture>
 
 A fast, pure-Rust toolkit for working on Linux machines from **Android (Termux)** or another Linux
 host — no OpenSSH subprocesses, Wake-on-LAN built in, and instant bounded clipboard sync.

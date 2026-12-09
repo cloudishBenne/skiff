@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="Skiff — Pure-Rust SSH, Wake-on-LAN and Clipboard Bridge">
+  <rect x="1" y="1" width="1278" height="398" rx="16" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="2"/>
+  <g fill="none" stroke="#E5E7EB" stroke-width="1.5">
+    <line x1="860" y1="0" x2="860" y2="400"/>
+    <line x1="980" y1="0" x2="980" y2="400"/>
+    <line x1="1100" y1="0" x2="1100" y2="400"/>
+    <line x1="820" y1="120" x2="1280" y2="120"/>
+    <line x1="820" y1="200" x2="1280" y2="200"/>
+    <line x1="820" y1="280" x2="1280" y2="280"/>
+  </g>
+  <g fill="none" stroke-linecap="butt">
+    <path d="M 860 120 L 960 120 C 1020 120 1040 200 1100 200 L 1210 200" stroke="#E5E7EB" stroke-width="3"/>
+    <path d="M 860 280 L 960 280 C 1020 280 1040 200 1100 200" stroke="#E5E7EB" stroke-width="3"/>
+    <path d="M 860 200 L 1210 200" stroke="#D94B18" stroke-width="3.5"/>
+    <circle cx="860" cy="120" r="5" fill="#FFFFFF" stroke="#4B5563" stroke-width="2.5"/>
+    <circle cx="860" cy="200" r="5.5" fill="#D94B18"/>
+    <circle cx="860" cy="280" r="5" fill="#FFFFFF" stroke="#4B5563" stroke-width="2.5"/>
+    <circle cx="1100" cy="200" r="6" fill="#FFFFFF" stroke="#0A0A0A" stroke-width="3"/>
+    <polygon points="1206,192 1222,200 1206,208" fill="#D94B18"/>
+  </g>
+  <g transform="translate(84, 116) scale(2.6)">
+  <path fill="#D94B18" d="M 8.89 8.00 L 20.20 8.00 L 36.20 24.00 L 20.20 40.00 L 8.89 40.00 L 24.89 24.00 Z"/>
+  <path fill="#0A0A0A" d="M 13.00 48.00 L 19.00 48.00 A 12.50 12.50 0 0 0 27.84 44.34 L 48.18 24.00 L 59.49 24.00 L 33.50 50.00 A 20.50 20.50 0 0 1 19.00 56.00 L 5.00 56.00 Z"/>
+  </g>
+  <text x="292" y="198" fill="#0A0A0A" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Inter, sans-serif" font-size="84" font-weight="800" letter-spacing="-3">skiff</text>
+  <text x="296" y="244" fill="#4B5563" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Inter, sans-serif" font-size="23" font-weight="500">Pure-Rust SSH, Wake-on-LAN &amp; Clipboard Bridge</text>
+  <text x="296" y="294" fill="#4B5563" font-family="ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, monospace" font-size="16" font-variant-numeric="tabular-nums">
+    <tspan fill="#D94B18" font-weight="700">33 ms</tspan> warm mux   <tspan fill="#E5E7EB">/</tspan>   <tspan fill="#D94B18" font-weight="700">50 ms</tspan> clipboard   <tspan fill="#E5E7EB">/</tspan>   <tspan fill="#0A0A0A">forbid(unsafe_code)</tspan>
+  </text>
+</svg>
