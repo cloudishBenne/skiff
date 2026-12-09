@@ -129,6 +129,10 @@ file target/aarch64-linux-android/release/skiff target/aarch64-linux-android/rel
 Install atomically on the target host (`cat > bin.new && chmod 755 bin.new && mv -f bin.new bin`)
 and optionally create `runclip`, `sshclip`, and `skiff-wake` symlinks pointing to `skiff`.
 
+## Documentation
+
+- See [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for v1.2 latency benchmarks, mux/roaming invariants, and verification commands.
+
 ## Verification
 
 ```bash
