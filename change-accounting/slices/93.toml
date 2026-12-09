@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 8
+slice = 93
+pr = 94
+subject = "chore(repo): add xtask android-clippy, android-build, deploy, and deps-check"
+changelog = "changes/93.no-changelog.md"
+breaking_evidence = []
+
+[[target]]
+name = "repository"
+observed = "internal"

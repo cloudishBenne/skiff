@@ -1,9 +1,14 @@
 mod change_policy;
+mod tooling;
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+use tooling::{DeployDest, DeployTarget};
+
+const RELEASE_PACKAGES: &[&str] = &["skiff", "clasp"];
 
 fn run(mut command: Command) -> Result<(), String> {
     let display = format!("{command:?}");
@@ -168,9 +173,55 @@ fn change_summary() -> Result<(), String> {
     Ok(())
 }
 
+fn parse_deploy_args(args: &[String]) -> Result<(DeployDest, DeployTarget), String> {
+    let mut iter = args.iter();
+    let mut dest: Option<DeployDest> = None;
+    let mut target: Option<DeployTarget> = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--local" => {
+                if dest.is_some() {
+                    return Err("specify only one of --local or --ssh <host>".to_owned());
+                }
+                dest = Some(DeployDest::Local);
+            }
+            "--ssh" => {
+                if dest.is_some() {
+                    return Err("specify only one of --local or --ssh <host>".to_owned());
+                }
+                let host = iter
+                    .next()
+                    .ok_or_else(|| "--ssh requires a host argument".to_owned())?;
+                tooling::validate_ssh_host(host)?;
+                dest = Some(DeployDest::Ssh(host.clone()));
+            }
+            "--target" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--target requires native, x86-64-v2, or android".to_owned())?;
+                target = Some(DeployTarget::parse(raw)?);
+            }
+            other => return Err(format!("unknown deploy argument: {other}")),
+        }
+    }
+
+    let dest = dest.ok_or_else(|| "deploy requires --local or --ssh <host>".to_owned())?;
+    let target = match (&dest, target) {
+        (_, Some(t)) => t,
+        (DeployDest::Local, None) => DeployTarget::Native,
+        (DeployDest::Ssh(_), None) => {
+            return Err(
+                "deploy --ssh requires explicit --target <native|x86-64-v2|android>".to_owned(),
+            );
+        }
+    };
+    Ok((dest, target))
+}
+
 fn usage() {
     eprintln!(
-        "usage:\n  cargo xtask check\n  cargo xtask pr-policy <pr-number> <exact-pr-title>\n  cargo xtask change-summary"
+        "usage:\n  cargo xtask check\n  cargo xtask pr-policy <pr-number> <exact-pr-title>\n  cargo xtask change-summary\n  cargo xtask android-clippy\n  cargo xtask android-build\n  cargo xtask deploy --local [--target native|x86-64-v2]\n  cargo xtask deploy --ssh <host> --target <native|x86-64-v2|android>\n  cargo xtask deps-check [--strict]"
     );
 }
 
@@ -190,6 +241,27 @@ fn main() -> ExitCode {
             }
         }
         Some("change-summary") if args.next().is_none() => change_summary(),
+        Some("android-clippy") if args.next().is_none() => {
+            repository_root().and_then(|root| tooling::android_clippy(&root, RELEASE_PACKAGES))
+        }
+        Some("android-build") if args.next().is_none() => repository_root()
+            .and_then(|root| tooling::android_build(&root, RELEASE_PACKAGES).map(|_| ())),
+        Some("deploy") => repository_root().and_then(|root| {
+            let rest: Vec<String> = args.collect();
+            let (dest, target) = parse_deploy_args(&rest)?;
+            tooling::deploy(&root, RELEASE_PACKAGES, &dest, target)
+        }),
+        Some("deps-check") => {
+            let strict = match args.next().as_deref() {
+                None => false,
+                Some("--strict") if args.next().is_none() => true,
+                _ => {
+                    usage();
+                    return ExitCode::from(2);
+                }
+            };
+            repository_root().and_then(|root| tooling::deps_check(&root, strict))
+        }
         _ => {
             usage();
             return ExitCode::from(2);
@@ -207,7 +279,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_private_key_material, forbidden_tracked_path};
+    use super::{
+        DeployDest, DeployTarget, contains_private_key_material, forbidden_tracked_path,
+        parse_deploy_args,
+    };
 
     #[test]
     fn rejects_runtime_and_secret_paths() {
@@ -261,5 +336,25 @@ mod tests {
         assert!(!contains_private_key_material(
             b"synthetic documentation without private key material"
         ));
+    }
+
+    #[test]
+    fn deploy_args_require_explicit_target_for_ssh() {
+        let local = parse_deploy_args(&["--local".to_owned()]);
+        assert_eq!(local.ok(), Some((DeployDest::Local, DeployTarget::Native)));
+
+        let ssh_missing_target = parse_deploy_args(&["--ssh".to_owned(), "host".to_owned()]);
+        assert!(ssh_missing_target.is_err());
+
+        let ssh_ok = parse_deploy_args(&[
+            "--ssh".to_owned(),
+            "host".to_owned(),
+            "--target".to_owned(),
+            "android".to_owned(),
+        ]);
+        assert_eq!(
+            ssh_ok.ok(),
+            Some((DeployDest::Ssh("host".to_owned()), DeployTarget::Android))
+        );
     }
 }
