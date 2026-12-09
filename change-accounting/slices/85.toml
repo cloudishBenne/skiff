@@ -1,0 +1,20 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 85
+pr = 86
+subject = "chore(core): document v1.2 performance architecture and update crates"
+changelog = "changes/85.no-changelog.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "internal"
+
+[[target]]
+name = "repository"
+observed = "internal"
+
+[[target]]
+name = "skiff"
+observed = "internal"
