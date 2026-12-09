@@ -26,11 +26,15 @@ flowchart LR
   L --> R
 ```
 
-- **Skiff** owns path convergence, target readiness/WoL, SSH lifecycle, reconnect behavior, and entry
-  into the configured Zellij session. Core owns a configurable remote-entrypoint contract at that
+- **Skiff** owns path convergence, target readiness/WoL, native `russh` lifecycle (parallel route
+  racing + roaming-resilient session multiplexing), reconnect behavior, and entry into the
+  configured Zellij session. On Android, automatic WireGuard activation is delegated to the
+  [WG Tunnel](https://github.com/wgtunnel/wgtunnel) app rather than a custom companion bridge. Core owns a configurable remote-entrypoint contract at that
   boundary; it must be testable with a synthetic/stub entrypoint. Downstream Shell parent #4 owns the
   concrete dedicated Bash/Zellij/Starship environment that is later plugged into that contract.
-- **Clasp** owns the explicit Android/remote clipboard protocol boundary.
+- **Clasp** owns the explicit Android/remote clipboard protocol boundary (including the
+  `termux-native` abstract-socket fast-path on Android). See [`PERFORMANCE.md`](PERFORMANCE.md)
+  for latency benchmarks and mux/roaming invariants.
 - **clasp-zellij** is UX glue for an explicit one-keystroke paste operation; it does not own the
   transport.
 - **patched lla** owns the two-line listing view and per-entry Git status. It is a normal user-shell
