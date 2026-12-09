@@ -17,6 +17,7 @@ russh-config.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
+socket2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true

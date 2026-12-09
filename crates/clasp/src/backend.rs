@@ -115,6 +115,7 @@ impl ChildReapGuard {
                 "clipboard helper already reaped".to_owned(),
             ));
         };
+        let mut poll_ms = 1_u64;
         loop {
             if let Some(status) = child.try_wait()? {
                 self.0 = None;
@@ -127,7 +128,8 @@ impl ChildReapGuard {
                     "clipboard helper timed out".to_owned(),
                 ));
             }
-            thread::sleep(remaining.min(Duration::from_millis(15)));
+            thread::sleep(remaining.min(Duration::from_millis(poll_ms)));
+            poll_ms = (poll_ms * 2).min(15);
         }
     }
 }
@@ -286,8 +288,226 @@ fn command_exists(program: &str) -> bool {
         .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
+#[cfg(target_os = "android")]
+const ANDROID_CMD_BIN: &str = "/system/bin/cmd";
+
+#[cfg(target_os = "android")]
+const TERMUX_API_RECEIVER: &str = "com.termux.api/.TermuxApiReceiver";
+
+/// Direct Android/Termux clipboard backend using `/system/bin/cmd activity broadcast`
+/// and abstract Unix sockets, bypassing the `termux-clipboard-*` shell wrapper and the
+/// `$PREFIX/bin/am` ART-JVM cold start (~15 ms instead of ~350 ms). Falls back to
+/// `CommandClipboard` automatically if `/system/bin/cmd` fails on a given device.
+#[cfg(target_os = "android")]
+struct TermuxNativeClipboard {
+    fallback: Option<CommandClipboard>,
+    timeout: Duration,
+}
+
+#[cfg(target_os = "android")]
+impl TermuxNativeClipboard {
+    fn random_socket_name(prefix: &str) -> Result<String, ClaspError> {
+        use std::fmt::Write as _;
+        let mut bytes = [0_u8; 8];
+        getrandom::fill(&mut bytes)
+            .map_err(|err| ClaspError::ClipboardUnavailable(format!("RNG failed: {err}")))?;
+        let mut name = String::with_capacity(prefix.len() + 16);
+        name.push_str(prefix);
+        for b in bytes {
+            let _ = write!(name, "{b:02x}");
+        }
+        Ok(name)
+    }
+
+    fn bind_abstract(name: &str) -> Result<std::os::unix::net::UnixListener, ClaspError> {
+        use std::os::android::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        let addr = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|err| {
+            ClaspError::ClipboardUnavailable(format!("abstract socket name error: {err}"))
+        })?;
+        UnixListener::bind_addr(&addr).map_err(|err| {
+            ClaspError::ClipboardUnavailable(format!("abstract socket bind failed: {err}"))
+        })
+    }
+
+    fn accept_within(
+        listener: &std::os::unix::net::UnixListener,
+        deadline: Instant,
+    ) -> Result<std::os::unix::net::UnixStream, ClaspError> {
+        listener.set_nonblocking(true)?;
+        let mut sleep_ms = 1_u64;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(ClaspError::ClipboardUnavailable(
+                            "termux-api abstract socket accept timed out".to_owned(),
+                        ));
+                    }
+                    thread::sleep(rem.min(Duration::from_millis(sleep_ms)));
+                    sleep_ms = (sleep_ms * 2).min(8);
+                }
+                Err(err) => return Err(ClaspError::Io(err)),
+            }
+        }
+    }
+
+    fn invoke_native(
+        &self,
+        extra_args: &[&str],
+        stdin_payload: Option<&[u8]>,
+        max_output_bytes: usize,
+    ) -> Result<Vec<u8>, ClaspError> {
+        let deadline = Instant::now() + self.timeout;
+        let in_name = Self::random_socket_name("clasp_in_")?;
+        let out_name = Self::random_socket_name("clasp_out_")?;
+        let in_listener = Self::bind_abstract(&in_name)?;
+        let out_listener = Self::bind_abstract(&out_name)?;
+
+        let feeder = stdin_payload.map(|bytes| {
+            let payload = bytes.to_vec();
+            thread::spawn(move || -> Result<(), ClaspError> {
+                let mut stream = Self::accept_within(&in_listener, deadline)?;
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let _ = stream.set_write_timeout(Some(rem.max(Duration::from_millis(1))));
+                stream.write_all(&payload)?;
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                Ok(())
+            })
+        });
+
+        let spawned = Command::new(ANDROID_CMD_BIN)
+            .args([
+                "activity",
+                "broadcast",
+                "--user",
+                "0",
+                "-n",
+                TERMUX_API_RECEIVER,
+                "--es",
+                "api_method",
+                "Clipboard",
+                "--es",
+                "socket_input",
+                &in_name,
+                "--es",
+                "socket_output",
+                &out_name,
+            ])
+            .args(extra_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                ClaspError::ClipboardUnavailable(format!(
+                    "failed to spawn {ANDROID_CMD_BIN}: {err}"
+                ))
+            })?;
+        let mut guard = ChildReapGuard::new(spawned);
+
+        let stream = match Self::accept_within(&out_listener, deadline) {
+            Ok(s) => s,
+            Err(err) => {
+                guard.kill_and_reap();
+                return Err(err);
+            }
+        };
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            guard.kill_and_reap();
+            return Err(ClaspError::ClipboardUnavailable(
+                "termux-api clipboard read timed out".to_owned(),
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        let mut buf = Vec::new();
+        let cap = u64::try_from(max_output_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+        if let Err(err) = stream.take(cap).read_to_end(&mut buf) {
+            guard.kill_and_reap();
+            return Err(ClaspError::Io(err));
+        }
+        if buf.len() > max_output_bytes {
+            guard.kill_and_reap();
+            return Err(ClaspError::PayloadTooLarge {
+                size: buf.len(),
+                limit: max_output_bytes,
+            });
+        }
+        if let Some(handle) = feeder {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    guard.kill_and_reap();
+                    return Err(err);
+                }
+                Err(_) => {
+                    guard.kill_and_reap();
+                    return Err(ClaspError::ClipboardUnavailable(
+                        "termux-api input feeder panicked".to_owned(),
+                    ));
+                }
+            }
+        }
+        let status = guard.wait_until(deadline)?;
+        if !status.success() {
+            return Err(ClaspError::ClipboardUnavailable(format!(
+                "{ANDROID_CMD_BIN} exited with {status}"
+            )));
+        }
+        Ok(buf)
+    }
+}
+
+#[cfg(target_os = "android")]
+impl ClipboardBackend for TermuxNativeClipboard {
+    fn name(&self) -> &'static str {
+        "termux-native"
+    }
+
+    fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+        let limit = clamp_max_bytes(max_bytes);
+        match self.invoke_native(&[], None, limit) {
+            Ok(bytes) => Ok(bytes),
+            Err(err @ ClaspError::PayloadTooLarge { .. }) => Err(err),
+            Err(err) => self.fallback.as_ref().map_or(Err(err), |fb| fb.get(limit)),
+        }
+    }
+
+    fn set(&self, data: &[u8]) -> Result<(), ClaspError> {
+        match self.invoke_native(
+            &["--es", "api_version", "2", "--ez", "set", "true"],
+            Some(data),
+            4096,
+        ) {
+            Ok(_) => Ok(()),
+            Err(err) => self.fallback.as_ref().map_or(Err(err), |fb| fb.set(data)),
+        }
+    }
+}
+
 fn make_termux() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
-    if !command_exists("termux-clipboard-get") || !command_exists("termux-clipboard-set") {
+    let has_wrappers =
+        command_exists("termux-clipboard-get") && command_exists("termux-clipboard-set");
+    #[cfg(target_os = "android")]
+    if Path::new(ANDROID_CMD_BIN).is_file() {
+        let fallback = has_wrappers.then_some(CommandClipboard {
+            name: "termux",
+            get_cmd: ("termux-clipboard-get", &[]),
+            set_cmd: ("termux-clipboard-set", &[]),
+            timeout: HELPER_TIMEOUT,
+        });
+        return Ok(Box::new(TermuxNativeClipboard {
+            fallback,
+            timeout: HELPER_TIMEOUT,
+        }));
+    }
+    if !has_wrappers {
         return Err(ClaspError::ClipboardUnavailable(
             "termux-clipboard-get/set not found in PATH (install termux-api)".to_owned(),
         ));

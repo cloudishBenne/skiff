@@ -382,7 +382,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clasp"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anstream 0.6.21",
  "anstyle",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "clasp-zellij"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "clipboard-win"
@@ -2111,7 +2111,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "skiff"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "clasp",
@@ -2122,6 +2122,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "socket2",
  "tempfile",
  "tokio",
  "toml",
@@ -2795,7 +2796,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xtask"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "toml",
 ]

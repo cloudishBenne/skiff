@@ -500,20 +500,31 @@ fn load_profile(
     load_profile_strict(config_override, profile_req).map_err(|e| e.to_string())
 }
 
-fn probe_status(name: &str, profile: &ProfileConfig) -> StatusReport {
+fn probe_status_with_home(
+    name: &str,
+    profile: &ProfileConfig,
+    known_home_ok: Option<bool>,
+) -> StatusReport {
     let prober = SystemProber;
     let timeout = Duration::from_millis(profile.timeouts.probe_ms);
-    let home_ok = prober.probe_home(&profile.home, timeout);
     let candidates = profile
         .target
         .candidate_hosts(profile.ssh.host.as_deref().or(profile.ssh.alias.as_deref()));
     let ssh_port = profile.ssh.port;
     let probe_port = profile.target.probe_port.unwrap_or(ssh_port);
 
-    let host_probe = if home_ok {
-        prober.probe_hosts(&candidates, probe_port, ssh_port, timeout)
-    } else {
-        None
+    let (home_ok, host_probe) = match known_home_ok {
+        Some(false) => (false, None),
+        Some(true) => (
+            true,
+            prober.probe_hosts(&candidates, probe_port, ssh_port, timeout),
+        ),
+        None => std::thread::scope(|scope| {
+            let home_handle = scope.spawn(|| prober.probe_home(&profile.home, timeout));
+            let host_probe = prober.probe_hosts(&candidates, probe_port, ssh_port, timeout);
+            let home_ok = home_handle.join().unwrap_or(false);
+            (home_ok, if home_ok { host_probe } else { None })
+        }),
     };
 
     let resolved_host = host_probe.as_ref().map(|r| r.host.clone());
@@ -528,6 +539,10 @@ fn probe_status(name: &str, profile: &ProfileConfig) -> StatusReport {
         ssh_destination,
         wol_configured: profile.target.wake.is_some(),
     }
+}
+
+fn probe_status(name: &str, profile: &ProfileConfig) -> StatusReport {
+    probe_status_with_home(name, profile, None)
 }
 
 fn cmd_init(args: &InitArgs, r: &Renderer, json: bool) -> Result<i32, String> {
@@ -1472,6 +1487,55 @@ fn cmd_exec(
     }
 }
 
+fn probe_profiles_concurrent(entries: &[(String, ProfileConfig)]) -> Vec<Option<StatusReport>> {
+    // Deduplicate identical home-path probes across profiles and probe all targets concurrently.
+    let mut unique_homes: Vec<skiff::config::HomeConfig> = Vec::new();
+    let mut home_idx_per_entry: Vec<usize> = Vec::with_capacity(entries.len());
+    for (_, profile) in entries {
+        let idx = if let Some(pos) = unique_homes.iter().position(|h| {
+            h.probe_kind == profile.home.probe_kind
+                && h.probe_host == profile.home.probe_host
+                && h.probe_port == profile.home.probe_port
+        }) {
+            pos
+        } else {
+            unique_homes.push(profile.home.clone());
+            unique_homes.len() - 1
+        };
+        home_idx_per_entry.push(idx);
+    }
+    let max_probe_ms = entries
+        .iter()
+        .map(|(_, p)| p.timeouts.probe_ms)
+        .max()
+        .unwrap_or(1500);
+    let home_timeout = Duration::from_millis(max_probe_ms);
+    let home_results: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = unique_homes
+            .iter()
+            .map(|home| scope.spawn(move || SystemProber.probe_home(home, home_timeout)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(false))
+            .collect()
+    });
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = entries
+            .iter()
+            .zip(home_idx_per_entry.iter())
+            .map(|((name, profile), &home_idx)| {
+                let home_ok = home_results[home_idx];
+                scope.spawn(move || Some(probe_status_with_home(name, profile, Some(home_ok))))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(None))
+            .collect()
+    })
+}
+
 fn cmd_profiles(
     config: Option<&Path>,
     args: &ProfilesArgs,
@@ -1498,10 +1562,16 @@ fn cmd_profiles(
         def
     };
 
+    let probed_statuses: Vec<Option<StatusReport>> = if args.probe {
+        probe_profiles_concurrent(&entries)
+    } else {
+        (0..entries.len()).map(|_| None).collect()
+    };
+
     let summaries: Vec<ProfileSummary> = entries
         .into_iter()
-        .map(|(name, profile)| {
-            let status = args.probe.then(|| probe_status(&name, &profile));
+        .zip(probed_statuses)
+        .map(|((name, profile), status)| {
             let hosts = profile
                 .target
                 .candidate_hosts(profile.ssh.host.as_deref().or(profile.ssh.alias.as_deref()));
@@ -1718,6 +1788,9 @@ fn rewrite_multicall_args(raw: Vec<String>) -> Vec<String> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = skiff::mux::run_mux_daemon_if_requested() {
+        return code;
+    }
     if let Some(code) = clasp::backend::run_native_owner_if_requested() {
         return code;
     }
