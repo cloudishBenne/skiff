@@ -8,6 +8,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts_path};
 use russh::{Channel, ChannelMsg, ChannelOpenFailure, Disconnect};
 use signal_hook::consts::{SIGINT, SIGTERM};
+use socket2::{SockRef, TcpKeepalive};
 use std::env;
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -24,12 +25,14 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 const TRANSPORT_EXIT_CODE: i32 = 255;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-route TCP budget when a profile declares several network routes.
 const ROUTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounded kernel TCP retransmit ceiling against half-open Wi-Fi/5G/WireGuard blackholes.
+const TCP_USER_TIMEOUT_SECS: u64 = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownSignal {
@@ -82,6 +85,11 @@ pub struct NativeStatus {
 }
 
 impl NativeStatus {
+    #[must_use]
+    pub(crate) const fn from_code(code: i32) -> Self {
+        Self { code }
+    }
+
     #[must_use]
     pub const fn code(self) -> Option<i32> {
         Some(self.code)
@@ -565,13 +573,13 @@ pub fn build_remote_entrypoint(
 
 #[derive(Clone)]
 pub struct NativeCommand {
-    ssh: SshConfig,
-    target: String,
-    remote_command: String,
-    allocate_pty: bool,
-    input: Option<Vec<u8>>,
-    local_forwards: Vec<LoopbackForward>,
-    clasp: Option<ClaspCommandSpec>,
+    pub(crate) ssh: SshConfig,
+    pub(crate) target: String,
+    pub(crate) remote_command: String,
+    pub(crate) allocate_pty: bool,
+    pub(crate) input: Option<Vec<u8>>,
+    pub(crate) local_forwards: Vec<LoopbackForward>,
+    pub(crate) clasp: Option<ClaspCommandSpec>,
 }
 
 impl fmt::Debug for NativeCommand {
@@ -607,7 +615,7 @@ impl NativeCommand {
     /// # Errors
     /// Returns an error for runtime, connection, authentication, or channel failures.
     pub fn run_capture(&mut self) -> Result<NativeOutput, String> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| format!("failed to create async runtime: {err}"))?;
@@ -625,7 +633,7 @@ impl NativeCommand {
         if let Some(code) = signal.exit_code() {
             return Ok(WaitOutcome::Interrupted(code));
         }
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| format!("failed to create async runtime: {err}"))?;
@@ -802,7 +810,7 @@ pub fn build_clip_native_command(
 }
 
 #[derive(Clone, Copy)]
-enum RunMode {
+pub(crate) enum RunMode {
     Live,
     Capture,
 }
@@ -814,7 +822,7 @@ struct ForwardBinding {
 }
 
 #[derive(Clone)]
-struct ClientHandler {
+pub(crate) struct ClientHandler {
     host: String,
     port: u16,
     known_hosts: PathBuf,
@@ -868,22 +876,22 @@ impl client::Handler for ClientHandler {
 }
 
 #[derive(Clone, Debug)]
-struct ResolvedTarget {
-    alias: String,
-    host: String,
-    port: u16,
-    user: String,
-    identity_files: Vec<PathBuf>,
-    known_hosts: PathBuf,
-    proxy_jump: Option<String>,
-    keepalive_interval: u16,
-    keepalive_max: u8,
+pub(crate) struct ResolvedTarget {
+    pub(crate) alias: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) identity_files: Vec<PathBuf>,
+    pub(crate) known_hosts: PathBuf,
+    pub(crate) proxy_jump: Option<String>,
+    pub(crate) keepalive_interval: u16,
+    pub(crate) keepalive_max: u8,
     /// Profile routes replacing a configured `ProxyCommand`; empty means connect to `host`.
-    routes: Vec<String>,
+    pub(crate) routes: Vec<String>,
 }
 
 impl ResolvedTarget {
-    fn resolve(ssh: &SshConfig, target: &str) -> Result<Self, String> {
+    pub(crate) fn resolve(ssh: &SshConfig, target: &str) -> Result<Self, String> {
         validate_native_extra_args(&ssh.extra_args)?;
         let (target_user, raw_target) = split_user_host(target);
         let alias = ssh.alias.as_deref().unwrap_or(raw_target).to_owned();
@@ -1045,14 +1053,14 @@ fn proxy_jump_from_extra(args: &[String]) -> Option<String> {
     None
 }
 
-struct NativeSession {
-    handle: Arc<AsyncMutex<Handle<ClientHandler>>>,
+pub(crate) struct NativeSession {
+    pub(crate) handle: Arc<AsyncMutex<Handle<ClientHandler>>>,
     forward: Arc<RwLock<Option<ForwardBinding>>>,
     jump_handles: Vec<Handle<ClientHandler>>,
 }
 
 impl NativeSession {
-    async fn connect(ssh: &SshConfig, target: &str) -> Result<Self, String> {
+    pub(crate) async fn connect(ssh: &SshConfig, target: &str) -> Result<Self, String> {
         let resolved = ResolvedTarget::resolve(ssh, target)?;
         let forward = Arc::new(RwLock::new(None));
         if let Some(jump) = resolved.proxy_jump.as_deref() {
@@ -1109,32 +1117,22 @@ impl NativeSession {
                 jump_handles: vec![jump_handle],
             });
         }
-        let mut handle = if resolved.routes.is_empty() {
-            tokio::time::timeout(
-                DEFAULT_CONNECT_TIMEOUT,
-                client::connect(
-                    resolved.client_config(),
-                    (resolved.host.as_str(), resolved.port),
-                    resolved.handler(Arc::clone(&forward)),
-                ),
-            )
-            .await
-            .map_err(|_| "SSH connection timed out".to_owned())?
-            .map_err(|err| format!("SSH connection failed: {err}"))?
+        let stream = if resolved.routes.is_empty() {
+            connect_tcp_hardened(&resolved.host, resolved.port, DEFAULT_CONNECT_TIMEOUT).await?
         } else {
-            let stream = connect_first_route(&resolved.routes, resolved.port).await?;
-            tokio::time::timeout(
-                DEFAULT_CONNECT_TIMEOUT,
-                client::connect_stream(
-                    resolved.client_config(),
-                    stream,
-                    resolved.handler(Arc::clone(&forward)),
-                ),
-            )
-            .await
-            .map_err(|_| "SSH connection timed out".to_owned())?
-            .map_err(|err| format!("SSH connection failed: {err}"))?
+            connect_first_route(&resolved.routes, resolved.port).await?
         };
+        let mut handle = tokio::time::timeout(
+            DEFAULT_CONNECT_TIMEOUT,
+            client::connect_stream(
+                resolved.client_config(),
+                stream,
+                resolved.handler(Arc::clone(&forward)),
+            ),
+        )
+        .await
+        .map_err(|_| "SSH connection timed out".to_owned())?
+        .map_err(|err| format!("SSH connection failed: {err}"))?;
         authenticate(&mut handle, &resolved).await?;
         Ok(Self {
             handle: Arc::new(AsyncMutex::new(handle)),
@@ -1156,16 +1154,57 @@ impl NativeSession {
     }
 }
 
-/// Opens TCP to the first reachable profile route (in declared order).
-async fn connect_first_route(routes: &[String], port: u16) -> Result<TcpStream, String> {
-    for route in routes {
-        if let Ok(Ok(stream)) = tokio::time::timeout(
-            ROUTE_CONNECT_TIMEOUT,
-            TcpStream::connect((route.as_str(), port)),
-        )
+/// Configures `TCP_NODELAY`, `SO_KEEPALIVE`, and Linux/Android `TCP_USER_TIMEOUT` so
+/// roaming Wi-Fi/5G/WireGuard blackholes fail fast instead of hanging for minutes.
+pub(crate) fn harden_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(3));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let _ = sock.set_tcp_user_timeout(Some(Duration::from_secs(TCP_USER_TIMEOUT_SECS)));
+}
+
+async fn connect_tcp_hardened(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let stream = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
         .await
-        {
-            let _ = stream.set_nodelay(true);
+        .map_err(|_| "SSH connection timed out".to_owned())?
+        .map_err(|err| format!("SSH connection failed: {err}"))?;
+    harden_tcp_stream(&stream);
+    Ok(stream)
+}
+
+/// Races all declared profile routes concurrently (Happy-Eyeballs style) and returns
+/// the first TCP stream that connects, eliminating sequential DNS-miss / dead-route stalls.
+async fn connect_first_route(routes: &[String], port: u16) -> Result<TcpStream, String> {
+    if routes.len() == 1 {
+        return connect_tcp_hardened(&routes[0], port, ROUTE_CONNECT_TIMEOUT).await;
+    }
+    let mut set = JoinSet::new();
+    for route in routes {
+        let route = route.clone();
+        set.spawn(async move {
+            tokio::time::timeout(
+                ROUTE_CONNECT_TIMEOUT,
+                TcpStream::connect((route.as_str(), port)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(stream)) = joined {
+            set.abort_all();
+            harden_tcp_stream(&stream);
             return Ok(stream);
         }
     }
@@ -1179,19 +1218,32 @@ async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     target: &ResolvedTarget,
 ) -> Result<(), String> {
+    let mut cached_rsa_hash: Option<Option<russh::keys::HashAlg>> = None;
     #[cfg(unix)]
-    if let Ok(mut agent) = AgentClient::connect_env().await {
+    if env::var_os("SSH_AUTH_SOCK").is_some()
+        && let Ok(mut agent) = AgentClient::connect_env().await
+    {
         if let Some(binding) = handle.agent_session_binding() {
             let _ = agent.bind_session(binding, false).await;
         }
         if let Ok(identities) = agent.request_identities().await {
             for identity in identities {
                 let key = identity.public_key().into_owned();
-                let hash = handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .map_err(|err| format!("failed to negotiate RSA hash: {err}"))?
-                    .flatten();
+                let hash = if key.algorithm().is_rsa() {
+                    if let Some(cached) = cached_rsa_hash {
+                        cached
+                    } else {
+                        let negotiated = handle
+                            .best_supported_rsa_hash()
+                            .await
+                            .map_err(|err| format!("failed to negotiate RSA hash: {err}"))?
+                            .flatten();
+                        cached_rsa_hash = Some(negotiated);
+                        negotiated
+                    }
+                } else {
+                    None
+                };
                 match handle
                     .authenticate_publickey_with(target.user.clone(), key, hash, &mut agent)
                     .await
@@ -1206,11 +1258,21 @@ async fn authenticate(
         let Ok(key) = russh::keys::load_secret_key(path, None) else {
             continue;
         };
-        let hash = handle
-            .best_supported_rsa_hash()
-            .await
-            .map_err(|err| format!("failed to negotiate RSA hash: {err}"))?
-            .flatten();
+        let hash = if key.algorithm().is_rsa() {
+            if let Some(cached) = cached_rsa_hash {
+                cached
+            } else {
+                let negotiated = handle
+                    .best_supported_rsa_hash()
+                    .await
+                    .map_err(|err| format!("failed to negotiate RSA hash: {err}"))?
+                    .flatten();
+                cached_rsa_hash = Some(negotiated);
+                negotiated
+            }
+        } else {
+            None
+        };
         let result = handle
             .authenticate_publickey(
                 target.user.clone(),
@@ -1233,6 +1295,11 @@ async fn run_native(
     mode: RunMode,
     signal: &ShutdownSignal,
 ) -> Result<NativeOutput, String> {
+    match crate::mux::try_run_via_mux(&command, mode, signal).await {
+        crate::mux::MuxAttempt::Completed(output) => return Ok(output),
+        crate::mux::MuxAttempt::Fatal(err) => return Err(err),
+        crate::mux::MuxAttempt::Skip | crate::mux::MuxAttempt::Fallback => {}
+    }
     let mut session = NativeSession::connect(&command.ssh, &command.target).await?;
     let mut remote_clasp_socket = None;
     if let Some(spec) = command.clasp.as_ref() {
@@ -1263,19 +1330,9 @@ async fn prepare_native_clasp(
     session: &mut NativeSession,
     spec: &ClaspCommandSpec,
 ) -> Result<String, String> {
-    let home = exec_capture(Arc::clone(&session.handle), "printf '%s' \"$HOME\"", None).await?;
-    if !home.status.success() {
-        return Err("failed to resolve remote HOME for Clasp".to_owned());
-    }
-    let remote_home =
-        String::from_utf8(home.stdout).map_err(|_| "remote HOME is not valid UTF-8".to_owned())?;
-    if !remote_home.starts_with('/') || remote_home.contains(['\n', '\r', '\0']) {
-        return Err("remote HOME returned an invalid absolute path".to_owned());
-    }
-    let remote_dir = format!("{remote_home}/.cache/skiff");
-    let remote_socket = format!("{remote_dir}/clasp-{}.sock", spec.session_id);
+    // Provision the remote token/symlinks and return `$HOME` in a single SSH exec roundtrip.
     let provision = format!(
-        "umask 077 && dir=\"$HOME/.cache/skiff\" && mkdir -p \"$dir\" && chmod 700 \"$dir\" && tok=\"$dir/clasp-{}.tok\" && cat > \"$tok\" && chmod 600 \"$tok\" && ln -sfn \"$dir/clasp-{}.sock\" \"$dir/clasp-current.sock\" && cp -f \"$tok\" \"$dir/clasp-current.tok.tmp\" && chmod 600 \"$dir/clasp-current.tok.tmp\" && mv -f \"$dir/clasp-current.tok.tmp\" \"$dir/clasp-current.tok\"",
+        "umask 077 && dir=\"$HOME/.cache/skiff\" && mkdir -p \"$dir\" && chmod 700 \"$dir\" && tok=\"$dir/clasp-{}.tok\" && cat > \"$tok\" && chmod 600 \"$tok\" && ln -sfn \"$dir/clasp-{}.sock\" \"$dir/clasp-current.sock\" && cp -f \"$tok\" \"$dir/clasp-current.tok.tmp\" && chmod 600 \"$dir/clasp-current.tok.tmp\" && mv -f \"$dir/clasp-current.tok.tmp\" \"$dir/clasp-current.tok\" && printf '%s' \"$HOME\"",
         spec.session_id, spec.session_id
     );
     let token = format!("{}\n", spec.token_hex);
@@ -1291,6 +1348,13 @@ async fn prepare_native_clasp(
             provisioned.status
         ));
     }
+    let remote_home = String::from_utf8(provisioned.stdout)
+        .map_err(|_| "remote HOME is not valid UTF-8".to_owned())?;
+    if !remote_home.starts_with('/') || remote_home.contains(['\n', '\r', '\0']) {
+        return Err("remote HOME returned an invalid absolute path".to_owned());
+    }
+    let remote_dir = format!("{remote_home}/.cache/skiff");
+    let remote_socket = format!("{remote_dir}/clasp-{}.sock", spec.session_id);
     if let Ok(mut guard) = session.forward.write() {
         *guard = Some(ForwardBinding {
             remote_socket: remote_socket.clone(),
