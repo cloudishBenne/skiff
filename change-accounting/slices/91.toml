@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 8
+slice = 91
+pr = 92
+subject = "docs(repo): add pure-SVG brand marks and adaptive README hero"
+changelog = "changes/91.no-changelog.md"
+breaking_evidence = []
+
+[[target]]
+name = "repository"
+observed = "internal"
