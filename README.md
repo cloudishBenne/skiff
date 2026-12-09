@@ -18,6 +18,7 @@ clipboard bridging (`clasp`).
     handshakes. Enforces bounded channel-open ceilings and `TCP_USER_TIMEOUT=4s` against Wi-Fi/5G/VPN
     blackholes, evicts stale sockets deterministically, keeps interactive TTY/`--clasp`/`-L` sessions
     isolated, and can be bypassed anytime with `SKIFF_NO_MUX=1`.
+  - **Android VPN / WireGuard:** automatic tunnel activation is intentionally delegated to the Android [WG Tunnel](https://github.com/wgtunnel/wgtunnel) app (auto-tunnel on untrusted Wi-Fi/mobile networks); `skiff` verifies home-path reachability without requiring a custom VPN companion app.
   - `skiff wake [PROFILE]` — pure-Rust multi-broadcast Wake-on-LAN with dual-boot multi-host
     probing.
   - `skiff exec [PROFILE] [--wake] [-t] [--clasp --allow-clasp-open] [-L <SPEC>] [--wake-lock] -- <CMD...>` — safely execute single remote commands over
@@ -131,6 +132,7 @@ and optionally create `runclip`, `sshclip`, and `skiff-wake` symlinks pointing t
 
 ## Documentation
 
+- See [`SECURITY.md`](SECURITY.md) for the trust model and private vulnerability reporting.
 - See [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for v1.2 latency benchmarks, mux/roaming invariants, and verification commands.
 
 ## Verification

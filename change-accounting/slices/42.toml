@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 8
+slice = 42
+pr = 87
+subject = "chore(repo): add SECURITY.md, refresh v1.2 changelog and architecture docs"
+changelog = "changes/42.no-changelog.md"
+breaking_evidence = []
+
+[[target]]
+name = "repository"
+observed = "internal"
