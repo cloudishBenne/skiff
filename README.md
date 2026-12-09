@@ -1,88 +1,120 @@
-# Skiff v1.2
+# Skiff
 
-Skiff is a Rust workspace unifying resilient remote-shell orchestration (`skiff`), pure-Rust
-Wake-on-LAN (`skiff wake`), safe remote command execution (`skiff exec`), local/SSH clipboard Bash
-execution (`skiff clip`, replacing `runclip` and `sshclip`), and explicit bounded Android/remote
-clipboard bridging (`clasp`).
+A fast, pure-Rust toolkit for working on Linux machines from **Android (Termux)** or another Linux
+host — no OpenSSH subprocesses, Wake-on-LAN built in, and instant bounded clipboard sync.
 
-## Highlights
+- **Two binaries, zero runtime bloat:** `skiff` (SSH/WoL/Zellij orchestrator + clipboard script
+  runner) and `clasp` (bounded clipboard & URL bridge).
+- **100% safe Rust (`#![forbid(unsafe_code)]`):** native `russh` transport with fail-closed
+  `known_hosts`, parallel route racing, and a roaming-resilient session multiplexer.
+- **Built for daily Termux <-> Linux workflows:** ~33 ms warm remote commands, ~50 ms Android
+  clipboard writes, and ~72 ms end-to-end `sshclip` runs.
 
-- **Single daily-driver Rust CLI (`skiff`):**
-  - `skiff` / `skiff connect [PROFILE]` — prerequisite-driven convergence:
-    `home path -> concurrent host/SSH probes -> UDP WoL (only if offline) -> distinct host wait -> distinct SSH wait -> native russh (fail-closed known_hosts + parallel route racing + TCP_USER_TIMEOUT roaming hardening + Clasp forwarding) -> persistent Zellij session`
-    with automatic transport-loss reconvergence (`exit 255`).
-  - **Roaming-resilient pure-Rust `russh` session multiplexer (`control_master` / `control_persist_secs`):**
-    keeps an authenticated `russh` session warm per target over an owner-only (`0600`) Unix socket
-    inside a verified `0700` runtime directory so repeated non-interactive `skiff exec`, `sshclip`,
-    and `skiff sessions` calls open a fresh SSH channel directly instead of repeating full TCP/KEX/auth
-    handshakes. Enforces bounded channel-open ceilings and `TCP_USER_TIMEOUT=4s` against Wi-Fi/5G/VPN
-    blackholes, evicts stale sockets deterministically, keeps interactive TTY/`--clasp`/`-L` sessions
-    isolated, and can be bypassed anytime with `SKIFF_NO_MUX=1`.
-  - **Android VPN / WireGuard:** automatic tunnel activation is intentionally delegated to the Android [WG Tunnel](https://github.com/wgtunnel/wgtunnel) app (auto-tunnel on untrusted Wi-Fi/mobile networks); `skiff` verifies home-path reachability without requiring a custom VPN companion app.
-  - `skiff wake [PROFILE]` — pure-Rust multi-broadcast Wake-on-LAN with dual-boot multi-host
-    probing.
-  - `skiff exec [PROFILE] [--wake] [-t] [--clasp --allow-clasp-open] [-L <SPEC>] [--wake-lock] -- <CMD...>` — safely execute single remote commands over
-    SSH with POSIX per-arg quoting, 1-RTT Clasp provisioning + `BROWSER='clasp open'`, loopback-only
-    `-L` OAuth callback tunnels, optional `termux-wake-lock`, and exact exit-code passthrough.
-  - `skiff clip [--local | --ssh] [-t|--tty] [--target PROFILE] [SCRIPT]` — unified local + remote
-    Bash runner with live output streaming, collision-proof CommonMark tilde fences, interactive
-    `-t`/`--tty` mode (real TTY for `sudo`/passkey prompts without copying live terminal I/O),
-    automatic secret redaction (`--no-redact` opt-out), `--no-source`, `--sanitize-urls`, local &
-    remote nesting guards, and exact aggregate capture bounds (replaces both `runclip` and
-    `sshclip`; `runclip --ssh` and `sshclip --local` override cleanly).
-  - `skiff profiles [--probe]` (`ls`), `skiff sessions [PROFILE]`, `skiff status [PROFILE]`,
-    `skiff doctor [PROFILE]` — concurrent deduplicated probing, structured human output
-    (`CLI_STYLE.md`), and strict `--json` machine output.
-  - `skiff init` — generates a clean `0600` `~/.config/skiff/config.toml` from synthetic defaults.
-  - `skiff completions <bash|fish|zsh>` — zero-dependency shell completions with dynamic profile
-    lookup.
-  - **Multi-call symlinks:** symlinks named `runclip`, `sshclip`, or `skiff-wake` pointing to
-    `skiff` dispatch directly into the matching subcommand.
-- **Explicit Clipboard Bridge (`clasp`):**
-  - Mode-`0600` local Unix-domain socket inside an owner-only `0700` directory forwarded over SSH
-    `-R` (never exposes a LAN TCP port).
-  - Constant-time 32-byte CSPRNG session token authentication (atomically created `0600`, never
-    passed in `argv`), authenticated before payload allocation, with bounded concurrent handlers.
-  - Default **set-only** broker (`allow_get = false`, `allow_open = false`); enabling reads
-    (`--allow-get`) or remote browser dispatch (`--allow-open`) requires a positive finite budget
-    (`--max-gets` default `1`, `--max-opens` default `3`).
-  - **Native Android/Termux clipboard fast-path (`termux-native`):** on `aarch64-linux-android`,
-    `clasp` communicates directly with `com.termux.api/.TermuxApiReceiver` over abstract Unix
-    sockets via `/system/bin/cmd activity broadcast`, avoiding the shell wrapper and ART-JVM cold
-    start while falling back automatically to `termux-clipboard-get`/`termux-clipboard-set` if
-    `/system/bin/cmd` is unavailable.
-  - **`clasp open <URL>`:** strictly allowlists `https://` and loopback `http://127.0.0.1:<port>` /
-    `localhost:<port>` / `[::1]:<port>` (rejecting `file://`, `javascript:`, `intent:`, userinfo,
-    control/bidi characters, and non-loopback HTTP), launches `termux-open-url` / `xdg-open` /
-    macOS `open` directly via `argv` (never a shell), and never echoes URL hosts, paths, queries,
-    or fragments to stderr/logs/`--json` (emitting scheme-only status). When `skiff connect`/`exec`
-    runs with `--clasp --allow-clasp-open`, `BROWSER='clasp open'` is exported remotely alongside
-    loopback-only `-L` port forwarding.
-  - **`clasp copy` (Zellij `copy_command "clasp copy"`):** seamlessly routes copies to an active
-    Clasp broker (`$HOME/.cache/skiff/clasp-current.sock` / `$XDG_RUNTIME_DIR/skiff/...`) when
-    connected remotely, and falls back to pure-Rust Wayland/X11 clipboard access or native Android
-    clipboard when sitting locally. On X11/Wayland the same binary keeps serving the selection as a
-    detached owner until another application copies, so content survives short-lived `clasp copy` /
-    `skiff clip` processes.
-  - Hard 4 MiB ceiling, zero clipboard logging, plus `--osc52`.
+## What's inside
 
-## Public-repository safety
+| Binary / Symlink | What it does |
+| --- | --- |
+| `skiff` | Converges network path -> Wake-on-LAN (only if offline) -> native SSH -> persistent Zellij session, with automatic reconnect on transport drop. |
+| `skiff exec` | Runs a single remote command safely (POSIX per-arg quoting, warm session mux, optional `--wake`, `-t` TTY, `--clasp`, loopback `-L` tunnels). |
+| `runclip` / `sshclip` | Multi-call symlinks to `skiff clip` (`--local` / `--ssh`). Executes Bash from your clipboard, redacts secrets, and copies a fenced transcript back. |
+| `clasp` | Forwards a token-authenticated Unix socket over SSH `-R` for remote-to-phone `clasp copy`, opt-in `clasp get`, and opt-in `clasp open <url>`. |
 
-- Real topology, MAC addresses, hostnames, SSH identities, and credentials live exclusively outside
-  this repository in `~/.config/skiff/config.toml` (mode `0600`, write-trust verified on load).
-- [`config.example.toml`](config.example.toml) uses RFC-reserved synthetic values only.
-- `unsafe_code = "forbid"` workspace-wide; `cargo xtask check` enforces public-repo secret scanning,
-  `rustfmt`, `clippy::pedantic -D warnings`, and the full workspace test suite.
-
-## Quick start
+## Everyday commands
 
 ```bash
-cargo build --release --workspace
-skiff init
-skiff doctor
-skiff profiles --probe
+# Connect to your default host (wakes via WoL if needed, attaches to Zellij)
 skiff
+skiff connect workstation --clasp --allow-clasp-open
+
+# Run one-off remote commands (reuses warm russh mux automatically)
+skiff exec workstation -- uname -a
+SKIFF_NO_MUX=1 skiff exec workstation -- true   # force cold SSH session
+
+# Execute a Bash snippet from your clipboard locally or remotely
+runclip                     # local (Termux or Linux)
+sshclip                     # default remote profile
+sshclip --target laptop     # explicit profile
+sshclip -t                  # interactive TTY (sudo/passkey; never copies live I/O)
+
+# Copy remote output back to your phone/local clipboard (great as Zellij copy_command)
+git diff | clasp copy
+
+# Open an OAuth/docs URL on your phone browser (when connected with --allow-clasp-open)
+clasp open https://example.com
+
+# Diagnostics & host management
+skiff doctor                # check config, transport, clipboard backend & reachability
+skiff profiles --probe      # probe all configured hosts concurrently
+skiff status                # quick readiness check
+skiff wake workstation      # standalone multi-broadcast Wake-on-LAN
+skiff sessions              # list remote Zellij sessions
 ```
+
+Most inspection commands (`doctor`, `profiles`, `status`, `sessions`) write clean plain text to
+`stdout` (zero ANSI when piped) and support `--json` for scripts.
+
+## Why it's fast
+
+- **Warm pure-Rust SSH mux:** non-interactive `skiff exec`, `sshclip`, and `skiff sessions` reuse
+  an authenticated `russh` session over an owner-only Unix socket (~186 ms -> **~33 ms**; 8
+  parallel calls finish in ~72 ms wall time).
+- **Native Android clipboard (`termux-native`):** talks directly to `com.termux.api` via
+  `/system/bin/cmd activity broadcast` and abstract Unix sockets (~355 ms -> **~50 ms**), falling
+  back automatically to `termux-clipboard-get`/`set` if unavailable.
+- **Roaming-ready:** parallel route racing across LAN/VPN addresses, `TCP_USER_TIMEOUT=4s`,
+  bounded channel-open timeouts, and automatic stale-socket recovery on Wi-Fi/5G switches.
+
+Full benchmarks and architecture notes live in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md).
+
+## Security at a glance
+
+- **Fail-closed SSH:** native `russh` verifies `~/.ssh/known_hosts` strictly.
+- **Set-only clipboard by default:** `clasp` blocks remote reads (`--allow-clasp-get`) and browser
+  opens (`--allow-clasp-open`) unless explicitly opted in with a finite per-session budget
+  (`--max-gets`, `--max-opens`), authenticated with a 32-byte CSPRNG token over a `0600` socket in
+  a `0700` directory — never a LAN TCP port.
+- **Safe URL opening:** `clasp open` only allows `https://` and explicit loopback `http://` ports
+  (ideal for OAuth callbacks with `-L`) and invokes OS openers directly via `argv`.
+- **Automatic redaction:** `runclip` / `sshclip` scrub private keys, API tokens, Bearer headers,
+  and JWTs before copying transcripts back (`--no-redact` to opt out; `-t` disables capture
+  completely).
+
+See [`SECURITY.md`](SECURITY.md) for the full trust model and private vulnerability reporting.
+
+## Quick setup (Linux + Termux)
+
+1. **Build or cross-compile** `skiff` and `clasp` (see below) and copy them into `~/.local/bin` on
+   both your Linux host and Termux.
+2. **Create the multi-call symlinks** (optional, recommended):
+
+```bash
+ln -sf ~/.local/bin/skiff ~/.local/bin/runclip
+ln -sf ~/.local/bin/skiff ~/.local/bin/sshclip
+ln -sf ~/.local/bin/skiff ~/.local/bin/skiff-wake
+```
+
+3. **Initialize config** (`0600` permissions, generated from [`config.example.toml`](config.example.toml)):
+
+```bash
+skiff init
+$EDITOR ~/.config/skiff/config.toml
+skiff doctor
+```
+
+4. **Zellij clipboard integration (optional):** set `copy_command "clasp copy"` in your remote
+   Zellij config. When connected through `skiff --clasp`, copies route straight to your phone; when
+   sitting at the PC locally, `clasp copy` falls back to native Wayland/X11 clipboard ownership.
+5. **Shell completions (optional):**
+
+```bash
+skiff completions bash > ~/.local/share/bash-completion/completions/skiff
+skiff completions fish > ~/.config/fish/completions/skiff.fish
+```
+
+> **Android WireGuard tip:** automatic VPN activation when leaving home Wi-Fi is intentionally
+> delegated to the Android [WG Tunnel](https://github.com/wgtunnel/wgtunnel) app rather than a
+> custom companion service. Configure WG Tunnel for auto-tunneling and let `skiff` handle host
+> readiness and SSH.
 
 ## Building & Cross-Compiling
 
@@ -92,8 +124,8 @@ skiff
 cargo build --release -p skiff -p clasp
 ```
 
-For older `x86_64` CPUs without AVX2 (for example Ivy Bridge laptops), build into an isolated
-target directory with `x86-64-v2` so your default host artifacts are not overwritten:
+For older `x86_64` CPUs without AVX2 (e.g., Ivy Bridge laptops), build into an isolated target
+directory so default host builds stay untouched:
 
 ```bash
 RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release --target-dir target/x86-64-v2 -p skiff -p clasp
@@ -101,8 +133,8 @@ RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release --target-dir target/x8
 
 ### Android / Termux (`aarch64-linux-android`) via Android NDK
 
-Cross-compiling from a Linux host with the Android NDK (r26+ / r29 tested) avoids slow on-device
-compiles and links cleanly against Bionic (`/system/bin/linker64`):
+Cross-compiling from a Linux machine with the Android NDK (r26+ / r29 tested) is much faster than
+compiling on-device and links cleanly against Bionic (`/system/bin/linker64`):
 
 ```bash
 rustup target add aarch64-linux-android
@@ -117,25 +149,32 @@ export CXX_aarch64_linux_android="${CLANG}++"
 export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
 export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
 
-# Verify Android-specific code paths (including the termux-native clipboard backend)
+# Lint Android-specific code paths (including termux-native clipboard)
 cargo clippy --target aarch64-linux-android -p skiff -p clasp --all-targets -- -D warnings
 
 # Build release binaries
 cargo build --release --target aarch64-linux-android -p skiff -p clasp
 
-# Sanity-check ELF target before copying to Termux (~/.local/bin)
+# Verify ELF target before copying to Termux (~/.local/bin)
 file target/aarch64-linux-android/release/skiff target/aarch64-linux-android/release/clasp
 ```
 
-Install atomically on the target host (`cat > bin.new && chmod 755 bin.new && mv -f bin.new bin`)
-and optionally create `runclip`, `sshclip`, and `skiff-wake` symlinks pointing to `skiff`.
+Deploy binaries atomically so running sessions are never truncated:
 
-## Documentation
+```bash
+install -m 755 skiff ~/.local/bin/skiff.new && mv -f ~/.local/bin/skiff.new ~/.local/bin/skiff
+```
 
-- See [`SECURITY.md`](SECURITY.md) for the trust model and private vulnerability reporting.
-- See [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) for v1.2 latency benchmarks, mux/roaming invariants, and verification commands.
+## Documentation & Development
 
-## Verification
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — module boundaries and convergence flow
+- [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) — v1.2 benchmarks, mux/roaming invariants, and verification harness
+- [`SECURITY.md`](SECURITY.md) — trust model and private vulnerability reporting
+- [`CHANGELOG.md`](CHANGELOG.md) — release history
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — governance and PR workflow
+
+Run the full local verification suite (public-repo boundary scan, `rustfmt`, `clippy::pedantic`,
+and all workspace tests):
 
 ```bash
 cargo xtask check
