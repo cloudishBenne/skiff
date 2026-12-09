@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 8
+slice = 89
+pr = 90
+subject = "docs(repo): rewrite README for readability and v1.2 setup"
+changelog = "changes/89.no-changelog.md"
+breaking_evidence = []
+
+[[target]]
+name = "repository"
+observed = "internal"
