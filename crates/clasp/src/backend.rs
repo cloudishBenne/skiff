@@ -534,8 +534,15 @@ impl ClipboardBackend for WaylandClipboard {
         use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
 
         let limit = clamp_max_bytes(max_bytes);
-        let (reader, _) = get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text)
-            .map_err(|err| ClaspError::ClipboardUnavailable(err.to_string()))?;
+        let (reader, _) =
+            match get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Text) {
+                Ok(contents) => contents,
+                Err(
+                    wl_clipboard_rs::paste::Error::ClipboardEmpty
+                    | wl_clipboard_rs::paste::Error::NoMimeType,
+                ) => return Ok(Vec::new()),
+                Err(err) => return Err(ClaspError::ClipboardUnavailable(err.to_string())),
+            };
         let mut bytes = Vec::new();
         reader
             .take(u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX))
@@ -582,9 +589,13 @@ impl ClipboardBackend for X11Clipboard {
 
     fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
         let limit = clamp_max_bytes(max_bytes);
-        let text = arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.get_text())
+        let mut clipboard = arboard::Clipboard::new()
             .map_err(|err| ClaspError::ClipboardUnavailable(err.to_string()))?;
+        let text = match clipboard.get_text() {
+            Ok(text) => text,
+            Err(arboard::Error::ContentNotAvailable) => return Ok(Vec::new()),
+            Err(err) => return Err(ClaspError::ClipboardUnavailable(err.to_string())),
+        };
         let bytes = text.into_bytes();
         if bytes.len() > limit {
             return Err(ClaspError::PayloadTooLarge {
@@ -836,6 +847,100 @@ pub fn detect_backend_name() -> Option<&'static str> {
     detect_backend(BackendKind::Auto).ok().map(|b| b.name())
 }
 
+/// Combines `existing` clipboard bytes with `incoming` bytes for `--append` mode,
+/// separated by a blank line (`\n\n`), while enforcing `max_bytes`.
+///
+/// Edge-case semantics:
+/// - Empty `existing` clipboard: returns `incoming` verbatim without prepending stray `\n\n`.
+/// - Empty `incoming` payload (only reachable with `--allow-empty`): returns `existing` verbatim
+///   without appending stray `\n\n`.
+/// - Trailing newlines on `existing`:
+///   - If `existing` already ends with a blank line (`\n\n` or `\r\n\r\n`), inserts no extra
+///     newlines so both slices are preserved verbatim without creating triple-newline gaps.
+///   - If `existing` ends with a single `\n` (including `\r\n`), inserts a single `\n` so the
+///     boundary is one blank line (`\n\n`) rather than `\n\n\n`.
+///   - Otherwise inserts `\n\n` (`existing + "\n\n" + incoming`).
+/// - Trailing newlines on `incoming` are preserved verbatim.
+/// - Combined byte length is validated against `clamp_max_bytes(max_bytes)` before allocating.
+///
+/// # Errors
+/// Returns [`ClaspError::PayloadTooLarge`] if the combined payload exceeds the clamped byte limit.
+pub fn combine_append_payload(
+    existing: &[u8],
+    incoming: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, ClaspError> {
+    let limit = clamp_max_bytes(max_bytes);
+    if existing.is_empty() {
+        if incoming.len() > limit {
+            return Err(ClaspError::PayloadTooLarge {
+                size: incoming.len(),
+                limit,
+            });
+        }
+        return Ok(incoming.to_vec());
+    }
+    if incoming.is_empty() {
+        if existing.len() > limit {
+            return Err(ClaspError::PayloadTooLarge {
+                size: existing.len(),
+                limit,
+            });
+        }
+        return Ok(existing.to_vec());
+    }
+
+    let separator: &[u8] = if existing.ends_with(b"\n\n") || existing.ends_with(b"\r\n\r\n") {
+        b""
+    } else if existing.ends_with(b"\n") {
+        b"\n"
+    } else {
+        b"\n\n"
+    };
+
+    let total = existing
+        .len()
+        .checked_add(separator.len())
+        .and_then(|n| n.checked_add(incoming.len()))
+        .ok_or(ClaspError::PayloadTooLarge {
+            size: usize::MAX,
+            limit,
+        })?;
+    if total > limit {
+        return Err(ClaspError::PayloadTooLarge { size: total, limit });
+    }
+
+    let mut combined = Vec::with_capacity(total);
+    combined.extend_from_slice(existing);
+    combined.extend_from_slice(separator);
+    combined.extend_from_slice(incoming);
+    Ok(combined)
+}
+
+/// Reads the current clipboard from `backend`, appends `incoming` via
+/// [`combine_append_payload`], and writes the bounded result back to `backend`.
+///
+/// Fails closed if reading `backend`, checking bounds, or writing back fails.
+///
+/// # Errors
+/// Returns [`ClaspError`] if reading, combining, or writing the clipboard fails.
+pub fn append_to_backend(
+    backend: &dyn ClipboardBackend,
+    incoming: &[u8],
+    max_bytes: usize,
+) -> Result<(), ClaspError> {
+    let limit = clamp_max_bytes(max_bytes);
+    if incoming.len() > limit {
+        return Err(ClaspError::PayloadTooLarge {
+            size: incoming.len(),
+            limit,
+        });
+    }
+    let existing = backend.get(limit)?;
+    let combined = combine_append_payload(&existing, incoming, limit)?;
+    backend.set(&combined)
+}
+
 /// Encodes `data` into a standard OSC 52 escape sequence (`\x1b]52;c;<base64>\x07`)
 /// for remote-to-local clipboard writes in Termux, `WezTerm`, Kitty, and Zellij.
 ///
@@ -890,7 +995,10 @@ pub fn base64_encode(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipboardBackend, CommandClipboard, MemoryClipboard, osc52_sequence};
+    use super::{
+        ClipboardBackend, CommandClipboard, MemoryClipboard, append_to_backend,
+        combine_append_payload, osc52_sequence,
+    };
     use crate::protocol::{ClaspError, DEFAULT_MAX_BYTES};
     use std::time::{Duration, Instant};
 
@@ -936,5 +1044,91 @@ mod tests {
             osc52_sequence(b"toolong", 4),
             Err(ClaspError::PayloadTooLarge { size: 7, limit: 4 })
         ));
+    }
+
+    #[test]
+    fn combine_append_payload_handles_empty_nonempty_trailing_newlines_and_limits() {
+        // Empty existing clipboard: never prepend stray `\n\n`.
+        assert_eq!(
+            combine_append_payload(b"", b"first", DEFAULT_MAX_BYTES).unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            combine_append_payload(b"", b"first\n", DEFAULT_MAX_BYTES).unwrap(),
+            b"first\n"
+        );
+
+        // Empty incoming payload (with --allow-empty): preserve existing without stray `\n\n`.
+        assert_eq!(
+            combine_append_payload(b"existing", b"", DEFAULT_MAX_BYTES).unwrap(),
+            b"existing"
+        );
+        assert_eq!(
+            combine_append_payload(b"", b"", DEFAULT_MAX_BYTES).unwrap(),
+            b""
+        );
+
+        // Standard non-empty join: existing + "\n\n" + new.
+        assert_eq!(
+            combine_append_payload(b"alpha", b"beta", DEFAULT_MAX_BYTES).unwrap(),
+            b"alpha\n\nbeta"
+        );
+
+        // Single trailing newline on existing avoids triple-newline gap while preserving incoming trailing newline.
+        assert_eq!(
+            combine_append_payload(b"alpha\n", b"beta\n", DEFAULT_MAX_BYTES).unwrap(),
+            b"alpha\n\nbeta\n"
+        );
+        assert_eq!(
+            combine_append_payload(b"alpha\r\n", b"beta\r\n", DEFAULT_MAX_BYTES).unwrap(),
+            b"alpha\r\n\nbeta\r\n"
+        );
+
+        // Existing already ending with a blank line does not double up blank lines.
+        assert_eq!(
+            combine_append_payload(b"alpha\n\n", b"beta", DEFAULT_MAX_BYTES).unwrap(),
+            b"alpha\n\nbeta"
+        );
+        assert_eq!(
+            combine_append_payload(b"alpha\r\n\r\n", b"beta", DEFAULT_MAX_BYTES).unwrap(),
+            b"alpha\r\n\r\nbeta"
+        );
+        assert_eq!(
+            combine_append_payload(b"alpha\n\n\n", b"beta", DEFAULT_MAX_BYTES).unwrap(),
+            b"alpha\n\n\nbeta"
+        );
+
+        // Enforces combined size limit before allocation.
+        assert!(matches!(
+            combine_append_payload(b"abc", b"def", 7),
+            Err(ClaspError::PayloadTooLarge { size: 8, limit: 7 })
+        ));
+        assert_eq!(
+            combine_append_payload(b"abc", b"def", 8).unwrap(),
+            b"abc\n\ndef"
+        );
+        assert!(matches!(
+            combine_append_payload(b"", b"abcdef", 5),
+            Err(ClaspError::PayloadTooLarge { size: 6, limit: 5 })
+        ));
+    }
+
+    #[test]
+    fn append_to_backend_updates_memory_clipboard_and_fails_closed_on_oversize() {
+        let clip = MemoryClipboard::default();
+        append_to_backend(&clip, b"first", DEFAULT_MAX_BYTES).expect("append to empty");
+        assert_eq!(clip.snapshot(), b"first");
+
+        append_to_backend(&clip, b"second\n", DEFAULT_MAX_BYTES).expect("append to non-empty");
+        assert_eq!(clip.snapshot(), b"first\n\nsecond\n");
+
+        append_to_backend(&clip, b"third", DEFAULT_MAX_BYTES)
+            .expect("append after trailing newline");
+        assert_eq!(clip.snapshot(), b"first\n\nsecond\n\nthird");
+
+        // Oversize combined payload leaves existing clipboard intact.
+        let err = append_to_backend(&clip, b"fourth", 20).unwrap_err();
+        assert!(matches!(err, ClaspError::PayloadTooLarge { .. }));
+        assert_eq!(clip.snapshot(), b"first\n\nsecond\n\nthird");
     }
 }

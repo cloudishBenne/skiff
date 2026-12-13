@@ -1,0 +1,20 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 95
+pr = 96
+subject = "feat(core): add clasp copy --append, fix interactive TTY exit hang, and add koda-quick-tts proxy"
+changelog = "changes/95.added.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "feature"
+
+[[target]]
+name = "repository"
+observed = "feature"
+
+[[target]]
+name = "skiff"
+observed = "patch"
