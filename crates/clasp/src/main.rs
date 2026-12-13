@@ -1,7 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use clasp::backend::{BackendKind, detect_backend, osc52_sequence};
+use clasp::backend::{
+    BackendKind, ClipboardBackend, append_to_backend, combine_append_payload, detect_backend,
+    osc52_sequence,
+};
 use clasp::broker::{BrokerPolicy, serve_forever_with_opener, verify_private_file_metadata};
-use clasp::client::ClaspClient;
+use clasp::client::{ClaspClient, append_get_denied_error};
 use clasp::opener::{
     UrlOpener, detect_opener, open_url_human_label, open_url_scheme, validate_open_url,
 };
@@ -181,6 +184,13 @@ enum Commands {
             long_help = "Explicitly allow copying 0-byte empty stdin (otherwise empty stdin fails fail-closed)."
         )]
         allow_empty: bool,
+        /// Append stdin to clipboard (blank-line sep)
+        #[arg(
+            long,
+            long_help = "Append stdin to existing clipboard content separated by a blank line (`\\n\\n`). \
+                         Fails closed if an active broker denies `get` reads."
+        )]
+        append: bool,
         /// Disable local OS clipboard fallback
         #[arg(
             long,
@@ -409,16 +419,29 @@ fn read_bounded_stdin(max_bytes: usize, allow_empty: bool) -> Result<Vec<u8>, Cl
     read_bounded_reader(io::stdin(), max_bytes, allow_empty)
 }
 
-fn copy_smart(
-    data: &[u8],
+struct CopyOptions<'a> {
     socket: Option<PathBuf>,
-    token_file: Option<&Path>,
+    token_file: Option<&'a Path>,
     max_bytes: usize,
+    append: bool,
     no_local_fallback: bool,
     osc52_fallback: bool,
     backend_kind: BackendKind,
-) -> Result<(), ClaspError> {
-    let limit = clamp_max_bytes(max_bytes);
+}
+
+fn copy_smart(data: &[u8], opts: CopyOptions<'_>) -> Result<(), ClaspError> {
+    copy_smart_with_local(data, opts, detect_backend)
+}
+
+fn copy_smart_with_local<F>(
+    data: &[u8],
+    opts: CopyOptions<'_>,
+    detect_local: F,
+) -> Result<(), ClaspError>
+where
+    F: FnOnce(BackendKind) -> Result<Box<dyn ClipboardBackend>, ClaspError>,
+{
+    let limit = clamp_max_bytes(opts.max_bytes);
     if data.len() > limit {
         return Err(ClaspError::PayloadTooLarge {
             size: data.len(),
@@ -428,27 +451,61 @@ fn copy_smart(
 
     // 1. Try active Clasp broker first (short timeout so stale sockets never stall Zellij).
     if let (Ok(sock), Ok(tok)) = (
-        resolve_client_socket(socket),
-        read_token_for_client(token_file),
+        resolve_client_socket(opts.socket),
+        read_token_for_client(opts.token_file),
     ) {
         let client = ClaspClient::new(sock, tok, limit).with_timeout(SMART_COPY_BROKER_TIMEOUT);
-        match client.set(data) {
-            Ok(()) => return Ok(()),
-            Err(err @ ClaspError::PayloadTooLarge { .. }) => return Err(err),
-            Err(_) => {}
+        if opts.append {
+            match client.get() {
+                Ok(existing) => {
+                    // Broker is live and authorized `get`; fail closed from here on.
+                    let combined = combine_append_payload(&existing, data, limit)?;
+                    return client.set(&combined);
+                }
+                Err(ClaspError::Denied(_)) => return Err(append_get_denied_error()),
+                Err(
+                    err @ (ClaspError::PayloadTooLarge { .. }
+                    | ClaspError::Unauthorized
+                    | ClaspError::ClipboardUnavailable(_)
+                    | ClaspError::Protocol(_)),
+                ) => return Err(err),
+                Err(
+                    ClaspError::Io(_)
+                    | ClaspError::InvalidConfig(_)
+                    | ClaspError::InvalidUrl(_)
+                    | ClaspError::OpenerFailed(_),
+                ) => {}
+            }
+        } else {
+            match client.set(data) {
+                Ok(()) => return Ok(()),
+                Err(err @ ClaspError::PayloadTooLarge { .. }) => return Err(err),
+                Err(_) => {}
+            }
         }
     }
 
     // 2. Fall back to native Wayland/X11 or the permitted Termux clipboard helper.
-    if !no_local_fallback
-        && let Ok(local) = detect_backend(backend_kind)
-        && local.set(data).is_ok()
+    if !opts.no_local_fallback
+        && let Ok(local) = detect_local(opts.backend_kind)
     {
-        return Ok(());
+        if opts.append {
+            return append_to_backend(local.as_ref(), data, limit);
+        }
+        if local.set(data).is_ok() {
+            return Ok(());
+        }
     }
 
-    // 3. Optional OSC 52 fallback.
-    if osc52_fallback {
+    // 3. Optional OSC 52 fallback (write-only; disallowed in --append mode so we never overwrite).
+    if opts.osc52_fallback {
+        if opts.append {
+            return Err(ClaspError::ClipboardUnavailable(
+                "clasp copy --append cannot use --osc52-fallback because OSC 52 is write-only \
+                 (no active Clasp broker and no local clipboard backend available)"
+                    .to_owned(),
+            ));
+        }
         let seq = osc52_sequence(data, limit)?;
         let mut stdout = io::stdout().lock();
         stdout.write_all(seq.as_bytes())?;
@@ -593,6 +650,7 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
             token_file,
             max_bytes,
             allow_empty,
+            append,
             no_local_fallback,
             osc52_fallback,
             backend,
@@ -600,12 +658,15 @@ fn run(cli: Cli, renderer: &Renderer) -> Result<(), ClaspError> {
             let data = read_bounded_stdin(max_bytes, allow_empty)?;
             copy_smart(
                 &data,
-                socket,
-                token_file.as_deref(),
-                max_bytes,
-                no_local_fallback,
-                osc52_fallback,
-                backend.into(),
+                CopyOptions {
+                    socket,
+                    token_file: token_file.as_deref(),
+                    max_bytes,
+                    append,
+                    no_local_fallback,
+                    osc52_fallback,
+                    backend_kind: backend.into(),
+                },
             )
         }
         Commands::Open {
@@ -669,11 +730,11 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, copy_smart, read_bounded_reader};
+    use super::{Cli, CopyOptions, copy_smart, copy_smart_with_local, read_bounded_reader};
     use clap::CommandFactory;
     use clasp::backend::{BackendKind, ClipboardBackend, MemoryClipboard};
     use clasp::broker::{BrokerPolicy, start_background};
-    use clasp::protocol::{DEFAULT_MAX_BYTES, encode_token_hex, generate_token};
+    use clasp::protocol::{ClaspError, DEFAULT_MAX_BYTES, encode_token_hex, generate_token};
     use clasp::style::{Palette, render_clap_error, style_clap_command};
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
@@ -710,6 +771,7 @@ mod tests {
             vec!["clasp", "serve", "-h"],
             vec!["clasp", "set", "-h"],
             vec!["clasp", "copy", "-h"],
+            vec!["clasp", "copy", "--help"],
             vec!["clasp", "open", "-h"],
         ] {
             let wrapped_err = style_clap_command(Cli::command(), &Palette::default(), false)
@@ -763,12 +825,15 @@ mod tests {
 
         copy_smart(
             b"hello-from-zellij",
-            Some(sock),
-            Some(&tok_path),
-            DEFAULT_MAX_BYTES,
-            true,
-            false,
-            BackendKind::Auto,
+            CopyOptions {
+                socket: Some(sock),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: false,
+                no_local_fallback: true,
+                osc52_fallback: false,
+                backend_kind: BackendKind::Auto,
+            },
         )
         .expect("smart copy via broker");
         assert_eq!(clip.snapshot(), b"hello-from-zellij");
@@ -787,15 +852,278 @@ mod tests {
 
         let err = copy_smart(
             b"payload",
-            Some(missing_sock),
-            Some(&tok_path),
-            DEFAULT_MAX_BYTES,
-            true,
-            false,
-            BackendKind::Auto,
+            CopyOptions {
+                socket: Some(missing_sock),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: false,
+                no_local_fallback: true,
+                osc52_fallback: false,
+                backend_kind: BackendKind::Auto,
+            },
         )
         .unwrap_err();
         assert!(err.to_string().contains("no active Clasp broker"));
+    }
+
+    struct SharedClipboard(Arc<MemoryClipboard>);
+
+    impl ClipboardBackend for SharedClipboard {
+        fn name(&self) -> &'static str {
+            "shared-memory"
+        }
+
+        fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+            self.0.get(max_bytes)
+        }
+
+        fn set(&self, data: &[u8]) -> Result<(), ClaspError> {
+            self.0.set(data)
+        }
+    }
+
+    struct FailingReadClipboard(Arc<MemoryClipboard>);
+
+    impl ClipboardBackend for FailingReadClipboard {
+        fn name(&self) -> &'static str {
+            "failing-read"
+        }
+
+        fn get(&self, _max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+            Err(ClaspError::ClipboardUnavailable(
+                "simulated read failure".to_owned(),
+            ))
+        }
+
+        fn set(&self, data: &[u8]) -> Result<(), ClaspError> {
+            self.0.set(data)
+        }
+    }
+
+    #[test]
+    fn copy_smart_append_succeeds_via_broker_and_fails_closed_when_budget_exhausted() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("clasp-current.sock");
+        let tok_path = dir.path().join("clasp-current.tok");
+        let tok = generate_token().expect("token");
+        fs::write(&tok_path, format!("{}\n", encode_token_hex(&tok))).unwrap();
+        fs::set_permissions(&tok_path, Permissions::from_mode(0o600)).unwrap();
+
+        let clip = Arc::new(MemoryClipboard::default());
+        let mut policy = BrokerPolicy::set_only(tok);
+        policy.allow_get = true;
+        policy.max_gets = Some(3);
+        let handle = start_background(
+            sock.clone(),
+            policy,
+            Arc::clone(&clip) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("start broker");
+
+        let local = Arc::new(MemoryClipboard::with_bytes(b"local-untouched"));
+
+        // 1. Empty existing clipboard: writes without stray `\n\n`.
+        copy_smart_with_local(
+            b"first",
+            CopyOptions {
+                socket: Some(sock.clone()),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: false,
+                osc52_fallback: false,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| Ok(Box::new(SharedClipboard(Arc::clone(&local)))),
+        )
+        .expect("append to empty broker clipboard");
+        assert_eq!(clip.snapshot(), b"first");
+        assert_eq!(local.snapshot(), b"local-untouched");
+
+        // 2. Non-empty existing clipboard: separates with `\n\n`.
+        copy_smart_with_local(
+            b"second\n",
+            CopyOptions {
+                socket: Some(sock.clone()),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: false,
+                osc52_fallback: false,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| Ok(Box::new(SharedClipboard(Arc::clone(&local)))),
+        )
+        .expect("append to non-empty broker clipboard");
+        assert_eq!(clip.snapshot(), b"first\n\nsecond\n");
+
+        // 3. Existing ends with single `\n`: produces single blank line `\n\n`, not `\n\n\n`.
+        copy_smart_with_local(
+            b"third",
+            CopyOptions {
+                socket: Some(sock.clone()),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: false,
+                osc52_fallback: false,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| Ok(Box::new(SharedClipboard(Arc::clone(&local)))),
+        )
+        .expect("append after trailing newline");
+        assert_eq!(clip.snapshot(), b"first\n\nsecond\n\nthird");
+
+        // 4. Budget exhausted: fails closed, never overwrites broker or falls back to local.
+        let err = copy_smart_with_local(
+            b"fourth",
+            CopyOptions {
+                socket: Some(sock),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: false,
+                osc52_fallback: true,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| Ok(Box::new(SharedClipboard(Arc::clone(&local)))),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ClaspError::Denied(_)));
+        assert!(err.to_string().contains("--allow-get"));
+        assert_eq!(clip.snapshot(), b"first\n\nsecond\n\nthird");
+        assert_eq!(local.snapshot(), b"local-untouched");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn copy_smart_append_fails_closed_on_set_only_broker_without_local_fallback() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("clasp-current.sock");
+        let tok_path = dir.path().join("clasp-current.tok");
+        let tok = generate_token().expect("token");
+        fs::write(&tok_path, format!("{}\n", encode_token_hex(&tok))).unwrap();
+        fs::set_permissions(&tok_path, Permissions::from_mode(0o600)).unwrap();
+
+        let broker_clip = Arc::new(MemoryClipboard::with_bytes(b"existing-broker"));
+        let handle = start_background(
+            sock.clone(),
+            BrokerPolicy::set_only(tok),
+            Arc::clone(&broker_clip) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("start set-only broker");
+
+        let local_clip = Arc::new(MemoryClipboard::with_bytes(b"existing-local"));
+        let err = copy_smart_with_local(
+            b"incoming",
+            CopyOptions {
+                socket: Some(sock),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: false,
+                osc52_fallback: true,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| Ok(Box::new(SharedClipboard(Arc::clone(&local_clip)))),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ClaspError::Denied(_)));
+        assert!(err.to_string().contains("refusing to overwrite"));
+        assert_eq!(broker_clip.snapshot(), b"existing-broker");
+        assert_eq!(local_clip.snapshot(), b"existing-local");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn copy_smart_append_uses_local_backend_when_no_broker_and_fails_closed_on_read_error() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let missing_sock = dir.path().join("missing.sock");
+        let tok_path = dir.path().join("missing.tok");
+        let tok = generate_token().expect("token");
+        fs::write(&tok_path, format!("{}\n", encode_token_hex(&tok))).unwrap();
+        fs::set_permissions(&tok_path, Permissions::from_mode(0o600)).unwrap();
+
+        let local_clip = Arc::new(MemoryClipboard::default());
+
+        // Empty local clipboard -> no leading `\n\n`.
+        copy_smart_with_local(
+            b"local-one",
+            CopyOptions {
+                socket: Some(missing_sock.clone()),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: false,
+                osc52_fallback: false,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| Ok(Box::new(SharedClipboard(Arc::clone(&local_clip)))),
+        )
+        .expect("local append to empty");
+        assert_eq!(local_clip.snapshot(), b"local-one");
+
+        // Non-empty local clipboard -> separated by `\n\n`.
+        copy_smart_with_local(
+            b"local-two",
+            CopyOptions {
+                socket: Some(missing_sock.clone()),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: false,
+                osc52_fallback: false,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| Ok(Box::new(SharedClipboard(Arc::clone(&local_clip)))),
+        )
+        .expect("local append to non-empty");
+        assert_eq!(local_clip.snapshot(), b"local-one\n\nlocal-two");
+
+        // Read failure on local backend must fail closed and never overwrite or emit OSC 52.
+        let read_err = copy_smart_with_local(
+            b"local-three",
+            CopyOptions {
+                socket: Some(missing_sock.clone()),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: false,
+                osc52_fallback: true,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| Ok(Box::new(FailingReadClipboard(Arc::clone(&local_clip)))),
+        )
+        .unwrap_err();
+        assert!(matches!(read_err, ClaspError::ClipboardUnavailable(_)));
+        assert_eq!(local_clip.snapshot(), b"local-one\n\nlocal-two");
+
+        // No broker and no local backend with --osc52-fallback must fail closed.
+        let osc_err = copy_smart_with_local(
+            b"local-four",
+            CopyOptions {
+                socket: Some(missing_sock),
+                token_file: Some(&tok_path),
+                max_bytes: DEFAULT_MAX_BYTES,
+                append: true,
+                no_local_fallback: true,
+                osc52_fallback: true,
+                backend_kind: BackendKind::Auto,
+            },
+            |_| {
+                Err(ClaspError::ClipboardUnavailable(
+                    "no local backend".to_owned(),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(osc_err, ClaspError::ClipboardUnavailable(_)));
+        assert!(osc_err.to_string().contains("OSC 52 is write-only"));
     }
 
     #[test]

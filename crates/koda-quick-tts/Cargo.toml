@@ -1,0 +1,20 @@
+[package]
+name = "koda-quick-tts"
+description = "Lean, warm Unix-socket TTS queue proxy with fail-closed mute guard and pluggable transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

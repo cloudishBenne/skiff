@@ -1094,6 +1094,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "koda-quick-tts"
+version = "1.2.0"
+dependencies = [
+ "clap",
+ "getrandom",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

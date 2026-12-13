@@ -229,6 +229,32 @@ impl ClaspClient {
         self.exchange(RequestOp::Get, Vec::new())
     }
 
+    /// Reads existing clipboard bytes from the broker, combines them with `data` using
+    /// [`crate::backend::combine_append_payload`], and writes the bounded result back.
+    ///
+    /// Fails closed with a clear [`ClaspError::Denied`] error if the broker denies `get`
+    /// (for example on the default set-only broker or when `--max-gets` is exhausted);
+    /// never silently overwrites existing clipboard content.
+    ///
+    /// # Errors
+    /// Returns [`ClaspError::Denied`] if the broker denies `get`, [`ClaspError::PayloadTooLarge`]
+    /// if `data` or the combined payload exceeds `max_bytes`, or transport/auth/backend errors.
+    pub fn append(&self, data: &[u8]) -> Result<(), ClaspError> {
+        if data.len() > self.max_bytes {
+            return Err(ClaspError::PayloadTooLarge {
+                size: data.len(),
+                limit: self.max_bytes,
+            });
+        }
+        let existing = match self.get() {
+            Ok(bytes) => bytes,
+            Err(ClaspError::Denied(_)) => return Err(append_get_denied_error()),
+            Err(err) => return Err(err),
+        };
+        let combined = crate::backend::combine_append_payload(&existing, data, self.max_bytes)?;
+        self.set(&combined)
+    }
+
     /// Validates `url` locally and asks the broker to open it on the local client.
     ///
     /// # Errors
@@ -243,13 +269,26 @@ impl ClaspClient {
     }
 }
 
+/// Returns the fail-closed error emitted when `--append` encounters a broker that denies `get`.
+#[must_use]
+pub fn append_get_denied_error() -> ClaspError {
+    ClaspError::Denied(
+        "clasp copy --append requires broker read permission, but broker denied `get` \
+         (start broker with --allow-get and a sufficient --max-gets budget; refusing to overwrite clipboard)"
+            .to_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::verify_client_socket_trust;
-    use crate::protocol::ClaspError;
+    use super::{ClaspClient, verify_client_socket_trust};
+    use crate::backend::{ClipboardBackend, MemoryClipboard};
+    use crate::broker::{BrokerPolicy, start_background};
+    use crate::protocol::{ClaspError, DEFAULT_MAX_BYTES, generate_token};
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
@@ -286,5 +325,58 @@ mod tests {
             verify_client_socket_trust(&escape_link),
             Err(ClaspError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn client_append_succeeds_with_allow_get_and_fails_closed_when_denied() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Set-only broker: append must fail closed without overwriting existing content.
+        let denied_sock = dir.path().join("denied.sock");
+        let tok = generate_token().expect("token");
+        let denied_clip = Arc::new(MemoryClipboard::with_bytes(b"keep-me"));
+        let denied_handle = start_background(
+            denied_sock.clone(),
+            BrokerPolicy::set_only(tok),
+            Arc::clone(&denied_clip) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("start set-only broker");
+
+        let denied_client = ClaspClient::new(denied_sock, tok, DEFAULT_MAX_BYTES);
+        let err = denied_client.append(b"new-text").unwrap_err();
+        assert!(matches!(err, ClaspError::Denied(_)));
+        assert!(err.to_string().contains("--allow-get"));
+        assert!(err.to_string().contains("refusing to overwrite"));
+        assert_eq!(denied_clip.snapshot(), b"keep-me");
+        denied_handle.shutdown();
+
+        // 2. Broker with allow_get=true and max_gets=2: empty -> first -> second -> 3rd fails closed.
+        let allow_sock = dir.path().join("allow.sock");
+        let allow_clip = Arc::new(MemoryClipboard::default());
+        let mut policy = BrokerPolicy::set_only(tok);
+        policy.allow_get = true;
+        policy.max_gets = Some(2);
+        let allow_handle = start_background(
+            allow_sock.clone(),
+            policy,
+            Arc::clone(&allow_clip) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("start allow-get broker");
+
+        let allow_client = ClaspClient::new(allow_sock, tok, DEFAULT_MAX_BYTES);
+        allow_client.append(b"first\n").expect("append onto empty");
+        assert_eq!(allow_clip.snapshot(), b"first\n");
+
+        allow_client
+            .append(b"second")
+            .expect("append onto existing");
+        assert_eq!(allow_clip.snapshot(), b"first\n\nsecond");
+
+        // Budget exhausted: fails closed without overwriting.
+        let exhausted = allow_client.append(b"third").unwrap_err();
+        assert!(matches!(exhausted, ClaspError::Denied(_)));
+        assert_eq!(allow_clip.snapshot(), b"first\n\nsecond");
+        allow_handle.shutdown();
     }
 }

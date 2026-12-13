@@ -33,6 +33,12 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const ROUTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bounded kernel TCP retransmit ceiling against half-open Wi-Fi/5G/WireGuard blackholes.
 const TCP_USER_TIMEOUT_SECS: u64 = 4;
+/// Upper bound for remote SSH disconnect / forward teardown so dead transports cannot hang exit.
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound for individual channel EOF/signal/close packets during teardown.
+const CHANNEL_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+/// Upper bound when dropping the per-command Tokio runtime after session teardown finishes.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownSignal {
@@ -619,11 +625,13 @@ impl NativeCommand {
             .enable_all()
             .build()
             .map_err(|err| format!("failed to create async runtime: {err}"))?;
-        runtime.block_on(run_native(
+        let result = runtime.block_on(run_native(
             self.clone(),
             RunMode::Capture,
             &ShutdownSignal::new(),
-        ))
+        ));
+        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        result
     }
     /// Executes the command with live terminal I/O and signal forwarding.
     ///
@@ -637,7 +645,7 @@ impl NativeCommand {
             .enable_all()
             .build()
             .map_err(|err| format!("failed to create async runtime: {err}"))?;
-        match runtime.block_on(run_native(self.clone(), RunMode::Live, signal)) {
+        let outcome = match runtime.block_on(run_native(self.clone(), RunMode::Live, signal)) {
             Ok(output) => signal.exit_code().map_or_else(
                 || Ok(WaitOutcome::Exited(output.status)),
                 |code| Ok(WaitOutcome::Interrupted(code)),
@@ -646,7 +654,11 @@ impl NativeCommand {
                 code: TRANSPORT_EXIT_CODE,
             })),
             Err(err) => Err(err),
-        }
+        };
+        // Bound runtime teardown so any fallback blocking stdin read or stalled transport task
+        // cannot hang process exit once the SSH channel has closed and raw mode is restored.
+        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        outcome
     }
 }
 
@@ -1142,15 +1154,18 @@ impl NativeSession {
     }
 
     async fn disconnect(&mut self) {
-        let _ = self
-            .handle
-            .lock()
-            .await
-            .disconnect(Disconnect::ByApplication, "", "en")
-            .await;
-        for handle in &mut self.jump_handles {
-            let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
-        }
+        let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, async {
+            let _ = self
+                .handle
+                .lock()
+                .await
+                .disconnect(Disconnect::ByApplication, "", "en")
+                .await;
+            for handle in &mut self.jump_handles {
+                let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+            }
+        })
+        .await;
     }
 }
 
@@ -1312,12 +1327,15 @@ async fn run_native(
         task.abort();
     }
     if let Some(socket) = remote_clasp_socket {
-        let _ = session
-            .handle
-            .lock()
-            .await
-            .cancel_streamlocal_forward(socket)
-            .await;
+        let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, async {
+            let _ = session
+                .handle
+                .lock()
+                .await
+                .cancel_streamlocal_forward(socket)
+                .await;
+        })
+        .await;
         if let Ok(mut guard) = session.forward.write() {
             *guard = None;
         }
@@ -1488,6 +1506,121 @@ async fn configure_pty(
     Ok(None)
 }
 
+enum InteractiveInput {
+    #[cfg(unix)]
+    Async(tokio::net::unix::pipe::Receiver),
+    Blocking(tokio::io::Stdin),
+}
+
+impl InteractiveInput {
+    fn open_stdin() -> Self {
+        #[cfg(unix)]
+        if let Some(receiver) = open_nonblocking_tty_receiver() {
+            return Self::Async(receiver);
+        }
+        Self::Blocking(tokio::io::stdin())
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Async(receiver) => receiver.read(buf).await,
+            Self::Blocking(stdin) => stdin.read(buf).await,
+        }
+    }
+}
+
+/// Opens a fresh non-blocking open file description for the interactive terminal so Tokio polls
+/// it natively via the reactor instead of spawning an uncancellable blocking `stdin.read()` thread
+/// (which would hang `Runtime::drop` on exit and could steal keystrokes across reconnects).
+/// Opening the path directly avoids mutating `O_NONBLOCK` on inherited fd 0/1/2 or the parent shell.
+#[cfg(unix)]
+fn open_nonblocking_tty_receiver() -> Option<tokio::net::unix::pipe::Receiver> {
+    let mut opts = tokio::net::unix::pipe::OpenOptions::new();
+    opts.unchecked(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(receiver) = opts.open_receiver("/proc/self/fd/0") {
+        return Some(receiver);
+    }
+    opts.open_receiver("/dev/tty").ok()
+}
+
+async fn read_interactive_input(
+    input: &mut Option<InteractiveInput>,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    match input.as_mut() {
+        Some(reader) => reader.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn is_stdin_hangup_error(err: &io::Error) -> bool {
+    // Linux/Android PTY slaves return EIO (errno 5) when the master side hangs up.
+    err.kind() == io::ErrorKind::BrokenPipe || err.raw_os_error() == Some(5)
+}
+
+async fn send_channel_eof_once(channel: &Channel<client::Msg>, local_eof_sent: &mut bool) {
+    if !*local_eof_sent {
+        *local_eof_sent = true;
+        let _ = tokio::time::timeout(CHANNEL_TEARDOWN_TIMEOUT, channel.eof()).await;
+    }
+}
+
+async fn send_channel_close_bounded(channel: &Channel<client::Msg>) {
+    let _ = tokio::time::timeout(CHANNEL_TEARDOWN_TIMEOUT, channel.close()).await;
+}
+
+struct LiveSinks<WOut, WErr> {
+    stdout: WOut,
+    stderr: WErr,
+}
+
+struct ChannelBuffers {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    combined: Vec<u8>,
+}
+
+struct ChannelState {
+    exit_code: Option<i32>,
+    remote_eof: bool,
+    local_eof_sent: bool,
+}
+
+async fn write_live_or_capture<W: tokio::io::AsyncWrite + Unpin>(
+    mode: RunMode,
+    data: &[u8],
+    sink: &mut W,
+    stream_buf: &mut Vec<u8>,
+    combined: &mut Vec<u8>,
+) -> Result<(), String> {
+    if matches!(mode, RunMode::Live) {
+        sink.write_all(data).await.map_err(|err| err.to_string())?;
+        sink.flush().await.map_err(|err| err.to_string())?;
+    } else {
+        stream_buf.extend_from_slice(data);
+        combined.extend_from_slice(data);
+    }
+    Ok(())
+}
+
+async fn handle_remote_exit(
+    channel: &Channel<client::Msg>,
+    code: i32,
+    interactive_input: &mut Option<InteractiveInput>,
+    state: &mut ChannelState,
+) -> bool {
+    state.exit_code = Some(code);
+    *interactive_input = None;
+    send_channel_eof_once(channel, &mut state.local_eof_sent).await;
+    if state.remote_eof {
+        send_channel_close_bounded(channel).await;
+        return true;
+    }
+    false
+}
+
 async fn run_channel(
     handle: Arc<AsyncMutex<Handle<ClientHandler>>>,
     command: &NativeCommand,
@@ -1502,11 +1635,96 @@ async fn run_channel(
         .map_err(|err| format!("failed to open SSH session channel: {err}"))?;
     let interactive = matches!(mode, RunMode::Live) && command.allocate_pty;
     let _raw = configure_pty(&mut channel, command.allocate_pty, interactive).await?;
+    let interactive_input = interactive.then(InteractiveInput::open_stdin);
+    pump_session_channel(
+        channel,
+        command.remote_command.as_bytes(),
+        command.input.as_deref(),
+        mode,
+        interactive_input,
+        LiveSinks {
+            stdout: tokio::io::stdout(),
+            stderr: tokio::io::stderr(),
+        },
+        signal,
+    )
+    .await
+}
+
+async fn handle_channel_message<WOut, WErr>(
+    channel: &Channel<client::Msg>,
+    message: ChannelMsg,
+    mode: RunMode,
+    interactive_input: &mut Option<InteractiveInput>,
+    sinks: &mut LiveSinks<WOut, WErr>,
+    buffers: &mut ChannelBuffers,
+    state: &mut ChannelState,
+) -> Result<bool, String>
+where
+    WOut: tokio::io::AsyncWrite + Unpin,
+    WErr: tokio::io::AsyncWrite + Unpin,
+{
+    match message {
+        ChannelMsg::Data { data } => {
+            write_live_or_capture(
+                mode,
+                &data,
+                &mut sinks.stdout,
+                &mut buffers.stdout,
+                &mut buffers.combined,
+            )
+            .await?;
+        }
+        ChannelMsg::ExtendedData { data, .. } => {
+            write_live_or_capture(
+                mode,
+                &data,
+                &mut sinks.stderr,
+                &mut buffers.stderr,
+                &mut buffers.combined,
+            )
+            .await?;
+        }
+        ChannelMsg::Eof => {
+            state.remote_eof = true;
+            if state.exit_code.is_some() {
+                *interactive_input = None;
+                send_channel_eof_once(channel, &mut state.local_eof_sent).await;
+                send_channel_close_bounded(channel).await;
+                return Ok(true);
+            }
+        }
+        ChannelMsg::ExitStatus { exit_status } => {
+            let code = i32::try_from(exit_status).unwrap_or(1);
+            return Ok(handle_remote_exit(channel, code, interactive_input, state).await);
+        }
+        ChannelMsg::ExitSignal { .. } => {
+            return Ok(handle_remote_exit(channel, 128, interactive_input, state).await);
+        }
+        ChannelMsg::Close => return Ok(true),
+        _ => {}
+    }
+    Ok(false)
+}
+
+async fn pump_session_channel<WOut, WErr>(
+    mut channel: Channel<client::Msg>,
+    remote_command: &[u8],
+    initial_input: Option<&[u8]>,
+    mode: RunMode,
+    mut interactive_input: Option<InteractiveInput>,
+    mut sinks: LiveSinks<WOut, WErr>,
+    signal: &ShutdownSignal,
+) -> Result<NativeOutput, String>
+where
+    WOut: tokio::io::AsyncWrite + Unpin,
+    WErr: tokio::io::AsyncWrite + Unpin,
+{
     channel
-        .exec(true, command.remote_command.as_bytes())
+        .exec(true, remote_command)
         .await
         .map_err(|err| format!("remote exec request failed: {err}"))?;
-    if let Some(input) = command.input.as_deref() {
+    if let Some(input) = initial_input {
         channel
             .data(input)
             .await
@@ -1516,69 +1734,79 @@ async fn run_channel(
             .await
             .map_err(|err| format!("failed to close remote stdin: {err}"))?;
     }
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let mut combined_bytes = Vec::new();
-    let mut exit_code = None;
-    let mut stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut stderr = tokio::io::stderr();
+    let mut buffers = ChannelBuffers {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        combined: Vec::new(),
+    };
+    let mut state = ChannelState {
+        exit_code: None,
+        remote_eof: false,
+        local_eof_sent: initial_input.is_some(),
+    };
     let mut input_buf = [0_u8; 8192];
-    let mut stdin_open = interactive;
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     loop {
         tokio::select! {
-            read = stdin.read(&mut input_buf), if stdin_open => {
+            read = read_interactive_input(&mut interactive_input, &mut input_buf), if interactive_input.is_some() => {
                 match read {
-                    Ok(0) => { stdin_open = false; let _ = channel.eof().await; }
-                    Ok(count) => channel.data(&input_buf[..count]).await
-                        .map_err(|err| format!("failed to send PTY input: {err}"))?,
+                    Ok(0) => {
+                        interactive_input = None;
+                        send_channel_eof_once(&channel, &mut state.local_eof_sent).await;
+                    }
+                    Ok(count) => {
+                        if channel.data(&input_buf[..count]).await.is_err() {
+                            interactive_input = None;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) if is_stdin_hangup_error(&err) => {
+                        interactive_input = None;
+                        send_channel_eof_once(&channel, &mut state.local_eof_sent).await;
+                    }
                     Err(err) => return Err(format!("failed to read terminal input: {err}")),
                 }
             }
             message = channel.wait() => {
                 let Some(message) = message else { break; };
-                match message {
-                    ChannelMsg::Data { data } => {
-                        if matches!(mode, RunMode::Live) {
-                            stdout.write_all(&data).await.map_err(|err| err.to_string())?;
-                            stdout.flush().await.map_err(|err| err.to_string())?;
-                        } else {
-                            stdout_bytes.extend_from_slice(&data);
-                            combined_bytes.extend_from_slice(&data);
-                        }
-                    }
-                    ChannelMsg::ExtendedData { data, .. } => {
-                        if matches!(mode, RunMode::Live) {
-                            stderr.write_all(&data).await.map_err(|err| err.to_string())?;
-                            stderr.flush().await.map_err(|err| err.to_string())?;
-                        } else {
-                            stderr_bytes.extend_from_slice(&data);
-                            combined_bytes.extend_from_slice(&data);
-                        }
-                    }
-                    ChannelMsg::ExitStatus { exit_status } => {
-                        exit_code = Some(i32::try_from(exit_status).unwrap_or(1));
-                    }
-                    ChannelMsg::ExitSignal { .. } => exit_code = Some(128),
-                    _ => {}
+                if handle_channel_message(
+                    &channel,
+                    message,
+                    mode,
+                    &mut interactive_input,
+                    &mut sinks,
+                    &mut buffers,
+                    &mut state,
+                )
+                .await?
+                {
+                    break;
                 }
             }
             _ = tick.tick() => {
                 if let Some(code) = signal.exit_code() {
-                    let _ = channel.signal(if code == 130 { russh::Sig::INT } else { russh::Sig::TERM }).await;
-                    return Ok(NativeOutput { status: NativeStatus { code }, stdout: stdout_bytes, stderr: stderr_bytes, combined: combined_bytes });
+                    drop(interactive_input);
+                    let sig = if code == 130 { russh::Sig::INT } else { russh::Sig::TERM };
+                    let _ = tokio::time::timeout(CHANNEL_TEARDOWN_TIMEOUT, channel.signal(sig)).await;
+                    send_channel_close_bounded(&channel).await;
+                    return Ok(NativeOutput {
+                        status: NativeStatus { code },
+                        stdout: buffers.stdout,
+                        stderr: buffers.stderr,
+                        combined: buffers.combined,
+                    });
                 }
             }
         }
     }
+    drop(interactive_input);
     Ok(NativeOutput {
         status: NativeStatus {
-            code: exit_code.unwrap_or(TRANSPORT_EXIT_CODE),
+            code: state.exit_code.unwrap_or(TRANSPORT_EXIT_CODE),
         },
-        stdout: stdout_bytes,
-        stderr: stderr_bytes,
-        combined: combined_bytes,
+        stdout: buffers.stdout,
+        stderr: buffers.stderr,
+        combined: buffers.combined,
     })
 }
 
@@ -1592,7 +1820,27 @@ fn is_transport_error(message: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{LoopbackForward, ShutdownSignal, quote_remote_argv, shell_single_quote};
+    use super::{
+        InteractiveInput, LiveSinks, LoopbackForward, NativeCommand, NativeSession, RunMode,
+        ShutdownSignal, WaitOutcome, configure_pty, pump_session_channel, quote_remote_argv,
+        shell_single_quote,
+    };
+    use crate::clip::build_clip_tty_remote_wrapper;
+    use crate::config::SshConfig;
+    use russh::keys::ssh_key::LineEnding;
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::keys::{PrivateKey, PublicKey};
+    use russh::server::{self, Msg as ServerMsg, Server as _, Session, VerifiedPublicKey};
+    use russh::{Channel, ChannelId, Pty, Sig};
+    use std::fs;
+    use std::io::{self, IsTerminal};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
 
     #[test]
     fn quotes_remote_arguments_without_shell_injection() {
@@ -1628,5 +1876,680 @@ mod tests {
         let term = ShutdownSignal::new();
         term.trigger_sigterm();
         assert_eq!(term.exit_code(), Some(143));
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum MockServerBehavior {
+        ImmediateExit { code: u32 },
+        WaitForInputThenExit { code: u32 },
+        ExitBeforeTrailingDataHalfClose { code: u32 },
+        HoldOpenForSignal,
+    }
+
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct MockServerState {
+        pty_requested: AtomicBool,
+        client_eof_seen: AtomicBool,
+        exec_commands: Mutex<Vec<String>>,
+        received_stdin: Mutex<Vec<u8>>,
+        received_signals: Mutex<Vec<String>>,
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone)]
+    struct MockSshServer {
+        behavior: MockServerBehavior,
+        authorized_client_key: PublicKey,
+        state: Arc<MockServerState>,
+    }
+
+    #[cfg(unix)]
+    impl server::Server for MockSshServer {
+        type Handler = Self;
+
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    #[cfg(unix)]
+    impl server::Handler for MockSshServer {
+        type Error = russh::Error;
+
+        fn auth_publickey(
+            &mut self,
+            _user: &str,
+            key: VerifiedPublicKey<'_>,
+        ) -> impl Future<Output = Result<server::Auth, Self::Error>> + Send {
+            let auth = if key.public_key == &self.authorized_client_key {
+                server::Auth::Accept
+            } else {
+                server::Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                }
+            };
+            std::future::ready(Ok(auth))
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<ServerMsg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _term: &str,
+            _col_width: u32,
+            _row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            _modes: &[(Pty, u32)],
+            session: &mut Session,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            self.state.pty_requested.store(true, Ordering::SeqCst);
+            std::future::ready(session.channel_success(channel))
+        }
+
+        fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            if let Ok(mut guard) = self.state.exec_commands.lock() {
+                guard.push(String::from_utf8_lossy(data).into_owned());
+            }
+            let res = (|| {
+                session.channel_success(channel)?;
+                match self.behavior {
+                    MockServerBehavior::ImmediateExit { code } => {
+                        session.data(channel, &b"Password: synthetic-prompt\r\n"[..])?;
+                        session.eof(channel)?;
+                        session.exit_status_request(channel, code)?;
+                        session.close(channel)?;
+                    }
+                    MockServerBehavior::ExitBeforeTrailingDataHalfClose { code } => {
+                        session.data(channel, &b"part1\r\n"[..])?;
+                        session.exit_status_request(channel, code)?;
+                        session.data(channel, &b"part2\r\n"[..])?;
+                        session.eof(channel)?;
+                        // Intentionally withhold server CHANNEL_CLOSE to prove client half-close
+                        // handling exits without hanging when server awaits client EOF/CLOSE.
+                    }
+                    MockServerBehavior::WaitForInputThenExit { .. }
+                    | MockServerBehavior::HoldOpenForSignal => {}
+                }
+                Ok(())
+            })();
+            std::future::ready(res)
+        }
+
+        fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            let complete = if let Ok(mut guard) = self.state.received_stdin.lock() {
+                guard.extend_from_slice(data);
+                guard.ends_with(b"\n")
+            } else {
+                false
+            };
+            let res = (|| {
+                if let MockServerBehavior::WaitForInputThenExit { code } = self.behavior
+                    && complete
+                {
+                    session.data(channel, &b"confirmed\r\n"[..])?;
+                    session.eof(channel)?;
+                    session.exit_status_request(channel, code)?;
+                    session.close(channel)?;
+                }
+                Ok(())
+            })();
+            std::future::ready(res)
+        }
+
+        fn channel_eof(
+            &mut self,
+            _channel: ChannelId,
+            _session: &mut Session,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            self.state.client_eof_seen.store(true, Ordering::SeqCst);
+            std::future::ready(Ok(()))
+        }
+
+        fn signal(
+            &mut self,
+            channel: ChannelId,
+            signal: Sig,
+            session: &mut Session,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            if let Ok(mut guard) = self.state.received_signals.lock() {
+                guard.push(format!("{signal:?}"));
+            }
+            let _ = session.eof(channel);
+            let _ = session.close(channel);
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[cfg(unix)]
+    fn generate_ephemeral_ed25519() -> PrivateKey {
+        let mut seed = [0_u8; 32];
+        getrandom::fill(&mut seed).expect("ephemeral test key seed");
+        PrivateKey::from(Ed25519Keypair::from_seed(&seed))
+    }
+
+    #[cfg(unix)]
+    struct LoopbackSshFixture {
+        _temp_dir: TempDir,
+        ssh: SshConfig,
+        target: String,
+        state: Arc<MockServerState>,
+        shutdown_handle: russh::server::RunningServerHandle,
+    }
+
+    #[cfg(unix)]
+    async fn start_loopback_ssh_fixture(behavior: MockServerBehavior) -> LoopbackSshFixture {
+        let host_key = generate_ephemeral_ed25519();
+        let host_pub = host_key
+            .public_key()
+            .to_openssh()
+            .expect("encode host pubkey");
+        let client_key = generate_ephemeral_ed25519();
+        let client_pub = client_key.public_key().clone();
+
+        let temp_dir = tempfile::tempdir().expect("create fixture temp dir");
+        let client_key_path = temp_dir.path().join("id_ed25519");
+        let known_hosts_path = temp_dir.path().join("known_hosts");
+        let ssh_config_path = temp_dir.path().join("ssh_config");
+
+        let client_key_pem = client_key
+            .to_openssh(LineEnding::LF)
+            .expect("encode client private key");
+        fs::write(&client_key_path, client_key_pem.as_bytes()).expect("write client key");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback ssh listener");
+        let port = listener.local_addr().expect("listener addr").port();
+
+        fs::write(
+            &known_hosts_path,
+            format!("[127.0.0.1]:{port} {host_pub}\n"),
+        )
+        .expect("write known_hosts");
+        fs::write(
+            &ssh_config_path,
+            format!(
+                "Host synthetic-loopback\n  HostName 127.0.0.1\n  Port {port}\n  User tester\n  UserKnownHostsFile {}\n",
+                known_hosts_path.display()
+            ),
+        )
+        .expect("write ssh config");
+
+        let server_cfg = Arc::new(russh::server::Config {
+            auth_rejection_time: Duration::from_millis(10),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let state = Arc::new(MockServerState::default());
+        let mut server = MockSshServer {
+            behavior,
+            authorized_client_key: client_pub,
+            state: Arc::clone(&state),
+        };
+        let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let running = server.run_on_socket(server_cfg, &listener);
+            let _ = handle_tx.send(running.handle());
+            let _ = running.await;
+        });
+        let shutdown_handle = handle_rx.await.expect("receive server shutdown handle");
+
+        let ssh = SshConfig {
+            alias: Some("synthetic-loopback".to_owned()),
+            port,
+            user: Some("tester".to_owned()),
+            identity_file: Some(client_key_path.display().to_string()),
+            config_file: Some(ssh_config_path.display().to_string()),
+            control_master: false,
+            control_persist_secs: 0,
+            ..SshConfig::default()
+        };
+        LoopbackSshFixture {
+            _temp_dir: temp_dir,
+            ssh,
+            target: "synthetic-loopback".to_owned(),
+            state,
+            shutdown_handle,
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_with_bounded_timeout<T: Send + 'static>(
+        timeout: Duration,
+        label: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        rx.recv_timeout(timeout).unwrap_or_else(|err| {
+            panic!("{label} exceeded {}ms timeout: {err}", timeout.as_millis())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_tty_exits_promptly_with_idle_open_stdin_and_omits_live_io_from_capture() {
+        let wrapper = build_clip_tty_remote_wrapper("printf 'ok'; exit 7").expect("wrapper");
+        let (code, stdout_len, stderr_len, combined_len, pty_seen, exec_cmds) =
+            run_with_bounded_timeout(
+                Duration::from_secs(5),
+                "idle-stdin interactive exit",
+                move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build runtime");
+                    let res = runtime.block_on(async {
+                        let fixture =
+                            start_loopback_ssh_fixture(MockServerBehavior::ImmediateExit {
+                                code: 7,
+                            })
+                            .await;
+                        let mut session = NativeSession::connect(&fixture.ssh, &fixture.target)
+                            .await
+                            .expect("connect loopback ssh");
+                        let channel = session
+                            .handle
+                            .lock()
+                            .await
+                            .channel_open_session()
+                            .await
+                            .expect("open session channel");
+                        channel
+                            .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+                            .await
+                            .expect("request pty");
+
+                        // Hold the pipe write-end open and idle for the entire session + runtime drop,
+                        // reproducing a real interactive TTY where no further keystrokes arrive after exit.
+                        let (stdin_tx, stdin_rx) =
+                            tokio::net::unix::pipe::pipe().expect("create interactive stdin pipe");
+                        let mut live_out = Vec::new();
+                        let output = pump_session_channel(
+                            channel,
+                            wrapper.as_bytes(),
+                            None,
+                            RunMode::Live,
+                            Some(InteractiveInput::Async(stdin_rx)),
+                            LiveSinks {
+                                stdout: &mut live_out,
+                                stderr: tokio::io::sink(),
+                            },
+                            &ShutdownSignal::new(),
+                        )
+                        .await
+                        .expect("pump interactive channel");
+                        assert_eq!(live_out, b"Password: synthetic-prompt\r\n");
+                        session.disconnect().await;
+                        fixture.shutdown_handle.shutdown("test complete".into());
+
+                        // Keep write-end alive past channel teardown and disconnect.
+                        let result = (
+                            output.status.code(),
+                            output.stdout.len(),
+                            output.stderr.len(),
+                            output.combined.len(),
+                            fixture.state.pty_requested.load(Ordering::SeqCst),
+                            fixture
+                                .state
+                                .exec_commands
+                                .lock()
+                                .expect("exec lock")
+                                .clone(),
+                        );
+                        (result, stdin_tx)
+                    });
+                    // Drop the runtime BEFORE dropping `stdin_tx`: this is the exact drop point that
+                    // hung indefinitely with `tokio::io::stdin()` blocking threads.
+                    drop(runtime);
+                    drop(res.1);
+                    res.0
+                },
+            );
+
+        assert_eq!(code, Some(7));
+        assert!(
+            pty_seen,
+            "remote server must observe interactive PTY request"
+        );
+        assert_eq!(exec_cmds.len(), 1);
+        assert!(exec_cmds[0].contains("SKIFF_CLIP_ACTIVE=1 RUNCLIP_ACTIVE=1 bash -- \"$tmp\""));
+        // TTY privacy boundary: RunMode::Live must never buffer terminal output for clipboard capture.
+        assert_eq!(stdout_len, 0);
+        assert_eq!(stderr_len, 0);
+        assert_eq!(combined_len, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_tty_forwards_input_and_exits_without_trailing_keystroke() {
+        let (code, received) = run_with_bounded_timeout(
+            Duration::from_secs(5),
+            "interactive input then clean exit",
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime");
+                let (result, stdin_tx) = runtime.block_on(async {
+                    let fixture =
+                        start_loopback_ssh_fixture(MockServerBehavior::WaitForInputThenExit {
+                            code: 0,
+                        })
+                        .await;
+                    let mut session = NativeSession::connect(&fixture.ssh, &fixture.target)
+                        .await
+                        .expect("connect loopback ssh");
+                    let channel = session
+                        .handle
+                        .lock()
+                        .await
+                        .channel_open_session()
+                        .await
+                        .expect("open session channel");
+                    channel
+                        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+                        .await
+                        .expect("request pty");
+
+                    let (mut stdin_tx, stdin_rx) =
+                        tokio::net::unix::pipe::pipe().expect("create interactive stdin pipe");
+                    stdin_tx
+                        .write_all(b"synthetic-pass\n")
+                        .await
+                        .expect("write interactive input");
+                    // Intentionally keep `stdin_tx` open without EOF or any second keystroke.
+                    let mut live_out = Vec::new();
+                    let output = pump_session_channel(
+                        channel,
+                        b"sudo -k true",
+                        None,
+                        RunMode::Live,
+                        Some(InteractiveInput::Async(stdin_rx)),
+                        LiveSinks {
+                            stdout: &mut live_out,
+                            stderr: tokio::io::sink(),
+                        },
+                        &ShutdownSignal::new(),
+                    )
+                    .await
+                    .expect("pump interactive channel");
+                    assert_eq!(live_out, b"confirmed\r\n");
+                    session.disconnect().await;
+                    fixture.shutdown_handle.shutdown("test complete".into());
+                    let received = fixture
+                        .state
+                        .received_stdin
+                        .lock()
+                        .expect("stdin lock")
+                        .clone();
+                    ((output.status.code(), received), stdin_tx)
+                });
+                drop(runtime);
+                drop(stdin_tx);
+                result
+            },
+        );
+
+        assert_eq!(code, Some(0));
+        assert_eq!(received, b"synthetic-pass\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_tty_handles_exit_status_before_trailing_data_and_half_close_eof() {
+        let (code, client_eof_seen) =
+            run_with_bounded_timeout(Duration::from_secs(5), "half-close channel exit", || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime");
+                let (result, stdin_tx) = runtime.block_on(async {
+                    let fixture = start_loopback_ssh_fixture(
+                        MockServerBehavior::ExitBeforeTrailingDataHalfClose { code: 42 },
+                    )
+                    .await;
+                    let mut session = NativeSession::connect(&fixture.ssh, &fixture.target)
+                        .await
+                        .expect("connect loopback ssh");
+                    let channel = session
+                        .handle
+                        .lock()
+                        .await
+                        .channel_open_session()
+                        .await
+                        .expect("open session channel");
+                    channel
+                        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+                        .await
+                        .expect("request pty");
+
+                    let (stdin_tx, stdin_rx) =
+                        tokio::net::unix::pipe::pipe().expect("create interactive stdin pipe");
+                    let mut live_out = Vec::new();
+                    let output = pump_session_channel(
+                        channel,
+                        b"half-close-cmd",
+                        None,
+                        RunMode::Live,
+                        Some(InteractiveInput::Async(stdin_rx)),
+                        LiveSinks {
+                            stdout: &mut live_out,
+                            stderr: tokio::io::sink(),
+                        },
+                        &ShutdownSignal::new(),
+                    )
+                    .await
+                    .expect("pump half-close channel");
+                    assert_eq!(live_out, b"part1\r\npart2\r\n");
+                    session.disconnect().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    fixture.shutdown_handle.shutdown("test complete".into());
+                    let eof_seen = fixture.state.client_eof_seen.load(Ordering::SeqCst);
+                    ((output.status.code(), eof_seen), stdin_tx)
+                });
+                drop(runtime);
+                drop(stdin_tx);
+                result
+            });
+
+        assert_eq!(code, Some(42));
+        assert!(
+            client_eof_seen,
+            "client should send channel EOF on ExitStatus when local stdin is still idle"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_tty_signal_interrupt_exits_promptly_with_idle_stdin() {
+        let (code, signals_seen) = run_with_bounded_timeout(
+            Duration::from_secs(5),
+            "signal interrupt with idle stdin",
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime");
+                let (result, stdin_tx) = runtime.block_on(async {
+                    let fixture =
+                        start_loopback_ssh_fixture(MockServerBehavior::HoldOpenForSignal).await;
+                    let mut session = NativeSession::connect(&fixture.ssh, &fixture.target)
+                        .await
+                        .expect("connect loopback ssh");
+                    let channel = session
+                        .handle
+                        .lock()
+                        .await
+                        .channel_open_session()
+                        .await
+                        .expect("open session channel");
+                    channel
+                        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+                        .await
+                        .expect("request pty");
+
+                    let (stdin_tx, stdin_rx) =
+                        tokio::net::unix::pipe::pipe().expect("create interactive stdin pipe");
+                    let shutdown = ShutdownSignal::new();
+                    let trigger = shutdown.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        trigger.trigger_sigterm();
+                    });
+                    let output = pump_session_channel(
+                        channel,
+                        b"sleep 60",
+                        None,
+                        RunMode::Live,
+                        Some(InteractiveInput::Async(stdin_rx)),
+                        LiveSinks {
+                            stdout: tokio::io::sink(),
+                            stderr: tokio::io::sink(),
+                        },
+                        &shutdown,
+                    )
+                    .await
+                    .expect("pump signal-interrupted channel");
+                    session.disconnect().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    fixture.shutdown_handle.shutdown("test complete".into());
+                    let signals = fixture
+                        .state
+                        .received_signals
+                        .lock()
+                        .expect("signals lock")
+                        .clone();
+                    ((output.status.code(), signals), stdin_tx)
+                });
+                drop(runtime);
+                drop(stdin_tx);
+                result
+            },
+        );
+
+        assert_eq!(code, Some(143));
+        assert!(
+            signals_seen.iter().any(|sig| sig.contains("TERM")),
+            "expected remote server to receive TERM signal, got {signals_seen:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_pty_configuration_fails_closed_without_terminal() {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            return;
+        }
+        let err = run_with_bounded_timeout(
+            Duration::from_secs(5),
+            "configure_pty non-terminal fail-closed",
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime");
+                runtime.block_on(async {
+                    let fixture =
+                        start_loopback_ssh_fixture(MockServerBehavior::ImmediateExit { code: 0 })
+                            .await;
+                    let mut session = NativeSession::connect(&fixture.ssh, &fixture.target)
+                        .await
+                        .expect("connect loopback ssh");
+                    let mut channel = session
+                        .handle
+                        .lock()
+                        .await
+                        .channel_open_session()
+                        .await
+                        .expect("open session channel");
+                    let err = configure_pty(&mut channel, true, true)
+                        .await
+                        .err()
+                        .expect("must reject non-terminal interactive PTY");
+                    session.disconnect().await;
+                    fixture.shutdown_handle.shutdown("test complete".into());
+                    err
+                })
+            },
+        );
+        assert!(err.contains("interactive SSH PTY requires terminal stdin and stdout"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_run_live_on_real_tty_exits_promptly_when_attached_to_terminal() {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return;
+        }
+        let outcome = run_with_bounded_timeout(
+            Duration::from_secs(5),
+            "real-tty NativeCommand::run_live exit",
+            || {
+                let server_rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build server runtime");
+                let (ssh_tx, ssh_rx) = mpsc::channel();
+                let server_thread = thread::spawn(move || {
+                    server_rt.block_on(async {
+                        let fixture =
+                            start_loopback_ssh_fixture(MockServerBehavior::ImmediateExit {
+                                code: 9,
+                            })
+                            .await;
+                        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                        let _ = ssh_tx.send((fixture.ssh.clone(), fixture.target.clone(), done_tx));
+                        let _ = done_rx.await;
+                        fixture.shutdown_handle.shutdown("test complete".into());
+                    });
+                });
+                let (ssh, target, done_tx) = ssh_rx.recv().expect("receive fixture config");
+                let mut cmd = NativeCommand {
+                    ssh,
+                    target,
+                    remote_command: build_clip_tty_remote_wrapper("exit 9").expect("wrapper"),
+                    allocate_pty: true,
+                    input: None,
+                    local_forwards: Vec::new(),
+                    clasp: None,
+                };
+                let res = cmd.run_live(&ShutdownSignal::new());
+                let _ = done_tx.send(());
+                let _ = server_thread.join();
+                res
+            },
+        )
+        .expect("run_live on real TTY must succeed");
+        match outcome {
+            WaitOutcome::Exited(status) => assert_eq!(status.code(), Some(9)),
+            WaitOutcome::Interrupted(code) => panic!("unexpected interrupt {code}"),
+        }
     }
 }

@@ -2,6 +2,7 @@
 members = [
   "crates/skiff",
   "crates/clasp",
+  "crates/koda-quick-tts",
   "plugins/clasp-zellij",
   "xtask",
 ]
