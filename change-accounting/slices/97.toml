@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 97
+pr = 97
+subject = "perf(skiff): add byte dispatch, deferred slice copying, and streaming Bech32"
+changelog = "changes/97.no-changelog.md"
+breaking_evidence = []
+
+[[target]]
+name = "skiff"
+observed = "internal"
