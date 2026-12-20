@@ -6,9 +6,10 @@ use crate::protocol::{
 };
 use crate::queue::{QueuePolicy, TtsQueue};
 use crate::transport::{SpeakRequest, TtsTransport};
-use std::fs::{self, DirBuilder, Permissions};
+use skiff_fs::PrivatePathError;
+use std::fs::{self, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -404,41 +405,11 @@ fn finish_speaking(state: &SharedState) {
     }
 }
 
-/// Ensures the parent directory exists and is strictly owner-only (`0700`).
-fn verify_or_create_private_parent(parent: &Path) -> Result<(), TtsError> {
-    if parent.as_os_str().is_empty() {
-        return Err(TtsError::InvalidConfig(
-            "socket path must have a private parent directory".to_owned(),
-        ));
+fn map_private_path_error(err: PrivatePathError) -> TtsError {
+    match err {
+        PrivatePathError::Io { source, .. } => TtsError::Io(source),
+        other => TtsError::InvalidConfig(other.to_string()),
     }
-    match fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(TtsError::InvalidConfig(format!(
-                    "socket parent {} must be a real directory (not a symlink)",
-                    parent.display()
-                )));
-            }
-            let mode = meta.permissions().mode() & 0o777;
-            if (mode & 0o077) != 0 {
-                return Err(TtsError::InvalidConfig(format!(
-                    "refusing to bind in group/world-accessible directory {} (mode {mode:03o}); use 0700",
-                    parent.display()
-                )));
-            }
-            return Ok(());
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(TtsError::Io(err)),
-    }
-    let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(parent)?;
-    let meta = fs::symlink_metadata(parent)?;
-    if (meta.permissions().mode() & 0o077) != 0 {
-        fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 /// Safely binds an owner-only (`0600`) Unix socket inside a verified `0700` directory.
@@ -446,7 +417,7 @@ fn bind_secure_socket(socket_path: &Path) -> Result<UnixListener, TtsError> {
     let parent = socket_path.parent().ok_or_else(|| {
         TtsError::InvalidConfig("socket path must include a parent directory".to_owned())
     })?;
-    verify_or_create_private_parent(parent)?;
+    skiff_fs::verify_or_create_private_dir(parent).map_err(map_private_path_error)?;
 
     match fs::symlink_metadata(socket_path) {
         Ok(meta) => {

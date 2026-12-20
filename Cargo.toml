@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/skiff-fs",
   "crates/skiff",
   "crates/clasp",
   "crates/koda-quick-tts",

@@ -365,6 +365,7 @@ dependencies = [
  "arboard",
  "clap",
  "getrandom",
+ "skiff-fs",
  "tempfile",
  "wl-clipboard-rs",
 ]
@@ -1101,6 +1102,7 @@ dependencies = [
  "getrandom",
  "serde",
  "serde_json",
+ "skiff-fs",
  "tempfile",
 ]
 
@@ -2091,11 +2093,16 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "skiff-fs",
  "socket2",
  "tempfile",
  "tokio",
  "toml",
 ]
+
+[[package]]
+name = "skiff-fs"
+version = "1.2.0"
 
 [[package]]
 name = "slab"

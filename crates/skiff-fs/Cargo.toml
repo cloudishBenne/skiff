@@ -1,0 +1,11 @@
+[package]
+name = "skiff-fs"
+description = "Shared private directory and file ownership/permission validation for Skiff workspace binaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@ anstream.workspace = true
 anstyle.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+skiff-fs = { path = "../skiff-fs" }
 
 [target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 arboard.workspace = true

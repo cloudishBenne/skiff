@@ -6,9 +6,10 @@ use crate::protocol::{
     WIRE_ERR_OPENER_FAILED, clamp_max_bytes, ct_eq, read_request_header, read_request_payload,
     write_response,
 };
-use std::fs::{self, DirBuilder, Permissions};
+use skiff_fs::PrivatePathError;
+use std::fs::{self, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -120,41 +121,11 @@ impl Drop for BrokerHandle {
     }
 }
 
-/// Ensures the parent directory exists and is strictly owner-only (`0700`) without mutating
-/// pre-existing directory permissions.
-fn verify_or_create_private_parent(parent: &Path) -> Result<(), ClaspError> {
-    if parent.as_os_str().is_empty() {
-        return Err(ClaspError::InvalidConfig(
-            "socket path must have a private parent directory".to_owned(),
-        ));
+fn map_private_path_error(err: PrivatePathError) -> ClaspError {
+    match err {
+        PrivatePathError::Io { source, .. } => ClaspError::Io(source),
+        other => ClaspError::InvalidConfig(other.to_string()),
     }
-    if parent.exists() {
-        let meta = fs::symlink_metadata(parent)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(ClaspError::InvalidConfig(format!(
-                "socket parent {} must be a real directory (not a symlink)",
-                parent.display()
-            )));
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(ClaspError::InvalidConfig(format!(
-                "refusing to bind in group/world-accessible directory {} (mode {:03o}); use an owner-only 0700 directory",
-                parent.display(),
-                mode
-            )));
-        }
-        return Ok(());
-    }
-    let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(parent)?;
-    // Verify resulting leaf permissions are owner-only even under unexpected umask.
-    let meta = fs::symlink_metadata(parent)?;
-    if (meta.permissions().mode() & 0o077) != 0 {
-        fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 /// Safely binds a mode-`0600` Unix socket inside an owner-only `0700` directory.
@@ -163,7 +134,7 @@ fn bind_secure_socket(socket_path: &Path) -> Result<UnixListener, ClaspError> {
     let parent = socket_path.parent().ok_or_else(|| {
         ClaspError::InvalidConfig("socket path must include a parent directory".to_owned())
     })?;
-    verify_or_create_private_parent(parent)?;
+    skiff_fs::verify_or_create_private_dir(parent).map_err(map_private_path_error)?;
 
     match fs::symlink_metadata(socket_path) {
         Ok(meta) => {
@@ -659,28 +630,7 @@ pub fn serve_forever_with_opener(
 /// # Errors
 /// Returns [`ClaspError::InvalidConfig`] if the file is group/world-accessible or not regular.
 pub fn verify_private_file_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), ClaspError> {
-    if !meta.is_file() {
-        return Err(ClaspError::InvalidConfig(format!(
-            "{} must be a regular file",
-            path.display()
-        )));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(ClaspError::InvalidConfig(format!(
-            "{} has unsafe permissions {:03o} (must be 0600)",
-            path.display(),
-            mode
-        )));
-    }
-    let sym = fs::symlink_metadata(path)?;
-    if sym.file_type().is_symlink() || sym.dev() != meta.dev() || sym.ino() != meta.ino() {
-        return Err(ClaspError::InvalidConfig(format!(
-            "{} must not be a symlink",
-            path.display()
-        )));
-    }
-    Ok(())
+    skiff_fs::verify_private_file_metadata(path, meta).map_err(map_private_path_error)
 }
 
 #[cfg(test)]
