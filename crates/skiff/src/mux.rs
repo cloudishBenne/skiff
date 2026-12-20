@@ -21,11 +21,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 const MUX_DAEMON_ENV: &str = "SKIFF_INTERNAL_MUX_DAEMON";
 const MUX_DISABLE_ENV: &str = "SKIFF_NO_MUX";
@@ -438,7 +437,8 @@ async fn execute_over_stream(
     let mut combined_bytes = Vec::new();
     let mut stdout = tokio::io::stdout();
     let mut stderr = tokio::io::stderr();
-    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    let shutdown = signal.notified();
+    tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
@@ -489,17 +489,15 @@ async fn execute_over_stream(
                     Ok(Some(_)) => {}
                 }
             }
-            _ = tick.tick() => {
-                if let Some(code) = signal.exit_code() {
-                    let sig_byte = if code == 130 { 2_u8 } else { 15_u8 };
-                    let _ = write_frame(stream, TAG_SIGNAL, &[sig_byte]).await;
-                    return StreamExecOutcome::Completed(NativeOutput {
-                        status: NativeStatus::from_code(code),
-                        stdout: stdout_bytes,
-                        stderr: stderr_bytes,
-                        combined: combined_bytes,
-                    });
-                }
+            code = &mut shutdown => {
+                let sig_byte = if code == 130 { 2_u8 } else { 15_u8 };
+                let _ = write_frame(stream, TAG_SIGNAL, &[sig_byte]).await;
+                return StreamExecOutcome::Completed(NativeOutput {
+                    status: NativeStatus::from_code(code),
+                    stdout: stdout_bytes,
+                    stderr: stderr_bytes,
+                    combined: combined_bytes,
+                });
             }
         }
     }
@@ -589,47 +587,12 @@ async fn serve_mux_daemon(spec: DaemonLaunchSpec) -> Result<(), String> {
     }
 
     let idle_ttl = Duration::from_secs(spec.idle_persist_secs.max(1));
-    let active = Arc::new(AtomicUsize::new(0));
-    let last_activity = Arc::new(AsyncMutex::new(Instant::now()));
-    let shutdown_notify = Arc::new(Notify::new());
-    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
-
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        *last_activity.lock().await = Instant::now();
-                        active.fetch_add(1, Ordering::SeqCst);
-                        let handle = Arc::clone(&session.handle);
-                        let active_c = Arc::clone(&active);
-                        let activity_c = Arc::clone(&last_activity);
-                        let notify_c = Arc::clone(&shutdown_notify);
-                        tokio::spawn(async move {
-                            let dead = handle_mux_client(stream, handle).await;
-                            *activity_c.lock().await = Instant::now();
-                            active_c.fetch_sub(1, Ordering::SeqCst);
-                            if dead {
-                                notify_c.notify_one();
-                            }
-                        });
-                    }
-                    Err(_) => break,
-                }
-            }
-            () = shutdown_notify.notified() => {
-                break;
-            }
-            _ = idle_tick.tick() => {
-                if active.load(Ordering::SeqCst) == 0 {
-                    let idle = last_activity.lock().await.elapsed();
-                    if idle >= idle_ttl {
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let handle = Arc::clone(&session.handle);
+    run_mux_accept_loop(listener, idle_ttl, move |stream| {
+        let handle = Arc::clone(&handle);
+        async move { handle_mux_client(stream, handle).await }
+    })
+    .await;
 
     let _ = session
         .handle
@@ -638,6 +601,48 @@ async fn serve_mux_daemon(spec: DaemonLaunchSpec) -> Result<(), String> {
         .disconnect(Disconnect::ByApplication, "", "en")
         .await;
     Ok(())
+}
+
+async fn run_mux_accept_loop<F, Fut>(listener: UnixListener, idle_ttl: Duration, mut on_client: F)
+where
+    F: FnMut(UnixStream) -> Fut,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    let mut active_clients: usize = 0;
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<bool>();
+    let idle_sleep = tokio::time::sleep(idle_ttl);
+    tokio::pin!(idle_sleep);
+
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        active_clients += 1;
+                        let done_tx = done_tx.clone();
+                        let client_fut = on_client(stream);
+                        tokio::spawn(async move {
+                            let dead = client_fut.await;
+                            let _ = done_tx.send(dead);
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+            Some(dead) = done_rx.recv() => {
+                active_clients = active_clients.saturating_sub(1);
+                if dead {
+                    break;
+                }
+                if active_clients == 0 {
+                    idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_ttl);
+                }
+            }
+            () = &mut idle_sleep, if active_clients == 0 => {
+                break;
+            }
+        }
+    }
 }
 
 /// Opens a remote SSH session channel and starts `remote_cmd` with a strict roaming ceiling.
@@ -888,6 +893,157 @@ mod tests {
             let (tag, payload) = read_frame(&mut client).await.unwrap().unwrap();
             assert_eq!(tag, TAG_PONG);
             assert_eq!(payload, b"");
+        });
+    }
+
+    #[test]
+    fn execute_over_stream_sends_tag_signal_and_exits_immediately_on_shutdown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            for (trigger_int, expected_sig, expected_code) in
+                [(true, 2_u8, 130), (false, 15_u8, 143)]
+            {
+                let (mut client, mut server) = tokio::net::UnixStream::pair().expect("pair");
+                let cmd = crate::ssh::NativeCommand {
+                    ssh: crate::config::SshConfig::default(),
+                    target: "workstation".to_owned(),
+                    remote_command: "sleep 60".to_owned(),
+                    allocate_pty: false,
+                    input: None,
+                    local_forwards: Vec::new(),
+                    clasp: None,
+                };
+                let signal = crate::ssh::ShutdownSignal::new();
+                let trigger = signal.clone();
+
+                let server_task = tokio::spawn(async move {
+                    let mut magic = [0_u8; 4];
+                    tokio::io::AsyncReadExt::read_exact(&mut server, &mut magic)
+                        .await
+                        .expect("read magic");
+                    assert_eq!(&magic, MUX_MAGIC);
+                    let (tag, payload) = read_frame(&mut server)
+                        .await
+                        .expect("read exec")
+                        .expect("exec frame");
+                    assert_eq!(tag, super::TAG_EXEC);
+                    assert_eq!(payload, b"sleep 60");
+
+                    if trigger_int {
+                        trigger.trigger_sigint();
+                    } else {
+                        trigger.trigger_sigterm();
+                    }
+
+                    read_frame(&mut server)
+                        .await
+                        .expect("read signal")
+                        .expect("signal frame")
+                });
+
+                let outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    super::execute_over_stream(
+                        &mut client,
+                        &cmd,
+                        crate::ssh::RunMode::Capture,
+                        &signal,
+                    ),
+                )
+                .await
+                .expect("execute_over_stream should exit immediately on signal");
+
+                match outcome {
+                    super::StreamExecOutcome::Completed(output) => {
+                        assert_eq!(output.status.code(), Some(expected_code));
+                    }
+                    super::StreamExecOutcome::TransportDead => panic!("unexpected TransportDead"),
+                    super::StreamExecOutcome::Fatal(err) => panic!("unexpected Fatal: {err}"),
+                }
+
+                let (sig_tag, sig_payload) = server_task.await.expect("server task");
+                assert_eq!(sig_tag, super::TAG_SIGNAL);
+                assert_eq!(sig_payload, vec![expected_sig]);
+            }
+        });
+    }
+
+    #[test]
+    fn mux_accept_loop_stays_alive_while_client_active_resets_idle_deadline_and_exits() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let sock = tmp.path().join("idle-test.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).expect("bind unix listener");
+            let idle_ttl = std::time::Duration::from_millis(120);
+
+            let daemon = tokio::spawn(super::run_mux_accept_loop(
+                listener,
+                idle_ttl,
+                |mut stream| async move {
+                    let mut buf = [0_u8; 16];
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                    false
+                },
+            ));
+
+            // Hold a client connection longer than idle_ttl; daemon must remain alive.
+            let client = tokio::net::UnixStream::connect(&sock)
+                .await
+                .expect("connect client");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(
+                !daemon.is_finished(),
+                "daemon should stay alive while a client holds a stream"
+            );
+
+            // Disconnect client; idle deadline should reset to a fresh idle_ttl.
+            drop(client);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(
+                !daemon.is_finished(),
+                "daemon should reset idle deadline after client disconnect"
+            );
+
+            // Once idle for idle_ttl, daemon should exit cleanly.
+            tokio::time::timeout(std::time::Duration::from_secs(2), daemon)
+                .await
+                .expect("daemon should exit after idle_ttl")
+                .expect("daemon task panicked");
+        });
+    }
+
+    #[test]
+    fn mux_accept_loop_exits_immediately_when_client_reports_dead() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let sock = tmp.path().join("dead-test.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).expect("bind unix listener");
+
+            let daemon = tokio::spawn(super::run_mux_accept_loop(
+                listener,
+                std::time::Duration::from_secs(60),
+                |_stream| async move { true },
+            ));
+
+            let _client = tokio::net::UnixStream::connect(&sock)
+                .await
+                .expect("connect client");
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), daemon)
+                .await
+                .expect("daemon should exit immediately when client reports dead")
+                .expect("daemon task panicked");
         });
     }
 }
