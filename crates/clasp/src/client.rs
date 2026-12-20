@@ -148,8 +148,27 @@ impl ClaspClient {
             token: self.token,
             payload,
         };
-        write_request(&mut stream, &req, frame_limit)?;
-        let resp = read_response(&mut stream, frame_limit)?;
+        let resp = match write_request(&mut stream, &req, frame_limit) {
+            Ok(()) => read_response(&mut stream, frame_limit)?,
+            Err(err) => {
+                let early_close = matches!(
+                    &err,
+                    ClaspError::Io(io_err)
+                        if matches!(
+                            io_err.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        )
+                );
+                if early_close {
+                    match read_response(&mut stream, frame_limit) {
+                        Ok(resp) => resp,
+                        Err(_) => return Err(err),
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        };
 
         match resp.status {
             ResponseStatus::Ok => Ok(resp.payload),

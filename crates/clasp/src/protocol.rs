@@ -271,8 +271,15 @@ pub fn write_request<W: Write>(
     header[5] = frame.op as u8;
     header[6..38].copy_from_slice(&frame.token);
     header[38..42].copy_from_slice(&len.to_be_bytes());
-    writer.write_all(&header)?;
-    if !frame.payload.is_empty() {
+    if frame.payload.is_empty() {
+        writer.write_all(&header)?;
+    } else if frame.payload.len() <= MAX_OPEN_URL_BYTES {
+        let mut combined = Vec::with_capacity(HEADER_LEN + frame.payload.len());
+        combined.extend_from_slice(&header);
+        combined.extend_from_slice(&frame.payload);
+        writer.write_all(&combined)?;
+    } else {
+        writer.write_all(&header)?;
         writer.write_all(&frame.payload)?;
     }
     writer.flush()?;
