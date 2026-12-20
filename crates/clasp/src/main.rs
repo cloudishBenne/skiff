@@ -12,7 +12,7 @@ use clasp::protocol::{
     ClaspError, DEFAULT_MAX_BYTES, DEFAULT_MAX_OPENS, TOKEN_LEN, clamp_max_bytes, decode_token_hex,
     encode_token_hex, generate_token,
 };
-use clasp::style::{Renderer, parse_cli_styled};
+use clasp::style::{Renderer, StyleContext};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
@@ -702,7 +702,9 @@ fn main() -> ExitCode {
     if let Some(code) = clasp::backend::run_native_owner_if_requested() {
         return code;
     }
-    let cli = match parse_cli_styled::<Cli>(env::args().collect()) {
+    let style_ctx = StyleContext::detect();
+    let argv: Vec<String> = env::args().collect();
+    let cli = match style_ctx.parse_cli::<Cli>(&argv) {
         Ok(cli) => cli,
         Err(code) => {
             let byte = u8::try_from(code.clamp(0, 255)).unwrap_or(2);
@@ -710,7 +712,7 @@ fn main() -> ExitCode {
         }
     };
     let json_mode = matches!(cli.command, Commands::Open { json: true, .. });
-    let renderer = Renderer::for_stderr(cli.no_color);
+    let renderer = style_ctx.renderer_stderr(cli.no_color);
     match run(cli, &renderer) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

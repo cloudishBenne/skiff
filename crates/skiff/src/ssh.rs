@@ -16,7 +16,7 @@ use std::io::{self, IsTerminal};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -887,6 +887,34 @@ impl client::Handler for ClientHandler {
     }
 }
 
+#[cfg(test)]
+static SSH_CONFIG_READ_PATHS: std::sync::OnceLock<std::sync::Mutex<Vec<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn record_ssh_config_read(path: &Path) {
+    let log = SSH_CONFIG_READ_PATHS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut guard) = log.lock() {
+        guard.push(path.to_path_buf());
+    }
+}
+
+#[cfg(test)]
+fn count_ssh_config_reads(path: &Path) -> usize {
+    SSH_CONFIG_READ_PATHS
+        .get()
+        .and_then(|log| log.lock().ok())
+        .map_or(0, |guard| {
+            guard.iter().filter(|p| p.as_path() == path).count()
+        })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedWithConfig {
+    pub(crate) target: ResolvedTarget,
+    pub(crate) normalized_config: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedTarget {
     pub(crate) alias: String,
@@ -903,26 +931,22 @@ pub(crate) struct ResolvedTarget {
 }
 
 impl ResolvedTarget {
-    pub(crate) fn resolve(ssh: &SshConfig, target: &str) -> Result<Self, String> {
+    pub(crate) fn resolve_with_config(
+        ssh: &SshConfig,
+        target: &str,
+    ) -> Result<ResolvedWithConfig, String> {
         validate_native_extra_args(&ssh.extra_args)?;
-        let (target_user, raw_target) = split_user_host(target);
-        let alias = ssh.alias.as_deref().unwrap_or(raw_target).to_owned();
+        let home = home_dir();
         let config_path = ssh
             .config_file
             .as_ref()
-            .map_or_else(default_ssh_config, PathBuf::from);
-        let parsed = if config_path.is_file() {
-            Some(
-                russh_config::parse(
-                    &crate::ssh_config::load_normalized(
-                        &config_path,
-                        &home_dir().join(".ssh"),
-                        &home_dir(),
-                    )?,
-                    &alias,
-                )
-                .map_err(|err| format!("failed to parse {}: {err}", config_path.display()))?,
-            )
+            .map_or_else(|| home.join(".ssh/config"), PathBuf::from);
+        let normalized_config = if config_path.is_file() {
+            let normalized =
+                crate::ssh_config::load_normalized(&config_path, &home.join(".ssh"), &home)?;
+            #[cfg(test)]
+            record_ssh_config_read(&config_path);
+            Some(normalized)
         } else if ssh.config_file.is_some() {
             return Err(format!(
                 "SSH config file {} does not exist",
@@ -930,6 +954,49 @@ impl ResolvedTarget {
             ));
         } else {
             None
+        };
+        let resolved = Self::resolve_from_normalized_with_home(
+            ssh,
+            target,
+            normalized_config.as_deref(),
+            &home,
+            &config_path,
+        )?;
+        Ok(ResolvedWithConfig {
+            target: resolved,
+            normalized_config,
+        })
+    }
+
+    pub(crate) fn resolve_from_normalized(
+        ssh: &SshConfig,
+        target: &str,
+        normalized_config: Option<&str>,
+    ) -> Result<Self, String> {
+        validate_native_extra_args(&ssh.extra_args)?;
+        let home = home_dir();
+        let config_path = ssh
+            .config_file
+            .as_ref()
+            .map_or_else(|| home.join(".ssh/config"), PathBuf::from);
+        Self::resolve_from_normalized_with_home(ssh, target, normalized_config, &home, &config_path)
+    }
+
+    fn resolve_from_normalized_with_home(
+        ssh: &SshConfig,
+        target: &str,
+        normalized_config: Option<&str>,
+        home: &Path,
+        config_path: &Path,
+    ) -> Result<Self, String> {
+        let (target_user, raw_target) = split_user_host(target);
+        let alias = ssh.alias.as_deref().unwrap_or(raw_target).to_owned();
+        let parsed = match normalized_config {
+            Some(text) => Some(
+                russh_config::parse(text, &alias)
+                    .map_err(|err| format!("failed to parse {}: {err}", config_path.display()))?,
+            ),
+            None => None,
         };
         if parsed
             .as_ref()
@@ -968,7 +1035,7 @@ impl ResolvedTarget {
             .unwrap_or_else(current_user);
         let mut identity_files = Vec::new();
         if let Some(path) = ssh.identity_file.as_deref() {
-            identity_files.push(expand_home(path));
+            identity_files.push(expand_home_with(path, home));
         }
         if let Some(files) = parsed
             .as_ref()
@@ -983,7 +1050,7 @@ impl ResolvedTarget {
         let known_hosts = parsed
             .as_ref()
             .and_then(|cfg| cfg.host_config.user_known_hosts_file.clone())
-            .unwrap_or_else(default_known_hosts);
+            .unwrap_or_else(|| home.join(".ssh/known_hosts"));
         let proxy_jump = proxy_jump_from_extra(&ssh.extra_args).or_else(|| {
             parsed
                 .as_ref()
@@ -1033,15 +1100,9 @@ fn split_user_host(target: &str) -> (Option<&str>, &str) {
 fn home_dir() -> PathBuf {
     env::var_os("HOME").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from)
 }
-fn default_ssh_config() -> PathBuf {
-    home_dir().join(".ssh/config")
-}
-fn default_known_hosts() -> PathBuf {
-    home_dir().join(".ssh/known_hosts")
-}
-fn expand_home(path: &str) -> PathBuf {
+fn expand_home_with(path: &str, home: &Path) -> PathBuf {
     path.strip_prefix("~/")
-        .map_or_else(|| PathBuf::from(path), |rest| home_dir().join(rest))
+        .map_or_else(|| PathBuf::from(path), |rest| home.join(rest))
 }
 fn current_user() -> String {
     env::var("USER").unwrap_or_else(|_| "root".to_owned())
@@ -1073,7 +1134,15 @@ pub(crate) struct NativeSession {
 
 impl NativeSession {
     pub(crate) async fn connect(ssh: &SshConfig, target: &str) -> Result<Self, String> {
-        let resolved = ResolvedTarget::resolve(ssh, target)?;
+        let resolved = ResolvedTarget::resolve_with_config(ssh, target)?;
+        Self::connect_resolved(ssh, resolved.target, resolved.normalized_config.as_deref()).await
+    }
+
+    pub(crate) async fn connect_resolved(
+        ssh: &SshConfig,
+        resolved: ResolvedTarget,
+        normalized_config: Option<&str>,
+    ) -> Result<Self, String> {
         let forward = Arc::new(RwLock::new(None));
         if let Some(jump) = resolved.proxy_jump.as_deref() {
             if jump.contains(',') {
@@ -1089,7 +1158,8 @@ impl NativeSession {
                 server_alive_count_max: ssh.server_alive_count_max,
                 ..SshConfig::default()
             };
-            let jump_target = ResolvedTarget::resolve(&jump_ssh, jump)?;
+            let jump_target =
+                ResolvedTarget::resolve_from_normalized(&jump_ssh, jump, normalized_config)?;
             if jump_target.proxy_jump.is_some() {
                 return Err("nested ProxyJump is not supported".to_owned());
             }
@@ -1310,12 +1380,23 @@ async fn run_native(
     mode: RunMode,
     signal: &ShutdownSignal,
 ) -> Result<NativeOutput, String> {
-    match crate::mux::try_run_via_mux(&command, mode, signal).await {
+    let pre_resolved = match crate::mux::try_run_via_mux(&command, mode, signal).await {
         crate::mux::MuxAttempt::Completed(output) => return Ok(output),
         crate::mux::MuxAttempt::Fatal(err) => return Err(err),
-        crate::mux::MuxAttempt::Skip | crate::mux::MuxAttempt::Fallback => {}
-    }
-    let mut session = NativeSession::connect(&command.ssh, &command.target).await?;
+        crate::mux::MuxAttempt::Skip(resolved) => resolved,
+        crate::mux::MuxAttempt::Fallback(resolved) => Some(resolved),
+    };
+    let mut session = match pre_resolved {
+        Some(resolved) => {
+            NativeSession::connect_resolved(
+                &command.ssh,
+                resolved.target,
+                resolved.normalized_config.as_deref(),
+            )
+            .await?
+        }
+        None => NativeSession::connect(&command.ssh, &command.target).await?,
+    };
     let mut remote_clasp_socket = None;
     if let Some(spec) = command.clasp.as_ref() {
         remote_clasp_socket = Some(prepare_native_clasp(&mut session, spec).await?);
@@ -2551,5 +2632,95 @@ mod tests {
             WaitOutcome::Exited(status) => assert_eq!(status.code(), Some(9)),
             WaitOutcome::Interrupted(code) => panic!("unexpected interrupt {code}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mux_fallback_and_proxy_jump_each_read_ssh_config_only_once() {
+        use super::{count_ssh_config_reads, run_native};
+        use std::path::PathBuf;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            // 1. try_run_via_mux fallback -> NativeSession::connect_resolved reads config once.
+            let fixture =
+                start_loopback_ssh_fixture(MockServerBehavior::ImmediateExit { code: 0 }).await;
+            let config_path = PathBuf::from(fixture.ssh.config_file.as_ref().unwrap());
+            let mut mux_ssh = fixture.ssh.clone();
+            mux_ssh.control_master = true;
+            mux_ssh.control_persist_secs = 60;
+            // Force mux socket dir to a file so socket_path_for fails and triggers Fallback.
+            let blocking_file = config_path.parent().unwrap().join("not-a-dir");
+            fs::write(&blocking_file, b"block").unwrap();
+            mux_ssh.control_dir = Some(blocking_file);
+
+            let cmd = NativeCommand {
+                ssh: mux_ssh,
+                target: fixture.target.clone(),
+                remote_command: "true".to_owned(),
+                allocate_pty: false,
+                input: None,
+                local_forwards: Vec::new(),
+                clasp: None,
+            };
+            let output = run_native(cmd, RunMode::Capture, &ShutdownSignal::new())
+                .await
+                .expect("mux fallback should connect directly and succeed");
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(
+                count_ssh_config_reads(&config_path),
+                1,
+                "try_run_via_mux fallback must read ssh config only once"
+            );
+            fixture.shutdown_handle.shutdown("test complete".into());
+
+            // 2. ProxyJump connection through run_native (eligible for mux -> Skip with resolved)
+            //    resolves both target and jump host from the same single config file read.
+            let tmp = tempfile::tempdir().unwrap();
+            let jump_cfg_path = tmp.path().join("proxyjump_config");
+            let dead_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let dead_port = dead_listener.local_addr().unwrap().port();
+            drop(dead_listener);
+            fs::write(
+                &jump_cfg_path,
+                format!(
+                    "Host bastion\n  HostName 127.0.0.1\n  Port {dead_port}\n  User tester\n\
+                     Host inner\n  HostName 127.0.0.1\n  Port 22\n  User tester\n  ProxyJump bastion\n"
+                ),
+            )
+            .unwrap();
+            let jump_ssh = SshConfig {
+                alias: Some("inner".to_owned()),
+                config_file: Some(jump_cfg_path.display().to_string()),
+                control_master: true,
+                control_persist_secs: 60,
+                ..SshConfig::default()
+            };
+            let jump_cmd = NativeCommand {
+                ssh: jump_ssh,
+                target: "inner".to_owned(),
+                remote_command: "true".to_owned(),
+                allocate_pty: false,
+                input: None,
+                local_forwards: Vec::new(),
+                clasp: None,
+            };
+            let err = run_native(jump_cmd, RunMode::Capture, &ShutdownSignal::new())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("ProxyJump connection failed"),
+                "expected ProxyJump connect failure on closed port, got: {err}"
+            );
+            assert_eq!(
+                count_ssh_config_reads(&jump_cfg_path),
+                1,
+                "ProxyJump must reuse normalized ssh config and read the file only once"
+            );
+        });
     }
 }
