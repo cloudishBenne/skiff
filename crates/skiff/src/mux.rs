@@ -633,8 +633,6 @@ async fn serve_mux_daemon(spec: DaemonLaunchSpec) -> Result<(), String> {
 
     let _ = session
         .handle
-        .lock()
-        .await
         .disconnect(Disconnect::ByApplication, "", "en")
         .await;
     Ok(())
@@ -643,14 +641,10 @@ async fn serve_mux_daemon(spec: DaemonLaunchSpec) -> Result<(), String> {
 /// Opens a remote SSH session channel and starts `remote_cmd` with a strict roaming ceiling.
 async fn open_mux_channel(
     stream: &mut UnixStream,
-    handle: &Arc<AsyncMutex<russh::client::Handle<crate::ssh::ClientHandler>>>,
+    handle: &russh::client::Handle<crate::ssh::ClientHandler>,
     remote_cmd: Vec<u8>,
 ) -> Result<russh::Channel<russh::client::Msg>, bool> {
-    let open_res = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, async {
-        let guard = handle.lock().await;
-        guard.channel_open_session().await
-    })
-    .await;
+    let open_res = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, handle.channel_open_session()).await;
 
     let channel = match open_res {
         Ok(Ok(ch)) => ch,
@@ -767,7 +761,7 @@ async fn pump_mux_channel(
 /// (triggering immediate daemon teardown so the next call reconnects cleanly).
 async fn handle_mux_client(
     mut stream: UnixStream,
-    handle: Arc<AsyncMutex<russh::client::Handle<crate::ssh::ClientHandler>>>,
+    handle: Arc<russh::client::Handle<crate::ssh::ClientHandler>>,
 ) -> bool {
     let mut magic = [0_u8; 4];
     if tokio::time::timeout(REQUEST_HEADER_TIMEOUT, stream.read_exact(&mut magic))
