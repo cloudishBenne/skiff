@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 106
+pr = 106
+subject = "perf(clip): zero-copy Cow transcript formatting and capture handoff"
+changelog = "changes/106.changed.md"
+breaking_evidence = []
+
+[[target]]
+name = "skiff"
+observed = "internal"
