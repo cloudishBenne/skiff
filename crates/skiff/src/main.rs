@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+const MAX_SESSIONS_CAPTURE_BYTES: usize = 1024 * 1024;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "skiff",
@@ -1660,6 +1662,7 @@ fn cmd_sessions(
         None
     };
     let (mut cmd, dest) = build_list_sessions_ssh_command(&profile, resolved_host.as_deref())?;
+    cmd.set_max_capture_bytes(MAX_SESSIONS_CAPTURE_BYTES);
     let _ = prepare_control_socket(&profile.ssh, &dest)?;
     let output = cmd
         .output()

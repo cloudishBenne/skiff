@@ -39,6 +39,8 @@ const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CHANNEL_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 /// Upper bound when dropping the per-command Tokio runtime after session teardown finishes.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+/// Default upper bound for buffered remote stdout, stderr, and combined capture output.
+pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownSignal {
@@ -125,6 +127,7 @@ pub struct NativeOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub combined: Vec<u8>,
+    pub truncated: bool,
 }
 
 #[must_use]
@@ -586,6 +589,7 @@ pub struct NativeCommand {
     pub(crate) input: Option<Vec<u8>>,
     pub(crate) local_forwards: Vec<LoopbackForward>,
     pub(crate) clasp: Option<ClaspCommandSpec>,
+    pub(crate) max_capture_bytes: Option<usize>,
 }
 
 impl fmt::Debug for NativeCommand {
@@ -597,6 +601,7 @@ impl fmt::Debug for NativeCommand {
             .field("remote_command", &self.remote_command)
             .field("local_forwards", &self.local_forwards)
             .field("clasp", &self.clasp.as_ref().map(|_| "enabled"))
+            .field("max_capture_bytes", &self.max_capture_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -608,6 +613,13 @@ impl NativeCommand {
     }
     pub fn set_input(&mut self, input: Vec<u8>) {
         self.input = Some(input);
+    }
+    pub fn set_max_capture_bytes(&mut self, max_bytes: usize) {
+        self.max_capture_bytes = Some(max_bytes);
+    }
+    #[must_use]
+    pub(crate) fn effective_max_capture_bytes(&self) -> usize {
+        self.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES)
     }
     /// Executes the command and captures its output.
     ///
@@ -625,9 +637,10 @@ impl NativeCommand {
             .enable_all()
             .build()
             .map_err(|err| format!("failed to create async runtime: {err}"))?;
+        let max_bytes = self.effective_max_capture_bytes();
         let result = runtime.block_on(run_native(
             self.clone(),
-            RunMode::Capture,
+            RunMode::Capture { max_bytes },
             &ShutdownSignal::new(),
         ));
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
@@ -700,6 +713,7 @@ pub fn build_interactive_ssh_command_with_options(
             input: None,
             local_forwards: local_forwards.to_vec(),
             clasp: clasp.cloned(),
+            max_capture_bytes: None,
         },
         destination,
     ))
@@ -757,6 +771,7 @@ pub fn build_exec_ssh_command_with_options(
             input: None,
             local_forwards: local_forwards.to_vec(),
             clasp: clasp.cloned(),
+            max_capture_bytes: None,
         },
         destination,
         remote_command,
@@ -818,13 +833,14 @@ pub fn build_clip_native_command(
         input,
         local_forwards: Vec::new(),
         clasp: None,
+        max_capture_bytes: None,
     })
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum RunMode {
     Live,
-    Capture,
+    Capture { max_bytes: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -1453,8 +1469,16 @@ async fn exec_capture(
         input,
         local_forwards: Vec::new(),
         clasp: None,
+        max_capture_bytes: None,
     };
-    run_channel(handle, &native, RunMode::Capture, &ShutdownSignal::new()).await
+    let max_bytes = native.effective_max_capture_bytes();
+    run_channel(
+        handle,
+        &native,
+        RunMode::Capture { max_bytes },
+        &ShutdownSignal::new(),
+    )
+    .await
 }
 
 struct RawModeGuard(bool);
@@ -1576,10 +1600,71 @@ struct LiveSinks<WOut, WErr> {
     stderr: WErr,
 }
 
-struct ChannelBuffers {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    combined: Vec<u8>,
+fn append_bounded(buf: &mut Vec<u8>, data: &[u8], max_bytes: usize, truncated: &mut bool) {
+    let remaining = max_bytes.saturating_sub(buf.len());
+    let take = data.len().min(remaining);
+    if take > 0 {
+        buf.extend_from_slice(&data[..take]);
+    }
+    if take < data.len() {
+        *truncated = true;
+    }
+}
+
+pub(crate) struct CaptureBuffers {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) combined: Vec<u8>,
+    max_bytes: usize,
+    pub(crate) truncated: bool,
+}
+
+impl CaptureBuffers {
+    pub(crate) const fn new(max_bytes: usize) -> Self {
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            combined: Vec::new(),
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn push_stdout(&mut self, data: &[u8]) {
+        append_bounded(&mut self.stdout, data, self.max_bytes, &mut self.truncated);
+        append_bounded(
+            &mut self.combined,
+            data,
+            self.max_bytes,
+            &mut self.truncated,
+        );
+    }
+
+    pub(crate) fn push_stderr(&mut self, data: &[u8]) {
+        append_bounded(&mut self.stderr, data, self.max_bytes, &mut self.truncated);
+        append_bounded(
+            &mut self.combined,
+            data,
+            self.max_bytes,
+            &mut self.truncated,
+        );
+    }
+
+    pub(crate) fn into_output(self, status: NativeStatus) -> NativeOutput {
+        NativeOutput {
+            status,
+            stdout: self.stdout,
+            stderr: self.stderr,
+            combined: self.combined,
+            truncated: self.truncated,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CaptureStream {
+    Stdout,
+    Stderr,
 }
 
 struct ChannelState {
@@ -1590,17 +1675,19 @@ struct ChannelState {
 
 async fn write_live_or_capture<W: tokio::io::AsyncWrite + Unpin>(
     mode: RunMode,
+    stream: CaptureStream,
     data: &[u8],
     sink: &mut W,
-    stream_buf: &mut Vec<u8>,
-    combined: &mut Vec<u8>,
+    buffers: &mut CaptureBuffers,
 ) -> Result<(), String> {
     if matches!(mode, RunMode::Live) {
         sink.write_all(data).await.map_err(|err| err.to_string())?;
         sink.flush().await.map_err(|err| err.to_string())?;
     } else {
-        stream_buf.extend_from_slice(data);
-        combined.extend_from_slice(data);
+        match stream {
+            CaptureStream::Stdout => buffers.push_stdout(data),
+            CaptureStream::Stderr => buffers.push_stderr(data),
+        }
     }
     Ok(())
 }
@@ -1657,7 +1744,7 @@ async fn handle_channel_message<WOut, WErr>(
     mode: RunMode,
     interactive_input: &mut Option<InteractiveInput>,
     sinks: &mut LiveSinks<WOut, WErr>,
-    buffers: &mut ChannelBuffers,
+    buffers: &mut CaptureBuffers,
     state: &mut ChannelState,
 ) -> Result<bool, String>
 where
@@ -1668,20 +1755,20 @@ where
         ChannelMsg::Data { data } => {
             write_live_or_capture(
                 mode,
+                CaptureStream::Stdout,
                 &data,
                 &mut sinks.stdout,
-                &mut buffers.stdout,
-                &mut buffers.combined,
+                buffers,
             )
             .await?;
         }
         ChannelMsg::ExtendedData { data, .. } => {
             write_live_or_capture(
                 mode,
+                CaptureStream::Stderr,
                 &data,
                 &mut sinks.stderr,
-                &mut buffers.stderr,
-                &mut buffers.combined,
+                buffers,
             )
             .await?;
         }
@@ -1734,11 +1821,11 @@ where
             .await
             .map_err(|err| format!("failed to close remote stdin: {err}"))?;
     }
-    let mut buffers = ChannelBuffers {
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        combined: Vec::new(),
+    let max_capture_bytes = match mode {
+        RunMode::Live => 0,
+        RunMode::Capture { max_bytes } => max_bytes,
     };
+    let mut buffers = CaptureBuffers::new(max_capture_bytes);
     let mut state = ChannelState {
         exit_code: None,
         remote_eof: false,
@@ -1789,25 +1876,15 @@ where
                     let sig = if code == 130 { russh::Sig::INT } else { russh::Sig::TERM };
                     let _ = tokio::time::timeout(CHANNEL_TEARDOWN_TIMEOUT, channel.signal(sig)).await;
                     send_channel_close_bounded(&channel).await;
-                    return Ok(NativeOutput {
-                        status: NativeStatus { code },
-                        stdout: buffers.stdout,
-                        stderr: buffers.stderr,
-                        combined: buffers.combined,
-                    });
+                    return Ok(buffers.into_output(NativeStatus { code }));
                 }
             }
         }
     }
     drop(interactive_input);
-    Ok(NativeOutput {
-        status: NativeStatus {
-            code: state.exit_code.unwrap_or(TRANSPORT_EXIT_CODE),
-        },
-        stdout: buffers.stdout,
-        stderr: buffers.stderr,
-        combined: buffers.combined,
-    })
+    Ok(buffers.into_output(NativeStatus {
+        code: state.exit_code.unwrap_or(TRANSPORT_EXIT_CODE),
+    }))
 }
 
 fn is_transport_error(message: &str) -> bool {
@@ -1821,9 +1898,9 @@ fn is_transport_error(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        InteractiveInput, LiveSinks, LoopbackForward, NativeCommand, NativeSession, RunMode,
-        ShutdownSignal, WaitOutcome, configure_pty, pump_session_channel, quote_remote_argv,
-        shell_single_quote,
+        CaptureBuffers, CaptureStream, InteractiveInput, LiveSinks, LoopbackForward, NativeCommand,
+        NativeSession, RunMode, ShutdownSignal, WaitOutcome, configure_pty, pump_session_channel,
+        quote_remote_argv, shell_single_quote, write_live_or_capture,
     };
     use crate::clip::build_clip_tty_remote_wrapper;
     use crate::config::SshConfig;
@@ -1884,6 +1961,7 @@ mod tests {
         ImmediateExit { code: u32 },
         WaitForInputThenExit { code: u32 },
         ExitBeforeTrailingDataHalfClose { code: u32 },
+        StreamStdoutAndStderrThenExit { code: u32 },
         HoldOpenForSignal,
     }
 
@@ -1984,6 +2062,15 @@ mod tests {
                         session.eof(channel)?;
                         // Intentionally withhold server CHANNEL_CLOSE to prove client half-close
                         // handling exits without hanging when server awaits client EOF/CLOSE.
+                    }
+                    MockServerBehavior::StreamStdoutAndStderrThenExit { code } => {
+                        session.data(channel, &b"out1:"[..])?;
+                        session.extended_data(channel, 1, &b"err1:"[..])?;
+                        session.data(channel, &b"out2-overflow-bytes"[..])?;
+                        session.extended_data(channel, 1, &b"err2-overflow-bytes"[..])?;
+                        session.eof(channel)?;
+                        session.exit_status_request(channel, code)?;
+                        session.close(channel)?;
                     }
                     MockServerBehavior::WaitForInputThenExit { .. }
                     | MockServerBehavior::HoldOpenForSignal => {}
@@ -2539,6 +2626,7 @@ mod tests {
                     input: None,
                     local_forwards: Vec::new(),
                     clasp: None,
+                    max_capture_bytes: None,
                 };
                 let res = cmd.run_live(&ShutdownSignal::new());
                 let _ = done_tx.send(());
@@ -2551,5 +2639,155 @@ mod tests {
             WaitOutcome::Exited(status) => assert_eq!(status.code(), Some(9)),
             WaitOutcome::Interrupted(code) => panic!("unexpected interrupt {code}"),
         }
+    }
+
+    #[test]
+    fn write_live_or_capture_enforces_streaming_capture_cap_and_preserves_order() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let max_bytes = 10;
+            let mut buffers = CaptureBuffers::new(max_bytes);
+            let mut sink = Vec::new();
+            let mode = RunMode::Capture { max_bytes };
+
+            write_live_or_capture(
+                mode,
+                CaptureStream::Stdout,
+                b"hello",
+                &mut sink,
+                &mut buffers,
+            )
+            .await
+            .unwrap();
+            write_live_or_capture(
+                mode,
+                CaptureStream::Stderr,
+                b"world",
+                &mut sink,
+                &mut buffers,
+            )
+            .await
+            .unwrap();
+            assert!(!buffers.truncated);
+            assert_eq!(buffers.combined, b"helloworld");
+
+            write_live_or_capture(mode, CaptureStream::Stdout, b"", &mut sink, &mut buffers)
+                .await
+                .unwrap();
+            assert!(!buffers.truncated);
+
+            write_live_or_capture(
+                mode,
+                CaptureStream::Stdout,
+                b"1234567890",
+                &mut sink,
+                &mut buffers,
+            )
+            .await
+            .unwrap();
+            write_live_or_capture(
+                mode,
+                CaptureStream::Stderr,
+                b"ABCDEFGHIJ",
+                &mut sink,
+                &mut buffers,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(sink, b"");
+            assert!(buffers.truncated);
+            assert_eq!(buffers.stdout, b"hello12345");
+            assert_eq!(buffers.stderr, b"worldABCDE");
+            assert_eq!(buffers.combined, b"helloworld");
+            assert!(buffers.stdout.len() <= max_bytes);
+            assert!(buffers.stderr.len() <= max_bytes);
+            assert!(buffers.combined.len() <= max_bytes);
+        });
+    }
+
+    #[test]
+    fn write_live_or_capture_live_mode_streams_without_buffering() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let mut buffers = CaptureBuffers::new(0);
+            let mut sink = Vec::new();
+            write_live_or_capture(
+                RunMode::Live,
+                CaptureStream::Stdout,
+                b"streamed-live-output",
+                &mut sink,
+                &mut buffers,
+            )
+            .await
+            .unwrap();
+            assert_eq!(sink, b"streamed-live-output");
+            assert_eq!(buffers.stdout, b"");
+            assert_eq!(buffers.stderr, b"");
+            assert_eq!(buffers.combined, b"");
+            assert!(!buffers.truncated);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pump_session_channel_capture_drains_excess_output_and_sets_truncated() {
+        let output = run_with_bounded_timeout(
+            Duration::from_secs(5),
+            "bounded capture over loopback SSH",
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime");
+                runtime.block_on(async {
+                    let fixture = start_loopback_ssh_fixture(
+                        MockServerBehavior::StreamStdoutAndStderrThenExit { code: 7 },
+                    )
+                    .await;
+                    let mut session = NativeSession::connect(&fixture.ssh, &fixture.target)
+                        .await
+                        .expect("connect loopback ssh");
+                    let channel = session
+                        .handle
+                        .lock()
+                        .await
+                        .channel_open_session()
+                        .await
+                        .expect("open session channel");
+                    let output = pump_session_channel(
+                        channel,
+                        b"emit-large-output",
+                        None,
+                        RunMode::Capture { max_bytes: 12 },
+                        None,
+                        LiveSinks {
+                            stdout: tokio::io::sink(),
+                            stderr: tokio::io::sink(),
+                        },
+                        &ShutdownSignal::new(),
+                    )
+                    .await
+                    .expect("pump_session_channel should complete cleanly");
+                    session.disconnect().await;
+                    fixture.shutdown_handle.shutdown("test complete".into());
+                    output
+                })
+            },
+        );
+        assert_eq!(output.status.code(), Some(7));
+        assert!(output.truncated);
+        assert_eq!(output.stdout, b"out1:out2-ov");
+        assert_eq!(output.stderr, b"err1:err2-ov");
+        assert_eq!(output.combined, b"out1:err1:ou");
+        assert!(output.stdout.len() <= 12);
+        assert!(output.stderr.len() <= 12);
+        assert!(output.combined.len() <= 12);
     }
 }

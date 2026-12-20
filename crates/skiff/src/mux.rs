@@ -7,8 +7,8 @@
 
 use crate::config::SshConfig;
 use crate::ssh::{
-    NativeCommand, NativeOutput, NativeSession, NativeStatus, ResolvedTarget, RunMode,
-    ShutdownSignal,
+    CaptureBuffers, NativeCommand, NativeOutput, NativeSession, NativeStatus, ResolvedTarget,
+    RunMode, ShutdownSignal,
 };
 use russh::{ChannelMsg, Disconnect};
 use std::env;
@@ -433,9 +433,11 @@ async fn execute_over_stream(
         }
     }
 
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let mut combined_bytes = Vec::new();
+    let max_capture_bytes = match mode {
+        RunMode::Live => 0,
+        RunMode::Capture { max_bytes } => max_bytes,
+    };
+    let mut buffers = CaptureBuffers::new(max_capture_bytes);
     let mut stdout = tokio::io::stdout();
     let mut stderr = tokio::io::stderr();
     let mut tick = tokio::time::interval(Duration::from_millis(25));
@@ -451,8 +453,7 @@ async fn execute_over_stream(
                             }
                             let _ = stdout.flush().await;
                         } else {
-                            stdout_bytes.extend_from_slice(&data);
-                            combined_bytes.extend_from_slice(&data);
+                            buffers.push_stdout(&data);
                         }
                     }
                     Ok(Some((TAG_STDERR, data))) => {
@@ -462,8 +463,7 @@ async fn execute_over_stream(
                             }
                             let _ = stderr.flush().await;
                         } else {
-                            stderr_bytes.extend_from_slice(&data);
-                            combined_bytes.extend_from_slice(&data);
+                            buffers.push_stderr(&data);
                         }
                     }
                     Ok(Some((TAG_EXIT, payload))) => {
@@ -472,12 +472,9 @@ async fn execute_over_stream(
                         } else {
                             1
                         };
-                        return StreamExecOutcome::Completed(NativeOutput {
-                            status: NativeStatus::from_code(code),
-                            stdout: stdout_bytes,
-                            stderr: stderr_bytes,
-                            combined: combined_bytes,
-                        });
+                        return StreamExecOutcome::Completed(
+                            buffers.into_output(NativeStatus::from_code(code)),
+                        );
                     }
                     Ok(Some((TAG_ERROR, payload))) => {
                         let msg = String::from_utf8_lossy(&payload).into_owned();
@@ -493,12 +490,9 @@ async fn execute_over_stream(
                 if let Some(code) = signal.exit_code() {
                     let sig_byte = if code == 130 { 2_u8 } else { 15_u8 };
                     let _ = write_frame(stream, TAG_SIGNAL, &[sig_byte]).await;
-                    return StreamExecOutcome::Completed(NativeOutput {
-                        status: NativeStatus::from_code(code),
-                        stdout: stdout_bytes,
-                        stderr: stderr_bytes,
-                        combined: combined_bytes,
-                    });
+                    return StreamExecOutcome::Completed(
+                        buffers.into_output(NativeStatus::from_code(code)),
+                    );
                 }
             }
         }
@@ -802,10 +796,12 @@ async fn handle_mux_client(
 #[cfg(test)]
 mod tests {
     use super::{
-        MUX_MAGIC, TAG_PING, TAG_PONG, evict_stale_socket, read_frame, target_fingerprint,
+        MUX_MAGIC, StreamExecOutcome, TAG_EXEC, TAG_EXIT, TAG_PING, TAG_PONG, TAG_STDERR,
+        TAG_STDOUT, evict_stale_socket, execute_over_stream, read_frame, target_fingerprint,
         verify_or_create_private_dir, write_frame,
     };
-    use crate::ssh::ResolvedTarget;
+    use crate::config::SshConfig;
+    use crate::ssh::{NativeCommand, ResolvedTarget, RunMode, ShutdownSignal};
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -888,6 +884,79 @@ mod tests {
             let (tag, payload) = read_frame(&mut client).await.unwrap().unwrap();
             assert_eq!(tag, TAG_PONG);
             assert_eq!(payload, b"");
+        });
+    }
+
+    #[test]
+    fn execute_over_stream_enforces_streaming_capture_cap_and_preserves_order() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (mut client, mut server) = tokio::net::UnixStream::pair().expect("pair");
+            let server_task = tokio::spawn(async move {
+                let mut magic = [0_u8; 4];
+                tokio::io::AsyncReadExt::read_exact(&mut server, &mut magic)
+                    .await
+                    .unwrap();
+                assert_eq!(&magic, MUX_MAGIC);
+                let (tag, payload) = read_frame(&mut server).await.unwrap().unwrap();
+                assert_eq!(tag, TAG_EXEC);
+                assert_eq!(payload, b"printf overflow");
+
+                write_frame(&mut server, TAG_STDOUT, b"out1:")
+                    .await
+                    .unwrap();
+                write_frame(&mut server, TAG_STDERR, b"err1:")
+                    .await
+                    .unwrap();
+                write_frame(&mut server, TAG_STDOUT, b"out2-excess-bytes")
+                    .await
+                    .unwrap();
+                write_frame(&mut server, TAG_STDERR, b"err2-excess-bytes")
+                    .await
+                    .unwrap();
+                write_frame(&mut server, TAG_EXIT, &3_i32.to_be_bytes())
+                    .await
+                    .unwrap();
+            });
+
+            let mut cmd = NativeCommand {
+                ssh: SshConfig::default(),
+                target: "workstation".to_owned(),
+                remote_command: "printf overflow".to_owned(),
+                allocate_pty: false,
+                input: None,
+                local_forwards: Vec::new(),
+                clasp: None,
+                max_capture_bytes: None,
+            };
+            cmd.set_max_capture_bytes(12);
+            let outcome = execute_over_stream(
+                &mut client,
+                &cmd,
+                RunMode::Capture {
+                    max_bytes: cmd.effective_max_capture_bytes(),
+                },
+                &ShutdownSignal::new(),
+            )
+            .await;
+            server_task.await.unwrap();
+
+            let output = match outcome {
+                StreamExecOutcome::Completed(output) => output,
+                StreamExecOutcome::TransportDead => panic!("unexpected transport dead"),
+                StreamExecOutcome::Fatal(err) => panic!("unexpected fatal error: {err}"),
+            };
+            assert_eq!(output.status.code(), Some(3));
+            assert!(output.truncated);
+            assert_eq!(output.stdout, b"out1:out2-ex");
+            assert_eq!(output.stderr, b"err1:err2-ex");
+            assert_eq!(output.combined, b"out1:err1:ou");
+            assert!(output.stdout.len() <= 12);
+            assert!(output.stderr.len() <= 12);
+            assert!(output.combined.len() <= 12);
         });
     }
 }

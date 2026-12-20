@@ -479,6 +479,7 @@ fn run_remote_clip_batch(
 ) -> Result<ClipResult, String> {
     let started = Instant::now();
     let mut command = build_clip_remote_command(ssh, destination, false, source, None)?;
+    command.set_max_capture_bytes(options.max_bytes);
     let output = command.run_capture()?;
     if options.live_stream {
         let mut stdout = io::stdout().lock();
@@ -486,8 +487,8 @@ fn run_remote_clip_batch(
         let _ = stdout.flush();
     }
     let mut combined = output.combined;
-    let truncated = combined.len() > options.max_bytes;
-    if truncated {
+    let truncated = output.truncated || combined.len() > options.max_bytes;
+    if combined.len() > options.max_bytes {
         combined.truncate(options.max_bytes);
     }
     let mut combined = String::from_utf8_lossy(&combined).into_owned();
