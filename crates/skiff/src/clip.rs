@@ -479,7 +479,7 @@ fn run_remote_clip_batch(
 ) -> Result<ClipResult, String> {
     let started = Instant::now();
     let mut command = build_clip_remote_command(ssh, destination, false, source, None)?;
-    let output = command.run_capture()?;
+    let output = command.run_capture_combined()?;
     if options.live_stream {
         let mut stdout = io::stdout().lock();
         let _ = stdout.write_all(&output.combined);

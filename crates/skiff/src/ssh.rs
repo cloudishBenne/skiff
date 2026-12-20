@@ -1,4 +1,5 @@
 use crate::config::{ProfileConfig, SshConfig, validate_session_name};
+use crate::live_output::{LiveOutputSink, OutputStream};
 use clasp::backend::{BackendKind, ClipboardBackend, detect_backend};
 use clasp::broker::{BrokerHandle, BrokerPolicy, start_background};
 use clasp::protocol::{clamp_max_bytes, encode_token_hex, generate_token};
@@ -22,7 +23,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::{JoinHandle, JoinSet};
@@ -609,27 +610,35 @@ impl NativeCommand {
     pub fn set_input(&mut self, input: Vec<u8>) {
         self.input = Some(input);
     }
-    /// Executes the command and captures its output.
+    /// Executes the command and captures its `stdout` and `stderr` streams.
     ///
     /// # Errors
     /// Returns an I/O error wrapping native SSH setup or transport failures.
     pub fn output(&mut self) -> io::Result<NativeOutput> {
-        self.run_capture().map_err(io::Error::other)
+        self.run_capture_mode(RunMode::CaptureStreams)
+            .map_err(io::Error::other)
     }
-    /// Executes the command and returns captured native SSH output.
+    /// Executes the command and returns captured native SSH output (`stdout`, `stderr`, and
+    /// `combined`).
     ///
     /// # Errors
     /// Returns an error for runtime, connection, authentication, or channel failures.
     pub fn run_capture(&mut self) -> Result<NativeOutput, String> {
+        self.run_capture_mode(RunMode::CaptureAll)
+    }
+    /// Executes the command and captures only the merged `combined` output stream.
+    ///
+    /// # Errors
+    /// Returns an error for runtime, connection, authentication, or channel failures.
+    pub fn run_capture_combined(&mut self) -> Result<NativeOutput, String> {
+        self.run_capture_mode(RunMode::CaptureCombined)
+    }
+    fn run_capture_mode(&mut self, mode: RunMode) -> Result<NativeOutput, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|err| format!("failed to create async runtime: {err}"))?;
-        let result = runtime.block_on(run_native(
-            self.clone(),
-            RunMode::Capture,
-            &ShutdownSignal::new(),
-        ));
+        let result = runtime.block_on(run_native(self.clone(), mode, &ShutdownSignal::new()));
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         result
     }
@@ -821,10 +830,42 @@ pub fn build_clip_native_command(
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RunMode {
     Live,
-    Capture,
+    CaptureStreams,
+    CaptureCombined,
+    CaptureAll,
+}
+
+impl RunMode {
+    pub(crate) const fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    pub(crate) fn record_stdout(self, data: &[u8], stdout: &mut Vec<u8>, combined: &mut Vec<u8>) {
+        match self {
+            Self::Live => {}
+            Self::CaptureStreams => stdout.extend_from_slice(data),
+            Self::CaptureCombined => combined.extend_from_slice(data),
+            Self::CaptureAll => {
+                stdout.extend_from_slice(data);
+                combined.extend_from_slice(data);
+            }
+        }
+    }
+
+    pub(crate) fn record_stderr(self, data: &[u8], stderr: &mut Vec<u8>, combined: &mut Vec<u8>) {
+        match self {
+            Self::Live => {}
+            Self::CaptureStreams => stderr.extend_from_slice(data),
+            Self::CaptureCombined => combined.extend_from_slice(data),
+            Self::CaptureAll => {
+                stderr.extend_from_slice(data);
+                combined.extend_from_slice(data);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1454,7 +1495,13 @@ async fn exec_capture(
         local_forwards: Vec::new(),
         clasp: None,
     };
-    run_channel(handle, &native, RunMode::Capture, &ShutdownSignal::new()).await
+    run_channel(
+        handle,
+        &native,
+        RunMode::CaptureStreams,
+        &ShutdownSignal::new(),
+    )
+    .await
 }
 
 struct RawModeGuard(bool);
@@ -1571,12 +1618,8 @@ async fn send_channel_close_bounded(channel: &Channel<client::Msg>) {
     let _ = tokio::time::timeout(CHANNEL_TEARDOWN_TIMEOUT, channel.close()).await;
 }
 
-struct LiveSinks<WOut, WErr> {
-    stdout: WOut,
-    stderr: WErr,
-}
-
 struct ChannelBuffers {
+    mode: RunMode,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     combined: Vec<u8>,
@@ -1588,19 +1631,28 @@ struct ChannelState {
     local_eof_sent: bool,
 }
 
-async fn write_live_or_capture<W: tokio::io::AsyncWrite + Unpin>(
-    mode: RunMode,
+async fn write_live_or_capture(
+    stream: OutputStream,
     data: &[u8],
-    sink: &mut W,
-    stream_buf: &mut Vec<u8>,
-    combined: &mut Vec<u8>,
+    live_sink: Option<&mut LiveOutputSink>,
+    buffers: &mut ChannelBuffers,
+    signal: &ShutdownSignal,
 ) -> Result<(), String> {
-    if matches!(mode, RunMode::Live) {
-        sink.write_all(data).await.map_err(|err| err.to_string())?;
-        sink.flush().await.map_err(|err| err.to_string())?;
+    if let Some(sink) = live_sink {
+        sink.write(stream, data.to_vec(), signal).await?;
     } else {
-        stream_buf.extend_from_slice(data);
-        combined.extend_from_slice(data);
+        match stream {
+            OutputStream::Stdout => {
+                buffers
+                    .mode
+                    .record_stdout(data, &mut buffers.stdout, &mut buffers.combined);
+            }
+            OutputStream::Stderr => {
+                buffers
+                    .mode
+                    .record_stderr(data, &mut buffers.stderr, &mut buffers.combined);
+            }
+        }
     }
     Ok(())
 }
@@ -1633,57 +1685,41 @@ async fn run_channel(
         .channel_open_session()
         .await
         .map_err(|err| format!("failed to open SSH session channel: {err}"))?;
-    let interactive = matches!(mode, RunMode::Live) && command.allocate_pty;
+    let interactive = mode.is_live() && command.allocate_pty;
     let _raw = configure_pty(&mut channel, command.allocate_pty, interactive).await?;
     let interactive_input = interactive.then(InteractiveInput::open_stdin);
+    let live_sink = if mode.is_live() {
+        Some(LiveOutputSink::spawn_stdio()?)
+    } else {
+        None
+    };
     pump_session_channel(
         channel,
         command.remote_command.as_bytes(),
         command.input.as_deref(),
         mode,
         interactive_input,
-        LiveSinks {
-            stdout: tokio::io::stdout(),
-            stderr: tokio::io::stderr(),
-        },
+        live_sink,
         signal,
     )
     .await
 }
 
-async fn handle_channel_message<WOut, WErr>(
+async fn handle_channel_message(
     channel: &Channel<client::Msg>,
     message: ChannelMsg,
-    mode: RunMode,
     interactive_input: &mut Option<InteractiveInput>,
-    sinks: &mut LiveSinks<WOut, WErr>,
+    live_sink: Option<&mut LiveOutputSink>,
     buffers: &mut ChannelBuffers,
     state: &mut ChannelState,
-) -> Result<bool, String>
-where
-    WOut: tokio::io::AsyncWrite + Unpin,
-    WErr: tokio::io::AsyncWrite + Unpin,
-{
+    signal: &ShutdownSignal,
+) -> Result<bool, String> {
     match message {
         ChannelMsg::Data { data } => {
-            write_live_or_capture(
-                mode,
-                &data,
-                &mut sinks.stdout,
-                &mut buffers.stdout,
-                &mut buffers.combined,
-            )
-            .await?;
+            write_live_or_capture(OutputStream::Stdout, &data, live_sink, buffers, signal).await?;
         }
         ChannelMsg::ExtendedData { data, .. } => {
-            write_live_or_capture(
-                mode,
-                &data,
-                &mut sinks.stderr,
-                &mut buffers.stderr,
-                &mut buffers.combined,
-            )
-            .await?;
+            write_live_or_capture(OutputStream::Stderr, &data, live_sink, buffers, signal).await?;
         }
         ChannelMsg::Eof => {
             state.remote_eof = true;
@@ -1707,19 +1743,15 @@ where
     Ok(false)
 }
 
-async fn pump_session_channel<WOut, WErr>(
+async fn pump_session_channel(
     mut channel: Channel<client::Msg>,
     remote_command: &[u8],
     initial_input: Option<&[u8]>,
     mode: RunMode,
     mut interactive_input: Option<InteractiveInput>,
-    mut sinks: LiveSinks<WOut, WErr>,
+    mut live_sink: Option<LiveOutputSink>,
     signal: &ShutdownSignal,
-) -> Result<NativeOutput, String>
-where
-    WOut: tokio::io::AsyncWrite + Unpin,
-    WErr: tokio::io::AsyncWrite + Unpin,
-{
+) -> Result<NativeOutput, String> {
     channel
         .exec(true, remote_command)
         .await
@@ -1735,6 +1767,7 @@ where
             .map_err(|err| format!("failed to close remote stdin: {err}"))?;
     }
     let mut buffers = ChannelBuffers {
+        mode,
         stdout: Vec::new(),
         stderr: Vec::new(),
         combined: Vec::new(),
@@ -1772,11 +1805,11 @@ where
                 if handle_channel_message(
                     &channel,
                     message,
-                    mode,
                     &mut interactive_input,
-                    &mut sinks,
+                    live_sink.as_mut(),
                     &mut buffers,
                     &mut state,
+                    signal,
                 )
                 .await?
                 {
@@ -1789,6 +1822,9 @@ where
                     let sig = if code == 130 { russh::Sig::INT } else { russh::Sig::TERM };
                     let _ = tokio::time::timeout(CHANNEL_TEARDOWN_TIMEOUT, channel.signal(sig)).await;
                     send_channel_close_bounded(&channel).await;
+                    if let Some(sink) = live_sink.as_mut() {
+                        sink.finish().await?;
+                    }
                     return Ok(NativeOutput {
                         status: NativeStatus { code },
                         stdout: buffers.stdout,
@@ -1800,6 +1836,9 @@ where
         }
     }
     drop(interactive_input);
+    if let Some(sink) = live_sink.as_mut() {
+        sink.finish().await?;
+    }
     Ok(NativeOutput {
         status: NativeStatus {
             code: state.exit_code.unwrap_or(TRANSPORT_EXIT_CODE),
@@ -1821,12 +1860,13 @@ fn is_transport_error(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        InteractiveInput, LiveSinks, LoopbackForward, NativeCommand, NativeSession, RunMode,
+        ChannelBuffers, InteractiveInput, LoopbackForward, NativeCommand, NativeSession, RunMode,
         ShutdownSignal, WaitOutcome, configure_pty, pump_session_channel, quote_remote_argv,
-        shell_single_quote,
+        shell_single_quote, write_live_or_capture,
     };
     use crate::clip::build_clip_tty_remote_wrapper;
     use crate::config::SshConfig;
+    use crate::live_output::{LIVE_SINK_CAPACITY, LiveOutputSink, OutputStream};
     use russh::keys::ssh_key::LineEnding;
     use russh::keys::ssh_key::private::Ed25519Keypair;
     use russh::keys::{PrivateKey, PublicKey};
@@ -2190,22 +2230,28 @@ mod tests {
                         // reproducing a real interactive TTY where no further keystrokes arrive after exit.
                         let (stdin_tx, stdin_rx) =
                             tokio::net::unix::pipe::pipe().expect("create interactive stdin pipe");
-                        let mut live_out = Vec::new();
+                        let live_out = Arc::new(Mutex::new(Vec::new()));
+                        let live_sink = LiveOutputSink::spawn_with_writers(
+                            SharedVecWriter(Arc::clone(&live_out)),
+                            io::sink(),
+                            LIVE_SINK_CAPACITY,
+                        )
+                        .expect("spawn test live sink");
                         let output = pump_session_channel(
                             channel,
                             wrapper.as_bytes(),
                             None,
                             RunMode::Live,
                             Some(InteractiveInput::Async(stdin_rx)),
-                            LiveSinks {
-                                stdout: &mut live_out,
-                                stderr: tokio::io::sink(),
-                            },
+                            Some(live_sink),
                             &ShutdownSignal::new(),
                         )
                         .await
                         .expect("pump interactive channel");
-                        assert_eq!(live_out, b"Password: synthetic-prompt\r\n");
+                        assert_eq!(
+                            *live_out.lock().expect("live out"),
+                            b"Password: synthetic-prompt\r\n"
+                        );
                         session.disconnect().await;
                         fixture.shutdown_handle.shutdown("test complete".into());
 
@@ -2285,22 +2331,25 @@ mod tests {
                         .await
                         .expect("write interactive input");
                     // Intentionally keep `stdin_tx` open without EOF or any second keystroke.
-                    let mut live_out = Vec::new();
+                    let live_out = Arc::new(Mutex::new(Vec::new()));
+                    let live_sink = LiveOutputSink::spawn_with_writers(
+                        SharedVecWriter(Arc::clone(&live_out)),
+                        io::sink(),
+                        LIVE_SINK_CAPACITY,
+                    )
+                    .expect("spawn test live sink");
                     let output = pump_session_channel(
                         channel,
                         b"sudo -k true",
                         None,
                         RunMode::Live,
                         Some(InteractiveInput::Async(stdin_rx)),
-                        LiveSinks {
-                            stdout: &mut live_out,
-                            stderr: tokio::io::sink(),
-                        },
+                        Some(live_sink),
                         &ShutdownSignal::new(),
                     )
                     .await
                     .expect("pump interactive channel");
-                    assert_eq!(live_out, b"confirmed\r\n");
+                    assert_eq!(*live_out.lock().expect("live out"), b"confirmed\r\n");
                     session.disconnect().await;
                     fixture.shutdown_handle.shutdown("test complete".into());
                     let received = fixture
@@ -2352,22 +2401,25 @@ mod tests {
 
                     let (stdin_tx, stdin_rx) =
                         tokio::net::unix::pipe::pipe().expect("create interactive stdin pipe");
-                    let mut live_out = Vec::new();
+                    let live_out = Arc::new(Mutex::new(Vec::new()));
+                    let live_sink = LiveOutputSink::spawn_with_writers(
+                        SharedVecWriter(Arc::clone(&live_out)),
+                        io::sink(),
+                        LIVE_SINK_CAPACITY,
+                    )
+                    .expect("spawn test live sink");
                     let output = pump_session_channel(
                         channel,
                         b"half-close-cmd",
                         None,
                         RunMode::Live,
                         Some(InteractiveInput::Async(stdin_rx)),
-                        LiveSinks {
-                            stdout: &mut live_out,
-                            stderr: tokio::io::sink(),
-                        },
+                        Some(live_sink),
                         &ShutdownSignal::new(),
                     )
                     .await
                     .expect("pump half-close channel");
-                    assert_eq!(live_out, b"part1\r\npart2\r\n");
+                    assert_eq!(*live_out.lock().expect("live out"), b"part1\r\npart2\r\n");
                     session.disconnect().await;
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     fixture.shutdown_handle.shutdown("test complete".into());
@@ -2423,16 +2475,19 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         trigger.trigger_sigterm();
                     });
+                    let live_sink = LiveOutputSink::spawn_with_writers(
+                        io::sink(),
+                        io::sink(),
+                        LIVE_SINK_CAPACITY,
+                    )
+                    .expect("spawn test live sink");
                     let output = pump_session_channel(
                         channel,
                         b"sleep 60",
                         None,
                         RunMode::Live,
                         Some(InteractiveInput::Async(stdin_rx)),
-                        LiveSinks {
-                            stdout: tokio::io::sink(),
-                            stderr: tokio::io::sink(),
-                        },
+                        Some(live_sink),
                         &shutdown,
                     )
                     .await
@@ -2551,5 +2606,101 @@ mod tests {
             WaitOutcome::Exited(status) => assert_eq!(status.code(), Some(9)),
             WaitOutcome::Interrupted(code) => panic!("unexpected interrupt {code}"),
         }
+    }
+
+    struct SharedVecWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedVecWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("vec lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn selective_capture_modes_populate_only_requested_targets() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let signal = ShutdownSignal::new();
+
+            let mut streams = ChannelBuffers {
+                mode: RunMode::CaptureStreams,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                combined: Vec::new(),
+            };
+            write_live_or_capture(
+                OutputStream::Stdout,
+                b"out-data",
+                None,
+                &mut streams,
+                &signal,
+            )
+            .await
+            .expect("capture streams stdout");
+            write_live_or_capture(
+                OutputStream::Stderr,
+                b"err-data",
+                None,
+                &mut streams,
+                &signal,
+            )
+            .await
+            .expect("capture streams stderr");
+            assert_eq!(streams.stdout, b"out-data");
+            assert_eq!(streams.stderr, b"err-data");
+            assert_eq!(streams.combined, b"");
+
+            let mut combined = ChannelBuffers {
+                mode: RunMode::CaptureCombined,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                combined: Vec::new(),
+            };
+            write_live_or_capture(
+                OutputStream::Stdout,
+                b"out-data",
+                None,
+                &mut combined,
+                &signal,
+            )
+            .await
+            .expect("capture combined stdout");
+            write_live_or_capture(
+                OutputStream::Stderr,
+                b"err-data",
+                None,
+                &mut combined,
+                &signal,
+            )
+            .await
+            .expect("capture combined stderr");
+            assert_eq!(combined.stdout, b"");
+            assert_eq!(combined.stderr, b"");
+            assert_eq!(combined.combined, b"out-dataerr-data");
+
+            let mut all = ChannelBuffers {
+                mode: RunMode::CaptureAll,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                combined: Vec::new(),
+            };
+            write_live_or_capture(OutputStream::Stdout, b"a", None, &mut all, &signal)
+                .await
+                .expect("capture all stdout");
+            write_live_or_capture(OutputStream::Stderr, b"b", None, &mut all, &signal)
+                .await
+                .expect("capture all stderr");
+            assert_eq!(all.stdout, b"a");
+            assert_eq!(all.stderr, b"b");
+            assert_eq!(all.combined, b"ab");
+        });
     }
 }

@@ -13,6 +13,7 @@ pub mod clip;
 pub mod completions;
 pub mod config;
 pub mod converge;
+pub(crate) mod live_output;
 pub mod mux;
 pub mod probe;
 pub mod redact;
