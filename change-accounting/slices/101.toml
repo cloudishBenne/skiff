@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 101
+pr = 101
+subject = "perf(clasp): deduplicate trust checks and coalesce wire framing"
+changelog = "changes/101.no-changelog.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "internal"
