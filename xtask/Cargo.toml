@@ -9,7 +9,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-toml = "1.1.6"
+toml.workspace = true
 
 [lints]
 workspace = true

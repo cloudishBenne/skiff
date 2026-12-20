@@ -29,6 +29,9 @@ jobs:
       - name: Verify workspace
         run: cargo xtask check
 
+      - name: Check duplicate dependencies
+        run: cargo xtask deps-check
+
       - name: Summarize change accounting
         run: cargo xtask change-summary
 
