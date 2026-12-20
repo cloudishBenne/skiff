@@ -13,5 +13,6 @@ pub mod backend;
 pub mod broker;
 pub mod client;
 pub mod opener;
+pub(crate) mod process;
 pub mod protocol;
 pub mod style;

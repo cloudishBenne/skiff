@@ -1,10 +1,10 @@
+use crate::process::{ChildReapGuard, ChildWaitError};
 use crate::protocol::{ClaspError, MAX_OPEN_URL_BYTES};
 use std::env;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Wall-clock deadline for the local OS URL opener subprocess so a hung browser launcher
@@ -367,57 +367,6 @@ pub fn redact_url_for_log(url: &str) -> String {
     }
 }
 
-/// RAII child-process guard ensuring spawned URL opener helpers are always killed and reaped on
-/// timeout or early return.
-struct ChildReapGuard(Option<Child>);
-
-impl ChildReapGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn kill_and_reap(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    fn wait_until(&mut self, deadline: Instant, program: &str) -> Result<(), String> {
-        let Some(child) = self.0.as_mut() else {
-            return Err(format!("{program} child already reaped"));
-        };
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    self.0 = None;
-                    if status.success() {
-                        return Ok(());
-                    }
-                    return Err(format!("{program} exited with {status}"));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    self.kill_and_reap();
-                    return Err(format!("failed polling {program}: {err}"));
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.kill_and_reap();
-                return Err(format!("{program} timed out"));
-            }
-            thread::sleep(remaining.min(Duration::from_millis(20)));
-        }
-    }
-}
-
-impl Drop for ChildReapGuard {
-    fn drop(&mut self) {
-        self.kill_and_reap();
-    }
-}
-
 /// Native OS URL opener invoking `termux-open-url`, `xdg-open`, or macOS `open` directly via `argv`.
 pub struct CommandUrlOpener {
     program: &'static str,
@@ -445,7 +394,15 @@ impl UrlOpener for CommandUrlOpener {
             .spawn()
             .map_err(|err| format!("failed to spawn {}: {err}", self.program))?;
         let mut guard = ChildReapGuard::new(child);
-        guard.wait_until(deadline, self.program)
+        match guard.wait_until(deadline) {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!("{} exited with {status}", self.program)),
+            Err(ChildWaitError::AlreadyReaped) => {
+                Err(format!("{} child already reaped", self.program))
+            }
+            Err(ChildWaitError::TimedOut) => Err(format!("{} timed out", self.program)),
+            Err(ChildWaitError::Io(err)) => Err(format!("failed polling {}: {err}", self.program)),
+        }
     }
 
     fn name(&self) -> &'static str {
@@ -657,5 +614,68 @@ mod tests {
             "error must not leak URL query: {err}"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_opener_wakes_promptly_with_grandchild_and_kills_hung_launcher() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fast_script = dir.path().join("fast-open.sh");
+        fs::write(
+            &fast_script,
+            "#!/bin/sh\n(sleep 5 >/dev/null 2>&1 &)\nexit 0\n",
+        )
+        .expect("write fast script");
+        fs::set_permissions(&fast_script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let hung_script = dir.path().join("hung-open.sh");
+        fs::write(
+            &hung_script,
+            "#!/bin/sh\n(sleep 5 >/dev/null 2>&1 &)\nexec sleep 5\n",
+        )
+        .expect("write hung script");
+        fs::set_permissions(&hung_script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let url = "https://auth.example.com/login?token=SECRET_VALUE";
+
+        let fast_path: &'static str = Box::leak(
+            fast_script
+                .to_str()
+                .expect("utf8 path")
+                .to_owned()
+                .into_boxed_str(),
+        );
+        let fast = CommandUrlOpener::new(fast_path, Duration::from_secs(2));
+        let started = Instant::now();
+        fast.open(url).expect("fast opener should succeed");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "opener must not hang on background grandchild; elapsed {:?}",
+            started.elapsed()
+        );
+
+        let hung_path: &'static str = Box::leak(
+            hung_script
+                .to_str()
+                .expect("utf8 path")
+                .to_owned()
+                .into_boxed_str(),
+        );
+        let hung = CommandUrlOpener::new(hung_path, Duration::from_millis(80));
+        let started = Instant::now();
+        let err = hung.open(url).unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout error: {err}");
+        assert!(
+            !err.contains("SECRET_VALUE"),
+            "timeout error must not leak URL query: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "hung opener must be killed promptly at deadline; elapsed {:?}",
+            started.elapsed()
+        );
     }
 }
