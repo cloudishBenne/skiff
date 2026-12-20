@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"CLSP";
 pub const VERSION: u8 = 1;
@@ -245,6 +245,78 @@ pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+fn write_all_vectored<W: Write>(
+    writer: &mut W,
+    mut head: &[u8],
+    mut tail: &[u8],
+) -> io::Result<()> {
+    while !head.is_empty() || !tail.is_empty() {
+        let written = if head.is_empty() {
+            writer.write(tail)
+        } else if tail.is_empty() {
+            writer.write(head)
+        } else {
+            let bufs = [IoSlice::new(head), IoSlice::new(tail)];
+            writer.write_vectored(&bufs)
+        };
+        match written {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored frame",
+                ));
+            }
+            Ok(n) => {
+                if n >= head.len() {
+                    let rem = n - head.len();
+                    head = &[];
+                    tail = tail.get(rem..).ok_or_else(|| {
+                        io::Error::other("writer reported more bytes written than provided")
+                    })?;
+                } else {
+                    head = &head[n..];
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Writes a request frame from borrowed parts to `writer`.
+///
+/// # Errors
+/// Returns [`ClaspError::PayloadTooLarge`] or [`ClaspError::Io`].
+pub fn write_request_parts<W: Write>(
+    writer: &mut W,
+    op: RequestOp,
+    token: &[u8; TOKEN_LEN],
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<(), ClaspError> {
+    let limit = clamp_max_bytes(max_bytes);
+    if payload.len() > limit {
+        return Err(ClaspError::PayloadTooLarge {
+            size: payload.len(),
+            limit,
+        });
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| ClaspError::PayloadTooLarge {
+        size: payload.len(),
+        limit,
+    })?;
+    let mut header = [0_u8; HEADER_LEN];
+    header[0..4].copy_from_slice(&MAGIC);
+    header[4] = VERSION;
+    header[5] = op as u8;
+    header[6..38].copy_from_slice(token);
+    header[38..42].copy_from_slice(&len.to_be_bytes());
+    write_all_vectored(writer, &header, payload)?;
+    writer.flush()?;
+    Ok(())
+}
+
 /// Writes a request frame to `writer`.
 ///
 /// # Errors
@@ -254,29 +326,7 @@ pub fn write_request<W: Write>(
     frame: &RequestFrame,
     max_bytes: usize,
 ) -> Result<(), ClaspError> {
-    let limit = clamp_max_bytes(max_bytes);
-    if frame.payload.len() > limit {
-        return Err(ClaspError::PayloadTooLarge {
-            size: frame.payload.len(),
-            limit,
-        });
-    }
-    let len = u32::try_from(frame.payload.len()).map_err(|_| ClaspError::PayloadTooLarge {
-        size: frame.payload.len(),
-        limit,
-    })?;
-    let mut header = [0_u8; HEADER_LEN];
-    header[0..4].copy_from_slice(&MAGIC);
-    header[4] = VERSION;
-    header[5] = frame.op as u8;
-    header[6..38].copy_from_slice(&frame.token);
-    header[38..42].copy_from_slice(&len.to_be_bytes());
-    writer.write_all(&header)?;
-    if !frame.payload.is_empty() {
-        writer.write_all(&frame.payload)?;
-    }
-    writer.flush()?;
-    Ok(())
+    write_request_parts(writer, frame.op, &frame.token, &frame.payload, max_bytes)
 }
 
 /// Reads and validates ONLY the fixed 42-byte request header so the broker can
@@ -384,10 +434,7 @@ pub fn write_response<W: Write>(
     header[4] = VERSION;
     header[5] = frame.status as u8;
     header[6..10].copy_from_slice(&len.to_be_bytes());
-    writer.write_all(&header)?;
-    if !frame.payload.is_empty() {
-        writer.write_all(&frame.payload)?;
-    }
+    write_all_vectored(writer, &header, &frame.payload)?;
     writer.flush()?;
     Ok(())
 }
@@ -429,9 +476,9 @@ mod tests {
     use super::{
         ClaspError, DEFAULT_MAX_BYTES, HARD_MAX_BYTES, RequestFrame, RequestOp, ResponseFrame,
         ResponseStatus, ct_eq, decode_token_hex, encode_token_hex, generate_token, read_request,
-        read_response, write_request, write_response,
+        read_response, write_all_vectored, write_request, write_request_parts, write_response,
     };
-    use std::io::Cursor;
+    use std::io::{self, Cursor, IoSlice, Write};
 
     #[test]
     fn token_roundtrip_and_ct_eq() {
@@ -492,5 +539,146 @@ mod tests {
         raw.extend_from_slice(b"junk");
         let err = read_request(&mut Cursor::new(&raw), DEFAULT_MAX_BYTES).unwrap_err();
         assert!(matches!(err, ClaspError::Protocol(_)));
+    }
+
+    struct PartialVectoredWriter {
+        out: Vec<u8>,
+        max_per_call: usize,
+        interrupt_every: usize,
+        calls: usize,
+        vectored_calls: usize,
+        return_zero: bool,
+    }
+
+    impl Write for PartialVectoredWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.return_zero {
+                return Ok(0);
+            }
+            if self.interrupt_every > 0 && self.calls.is_multiple_of(self.interrupt_every) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let n = buf.len().min(self.max_per_call);
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            self.vectored_calls += 1;
+            if self.return_zero {
+                return Ok(0);
+            }
+            if self.interrupt_every > 0 && self.calls.is_multiple_of(self.interrupt_every) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let mut remaining = self.max_per_call;
+            let mut total = 0;
+            for slice in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let take = slice.len().min(remaining);
+                self.out.extend_from_slice(&slice[..take]);
+                total += take;
+                remaining -= take;
+            }
+            Ok(total)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FirstSliceOnlyWriter {
+        out: Vec<u8>,
+    }
+
+    impl Write for FirstSliceOnlyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_all_vectored_handles_partial_writes_interrupts_and_write_zero() {
+        let tok = [0x99_u8; 32];
+        let payload = b"vectored payload crossing boundaries";
+
+        // Partial writes that split inside header, across header/payload boundary, and inside payload,
+        // interleaved with ErrorKind::Interrupted.
+        let mut partial = PartialVectoredWriter {
+            out: Vec::new(),
+            max_per_call: 7,
+            interrupt_every: 3,
+            calls: 0,
+            vectored_calls: 0,
+            return_zero: false,
+        };
+        write_request_parts(
+            &mut partial,
+            RequestOp::Set,
+            &tok,
+            payload,
+            DEFAULT_MAX_BYTES,
+        )
+        .expect("partial vectored write should succeed");
+        assert!(partial.vectored_calls > 0);
+        let parsed =
+            read_request(&mut Cursor::new(&partial.out), DEFAULT_MAX_BYTES).expect("read request");
+        assert_eq!(parsed.op, RequestOp::Set);
+        assert_eq!(parsed.token, tok);
+        assert_eq!(parsed.payload, payload);
+
+        // Coalesces full header + payload in a single write_vectored call when writer accepts all.
+        let mut single = PartialVectoredWriter {
+            out: Vec::new(),
+            max_per_call: 4096,
+            interrupt_every: 0,
+            calls: 0,
+            vectored_calls: 0,
+            return_zero: false,
+        };
+        write_request_parts(
+            &mut single,
+            RequestOp::Set,
+            &tok,
+            payload,
+            DEFAULT_MAX_BYTES,
+        )
+        .expect("coalesced vectored write");
+        assert_eq!(single.calls, 1);
+        assert_eq!(single.vectored_calls, 1);
+        assert_eq!(single.out, partial.out);
+
+        // Generic Write using default write_vectored (first slice only) still writes whole frame.
+        let mut generic = FirstSliceOnlyWriter { out: Vec::new() };
+        let resp = ResponseFrame {
+            status: ResponseStatus::Ok,
+            payload: b"generic writer response".to_vec(),
+        };
+        write_response(&mut generic, &resp, DEFAULT_MAX_BYTES).expect("generic write response");
+        let parsed_resp = read_response(&mut Cursor::new(&generic.out), DEFAULT_MAX_BYTES)
+            .expect("read response");
+        assert_eq!(parsed_resp, resp);
+
+        // Ok(0) maps to ErrorKind::WriteZero.
+        let mut zero = PartialVectoredWriter {
+            out: Vec::new(),
+            max_per_call: 16,
+            interrupt_every: 0,
+            calls: 0,
+            vectored_calls: 0,
+            return_zero: true,
+        };
+        let err = write_all_vectored(&mut zero, b"hdr", b"body").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 }
