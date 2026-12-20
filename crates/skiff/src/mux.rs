@@ -15,7 +15,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Read, Write as _};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -113,17 +113,34 @@ fn target_fingerprint(resolved: &ResolvedTarget) -> String {
     out
 }
 
-fn default_mux_dir(configured: Option<&Path>) -> PathBuf {
+fn current_euid() -> Option<u32> {
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+fn default_mux_dir_from(
+    configured: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+    home: Option<&Path>,
+    tmpdir: Option<&Path>,
+    user: Option<&str>,
+    euid: Option<u32>,
+) -> PathBuf {
     if let Some(dir) = configured {
         return dir.to_path_buf();
     }
-    if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("skiff-mux");
+    if let Some(xdg) = xdg_runtime_dir.filter(|v| !v.as_os_str().is_empty()) {
+        return xdg.join("skiff-mux");
     }
-    let base = env::var_os("TMPDIR")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    let user = env::var("USER").unwrap_or_else(|_| "user".to_owned());
+    if let Some(home_dir) = home.filter(|v| !v.as_os_str().is_empty()) {
+        return home_dir.join(".cache/skiff/mux");
+    }
+    let base = tmpdir
+        .filter(|v| !v.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), Path::to_path_buf);
+    if let Some(uid) = euid {
+        return base.join(format!("skiff-mux-{uid}"));
+    }
+    let user = user.unwrap_or("user");
     let sanitized: String = user
         .chars()
         .map(|c| {
@@ -137,25 +154,60 @@ fn default_mux_dir(configured: Option<&Path>) -> PathBuf {
     base.join(format!("skiff-mux-{sanitized}"))
 }
 
-/// Ensures the mux socket directory exists, is not a symlink, and has strict `0700` permissions.
+fn default_mux_dir(configured: Option<&Path>) -> PathBuf {
+    let xdg = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let tmpdir = env::var_os("TMPDIR").map(PathBuf::from);
+    let user = env::var("USER").ok();
+    default_mux_dir_from(
+        configured,
+        xdg.as_deref(),
+        home.as_deref(),
+        tmpdir.as_deref(),
+        user.as_deref(),
+        current_euid(),
+    )
+}
+
+/// Ensures the mux socket directory exists, is not a symlink, is owned by the current user,
+/// and has strict `0700` permissions.
 fn verify_or_create_private_dir(dir: &Path) -> Result<(), String> {
-    if dir.exists() {
-        let meta = fs::symlink_metadata(dir)
-            .map_err(|err| format!("failed to stat mux dir {}: {err}", dir.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "refusing mux dir {} (must be a real directory, not a symlink)",
-                dir.display()
-            ));
+    verify_or_create_private_dir_with_euid(dir, current_euid())
+}
+
+fn verify_or_create_private_dir_with_euid(
+    dir: &Path,
+    expected_euid: Option<u32>,
+) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing mux dir {} (must be a real directory, not a symlink)",
+                    dir.display()
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "refusing group/world-accessible mux dir {} (mode {mode:03o}; expected 0700)",
+                    dir.display()
+                ));
+            }
+            if let Some(euid) = expected_euid
+                && meta.uid() != euid
+            {
+                return Err(format!(
+                    "refusing mux dir {} not owned by current user",
+                    dir.display()
+                ));
+            }
+            return Ok(());
         }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(format!(
-                "refusing group/world-accessible mux dir {} (mode {mode:03o}; expected 0700)",
-                dir.display()
-            ));
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("failed to stat mux dir {}: {err}", dir.display()));
         }
-        return Ok(());
     }
     let mut builder = DirBuilder::new();
     builder.recursive(true).mode(0o700);
@@ -164,6 +216,20 @@ fn verify_or_create_private_dir(dir: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to create mux dir {}: {err}", dir.display()))?;
     let meta = fs::symlink_metadata(dir)
         .map_err(|err| format!("failed to verify mux dir {}: {err}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "refusing mux dir {} (must be a real directory, not a symlink)",
+            dir.display()
+        ));
+    }
+    if let Some(euid) = expected_euid
+        && meta.uid() != euid
+    {
+        return Err(format!(
+            "refusing mux dir {} not owned by current user",
+            dir.display()
+        ));
+    }
     if (meta.permissions().mode() & 0o077) != 0 {
         fs::set_permissions(dir, Permissions::from_mode(0o700))
             .map_err(|err| format!("failed to chmod mux dir {}: {err}", dir.display()))?;
@@ -842,6 +908,56 @@ mod tests {
         fs::set_permissions(&dir, Permissions::from_mode(0o755)).expect("chmod");
         let err = verify_or_create_private_dir(&dir).unwrap_err();
         assert!(err.contains("group/world-accessible"));
+    }
+
+    #[test]
+    fn refuses_mux_directory_not_owned_by_current_user_and_broken_symlink() {
+        use super::verify_or_create_private_dir_with_euid;
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("private");
+        fs::create_dir(&dir).expect("mkdir");
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("chmod");
+        let owner_uid = fs::symlink_metadata(&dir).expect("stat").uid();
+
+        let err = verify_or_create_private_dir_with_euid(&dir, Some(owner_uid.wrapping_add(1)))
+            .unwrap_err();
+        assert!(err.contains("not owned by current user"));
+
+        let broken = tmp.path().join("broken-link");
+        symlink(tmp.path().join("nonexistent-target"), &broken).expect("symlink");
+        let err = verify_or_create_private_dir(&broken).unwrap_err();
+        assert!(err.contains("not a symlink"));
+    }
+
+    #[test]
+    fn default_mux_dir_prefers_home_and_uses_numeric_uid_in_tmp_fallback() {
+        use super::default_mux_dir_from;
+        use std::path::Path;
+
+        assert_eq!(
+            default_mux_dir_from(
+                None,
+                None,
+                Some(Path::new("/home/alice")),
+                Some(Path::new("/tmp")),
+                Some("alice"),
+                Some(1000),
+            ),
+            PathBuf::from("/home/alice/.cache/skiff/mux")
+        );
+        assert_eq!(
+            default_mux_dir_from(
+                None,
+                None,
+                None,
+                Some(Path::new("/tmp")),
+                Some("alice"),
+                Some(1000),
+            ),
+            PathBuf::from("/tmp/skiff-mux-1000")
+        );
     }
 
     #[test]
