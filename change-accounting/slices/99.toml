@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 99
+pr = 99
+subject = "perf(skiff): remove async mutex wrapper from NativeSession SSH handle"
+changelog = "changes/99.no-changelog.md"
+breaking_evidence = []
+
+[[target]]
+name = "skiff"
+observed = "internal"
