@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 111
+pr = 111
+subject = "fix(skiff): enforce streaming byte caps in remote SSH capture"
+changelog = "changes/111.fixed.md"
+breaking_evidence = []
+
+[[target]]
+name = "skiff"
+observed = "patch"
