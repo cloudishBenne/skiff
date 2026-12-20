@@ -288,6 +288,67 @@ fn command_exists(program: &str) -> bool {
         .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+fn peer_uid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    rustix::net::sockopt::socket_peercred(stream)
+        .map(|cred| cred.uid.as_raw())
+        .map_err(std::io::Error::from)
+}
+
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+fn current_effective_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+fn accept_peer_within(
+    listener: &std::os::unix::net::UnixListener,
+    deadline: Instant,
+) -> Result<std::os::unix::net::UnixStream, ClaspError> {
+    accept_peer_within_with(listener, deadline, current_effective_uid(), peer_uid)
+}
+
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+fn accept_peer_within_with<F>(
+    listener: &std::os::unix::net::UnixListener,
+    deadline: Instant,
+    expected_uid: u32,
+    mut get_peer_uid: F,
+) -> Result<std::os::unix::net::UnixStream, ClaspError>
+where
+    F: FnMut(&std::os::unix::net::UnixStream) -> std::io::Result<u32>,
+{
+    listener.set_nonblocking(true)?;
+    let mut sleep_ms = 1_u64;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if matches!(get_peer_uid(&stream), Ok(uid) if uid == expected_uid) {
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                drop(stream);
+                if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                    return Err(ClaspError::ClipboardUnavailable(
+                        "termux-api abstract socket accept timed out".to_owned(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(ClaspError::ClipboardUnavailable(
+                        "termux-api abstract socket accept timed out".to_owned(),
+                    ));
+                }
+                thread::sleep(rem.min(Duration::from_millis(sleep_ms)));
+                sleep_ms = (sleep_ms * 2).min(8);
+            }
+            Err(err) => return Err(ClaspError::Io(err)),
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 const ANDROID_CMD_BIN: &str = "/system/bin/cmd";
 
@@ -334,27 +395,7 @@ impl TermuxNativeClipboard {
         listener: &std::os::unix::net::UnixListener,
         deadline: Instant,
     ) -> Result<std::os::unix::net::UnixStream, ClaspError> {
-        listener.set_nonblocking(true)?;
-        let mut sleep_ms = 1_u64;
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    return Ok(stream);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return Err(ClaspError::ClipboardUnavailable(
-                            "termux-api abstract socket accept timed out".to_owned(),
-                        ));
-                    }
-                    thread::sleep(rem.min(Duration::from_millis(sleep_ms)));
-                    sleep_ms = (sleep_ms * 2).min(8);
-                }
-                Err(err) => return Err(ClaspError::Io(err)),
-            }
-        }
+        accept_peer_within(listener, deadline)
     }
 
     fn invoke_native(
@@ -1130,5 +1171,179 @@ mod tests {
         let err = append_to_backend(&clip, b"fourth", 20).unwrap_err();
         assert!(matches!(err, ClaspError::PayloadTooLarge { .. }));
         assert_eq!(clip.snapshot(), b"first\n\nsecond\n\nthird");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod peer_uid_tests {
+        use super::super::{
+            accept_peer_within, accept_peer_within_with, current_effective_uid, peer_uid,
+        };
+        use crate::protocol::ClaspError;
+        use std::io::{Read, Write};
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        #[cfg(target_os = "linux")]
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        fn bind_test_abstract(tag: &str) -> (UnixListener, SocketAddr) {
+            let mut nonce = [0_u8; 8];
+            getrandom::fill(&mut nonce).expect("fill nonce");
+            let mut name = format!("clasp_test_{tag}_");
+            for byte in nonce {
+                use std::fmt::Write as _;
+                let _ = write!(name, "{byte:02x}");
+            }
+            let addr = SocketAddr::from_abstract_name(name.as_bytes()).expect("abstract addr");
+            let listener = UnixListener::bind_addr(&addr).expect("bind abstract listener");
+            (listener, addr)
+        }
+
+        #[test]
+        fn accept_peer_within_accepts_same_uid_peer() {
+            let (listener, addr) = bind_test_abstract("same_uid");
+            let client = thread::spawn(move || {
+                let mut stream = UnixStream::connect_addr(&addr).expect("connect");
+                stream.write_all(b"ok").expect("write");
+            });
+
+            let mut accepted =
+                accept_peer_within(&listener, Instant::now() + Duration::from_secs(2))
+                    .expect("same-UID peer should be accepted");
+            let mut buf = Vec::new();
+            accepted.read_to_end(&mut buf).expect("read");
+            client.join().expect("client thread");
+            assert_eq!(buf, b"ok");
+        }
+
+        #[test]
+        fn accept_peer_within_drops_mismatched_uid_and_times_out() {
+            let (listener, addr) = bind_test_abstract("mismatch_timeout");
+            let wrong_expected_uid = current_effective_uid().wrapping_add(1);
+
+            let client = thread::spawn(move || {
+                let mut stream = UnixStream::connect_addr(&addr).expect("connect");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut buf = [0_u8; 1];
+                // Server must drop the unauthorized stream immediately (EOF or reset).
+                assert!(matches!(stream.read(&mut buf), Ok(0) | Err(_)));
+            });
+
+            let err = accept_peer_within_with(
+                &listener,
+                Instant::now() + Duration::from_millis(80),
+                wrong_expected_uid,
+                peer_uid,
+            )
+            .expect_err("mismatched peer UID must not be accepted");
+            client.join().expect("client thread");
+            assert!(matches!(err, ClaspError::ClipboardUnavailable(_)));
+        }
+
+        #[test]
+        fn accept_peer_within_rejects_unauthorized_peer_then_accepts_authorized_peer() {
+            let (listener, addr) = bind_test_abstract("reject_then_accept");
+            let expected_uid = current_effective_uid();
+            let wrong_uid = expected_uid.wrapping_add(1);
+            let addr_legit = addr.clone();
+
+            let attacker = thread::spawn(move || {
+                let mut stream = UnixStream::connect_addr(&addr).expect("attacker connect");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut buf = [0_u8; 1];
+                assert!(matches!(stream.read(&mut buf), Ok(0) | Err(_)));
+            });
+
+            let legit = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(25));
+                let mut stream = UnixStream::connect_addr(&addr_legit).expect("legit connect");
+                stream.write_all(b"legit").expect("legit write");
+            });
+
+            let seen = AtomicUsize::new(0);
+            let mut accepted = accept_peer_within_with(
+                &listener,
+                Instant::now() + Duration::from_secs(2),
+                expected_uid,
+                |stream| {
+                    let real_uid = peer_uid(stream)?;
+                    assert_eq!(real_uid, expected_uid);
+                    if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(wrong_uid)
+                    } else {
+                        Ok(real_uid)
+                    }
+                },
+            )
+            .expect("authorized second peer should be accepted");
+
+            let mut buf = Vec::new();
+            accepted.read_to_end(&mut buf).expect("read legit payload");
+            attacker.join().expect("attacker thread");
+            legit.join().expect("legit thread");
+            assert_eq!(seen.load(Ordering::SeqCst), 2);
+            assert_eq!(buf, b"legit");
+        }
+
+        #[test]
+        fn accept_peer_within_fails_closed_on_peercred_error_and_respects_deadline() {
+            let (listener, addr) = bind_test_abstract("peercred_err");
+            let expected_uid = current_effective_uid();
+
+            let client = thread::spawn(move || {
+                let mut stream = UnixStream::connect_addr(&addr).expect("connect");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut buf = [0_u8; 1];
+                assert!(matches!(stream.read(&mut buf), Ok(0) | Err(_)));
+            });
+
+            let started = Instant::now();
+            let err = accept_peer_within_with(
+                &listener,
+                started + Duration::from_millis(80),
+                expected_uid,
+                |_| Err(std::io::Error::other("SO_PEERCRED unavailable")),
+            )
+            .expect_err("peercred error must fail closed");
+            client.join().expect("client thread");
+            assert!(matches!(err, ClaspError::ClipboardUnavailable(_)));
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+
+        #[test]
+        fn accept_peer_within_respects_deadline_under_repeated_unauthorized_connects() {
+            use std::sync::Arc;
+            use std::sync::atomic::AtomicBool;
+
+            let (listener, addr) = bind_test_abstract("flood_deadline");
+            let wrong_expected_uid = current_effective_uid().wrapping_add(1);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+
+            let flooder = thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if let Ok(stream) = UnixStream::connect_addr(&addr) {
+                        drop(stream);
+                    }
+                }
+            });
+
+            let started = Instant::now();
+            let err = accept_peer_within_with(
+                &listener,
+                started + Duration::from_millis(60),
+                wrong_expected_uid,
+                peer_uid,
+            )
+            .expect_err("repeated unauthorized connects must still time out at deadline");
+            stop.store(true, Ordering::Relaxed);
+            drop(listener);
+            flooder.join().expect("flooder thread");
+            assert!(matches!(err, ClaspError::ClipboardUnavailable(_)));
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
     }
 }

@@ -13,12 +13,18 @@ anstyle.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+rustix.workspace = true
+
 [target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 arboard.workspace = true
 wl-clipboard-rs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix.workspace = true
 
 [lints]
 workspace = true
