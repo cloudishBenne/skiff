@@ -20,6 +20,7 @@ anstream = "1.0"
 anstyle = "1.0"
 arboard = { version = "3.7", default-features = false }
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 crossterm = "0.29"
 getrandom = "0.4"
 russh = "0.66.1"

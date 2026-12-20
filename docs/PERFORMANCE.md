@@ -74,7 +74,40 @@ Hardening verification on Android `aarch64`:
   `skiff profiles --probe` deduplicates identical home-path configs and probes all profiles in
   parallel.
 
-## Reproducible Verification Harness
+## Automated Local & CI Verification
+
+Synthetic in-memory microbenchmarks, release binary size budgets, and dependency audits run
+deterministically on Linux without network access, external secrets, or Android hardware:
+
+```bash
+# Run quick synthetic microbenchmarks for skiff and clasp hot paths
+cargo xtask bench --quick
+
+# Measure before/after latency deltas locally around a hot-path edit
+cargo xtask bench --save-baseline before
+# ... edit redact.rs, ssh_config.rs, clip.rs, protocol.rs, or broker.rs ...
+cargo xtask bench --baseline before
+
+# Compile all [[bench]] targets without running full statistical sampling
+cargo xtask bench --no-run
+cargo test --workspace --benches
+
+# Build --release binaries for skiff and clasp and enforce byte ceilings
+cargo xtask size-check
+
+# Inspect duplicate crates across the workspace dependency graph
+cargo xtask deps-check
+```
+
+Pull requests and pushes to `main` run `cargo xtask deps-check`, `cargo xtask size-check`, and
+`cargo test --workspace --benches` in the read-only `release-gates` CI job without gating on
+wall-clock timings. Periodic and manual `workflow_dispatch` runs in `.github/workflows/benchmarks.yml`
+execute `cargo xtask bench --quick` and archive synthetic reports as workflow artifacts.
+
+## Manual Android Device & Live SSH LAN Verification
+
+Hardware-dependent Android Termux IPC benchmarks and live SSH LAN tests remain outside Linux CI
+scope and are verified directly on target devices:
 
 ```bash
 # Verify active clipboard backend and transport

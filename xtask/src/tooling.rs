@@ -365,6 +365,118 @@ pub fn deploy(
     }
 }
 
+pub const RELEASE_SIZE_BUDGETS: &[(&str, u64)] = &[
+    ("skiff", 16 * 1024 * 1024), // 16 MiB (baseline ~12.98 MiB)
+    ("clasp", 4 * 1024 * 1024),  // 4 MiB (baseline ~2.99 MiB)
+];
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BenchOptions {
+    pub quick: bool,
+    pub no_run: bool,
+    pub save_baseline: Option<String>,
+    pub baseline: Option<String>,
+}
+
+pub fn validate_baseline_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("baseline name must not be empty".to_owned());
+    }
+    if name.starts_with('-') {
+        return Err(format!("baseline name {name:?} must not start with '-'"));
+    }
+    if name
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        return Err(format!(
+            "baseline name {name:?} contains invalid whitespace, control, or path characters"
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_binary_size(name: &str, actual_bytes: u64, max_bytes: u64) -> Result<String, String> {
+    if actual_bytes > max_bytes {
+        Err(format!(
+            "{name} = {actual_bytes} bytes exceeds budget of {max_bytes} bytes (+{} bytes)",
+            actual_bytes - max_bytes
+        ))
+    } else {
+        Ok(format!(
+            "size-check: {name} = {actual_bytes} bytes (budget: {max_bytes} bytes, headroom: {} bytes)",
+            max_bytes - actual_bytes
+        ))
+    }
+}
+
+pub fn size_check(root: &Path, budgets: &[(&str, u64)]) -> Result<(), String> {
+    let packages: Vec<&str> = budgets.iter().map(|&(name, _)| name).collect();
+    let bin_dir = build_native(root, &packages)?;
+
+    let mut failures = Vec::new();
+    for &(name, max_bytes) in budgets {
+        let bin_path = bin_dir.join(name);
+        let actual_bytes = fs::metadata(&bin_path)
+            .map_err(|err| format!("failed to stat {}: {err}", bin_path.display()))?
+            .len();
+        match check_binary_size(name, actual_bytes, max_bytes) {
+            Ok(line) => println!("{line}"),
+            Err(violation) => {
+                eprintln!("size-check: FAIL {violation}");
+                failures.push(violation);
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "release binary size budget exceeded:\n  {}",
+            failures.join("\n  ")
+        ))
+    }
+}
+
+pub const BENCH_TARGETS: &[&str] = &["skiff_hotpaths", "clasp_hotpaths"];
+
+pub fn bench(root: &Path, options: &BenchOptions) -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root).args(["bench", "--workspace"]);
+    for target in BENCH_TARGETS {
+        cmd.args(["--bench", target]);
+    }
+    if options.no_run {
+        cmd.arg("--no-run");
+        return run_cmd(cmd);
+    }
+
+    let mut criterion_args: Vec<&str> = Vec::new();
+    if options.quick {
+        criterion_args.extend([
+            "--warm-up-time",
+            "0.2",
+            "--measurement-time",
+            "0.5",
+            "--sample-size",
+            "10",
+        ]);
+    }
+    if let Some(name) = options.save_baseline.as_deref() {
+        criterion_args.extend(["--save-baseline", name]);
+    }
+    if let Some(name) = options.baseline.as_deref() {
+        criterion_args.extend(["--baseline", name]);
+    }
+
+    if !criterion_args.is_empty() {
+        cmd.arg("--");
+        cmd.args(criterion_args);
+    }
+    run_cmd(cmd)
+}
+
 pub fn deps_check(root: &Path, strict: bool) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(root)
@@ -383,7 +495,34 @@ pub fn deps_check(root: &Path, strict: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeployTarget, parse_version_key, validate_ssh_host, verify_elf_aarch64_bytes};
+    use super::{
+        DeployTarget, check_binary_size, parse_version_key, validate_baseline_name,
+        validate_ssh_host, verify_elf_aarch64_bytes,
+    };
+
+    #[test]
+    fn binary_size_budget_passes_within_ceiling_and_fails_above() {
+        let ok = check_binary_size("clasp", 3_000_000, 4_194_304);
+        assert!(ok.is_ok());
+        assert!(ok.unwrap().contains("3000000 bytes"));
+
+        let exact = check_binary_size("clasp", 4_194_304, 4_194_304);
+        assert!(exact.is_ok());
+
+        let over = check_binary_size("skiff", 16_777_217, 16_777_216);
+        assert!(over.is_err());
+        assert!(over.unwrap_err().contains("exceeds budget"));
+    }
+
+    #[test]
+    fn baseline_name_validation_rejects_flags_and_paths() {
+        assert!(validate_baseline_name("before").is_ok());
+        assert!(validate_baseline_name("v1.2-hotpath").is_ok());
+        assert!(validate_baseline_name("").is_err());
+        assert!(validate_baseline_name("--bad").is_err());
+        assert!(validate_baseline_name("../escape").is_err());
+        assert!(validate_baseline_name("has space").is_err());
+    }
 
     #[test]
     fn elf_aarch64_header_validation_is_fail_closed() {

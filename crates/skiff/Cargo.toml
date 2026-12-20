@@ -23,7 +23,12 @@ tokio.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "skiff_hotpaths"
+harness = false
 
 [lints]
 workspace = true

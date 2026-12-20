@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use tooling::{DeployDest, DeployTarget};
+use tooling::{BenchOptions, DeployDest, DeployTarget, RELEASE_SIZE_BUDGETS};
 
 const RELEASE_PACKAGES: &[&str] = &["skiff", "clasp"];
 
@@ -219,9 +219,55 @@ fn parse_deploy_args(args: &[String]) -> Result<(DeployDest, DeployTarget), Stri
     Ok((dest, target))
 }
 
+fn parse_bench_args(args: &[String]) -> Result<BenchOptions, String> {
+    let mut iter = args.iter();
+    let mut options = BenchOptions::default();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--quick" => options.quick = true,
+            "--no-run" => options.no_run = true,
+            "--save-baseline" => {
+                if options.save_baseline.is_some() {
+                    return Err("specify --save-baseline at most once".to_owned());
+                }
+                let name = iter
+                    .next()
+                    .ok_or_else(|| "--save-baseline requires a baseline name".to_owned())?;
+                tooling::validate_baseline_name(name)?;
+                options.save_baseline = Some(name.clone());
+            }
+            "--baseline" => {
+                if options.baseline.is_some() {
+                    return Err("specify --baseline at most once".to_owned());
+                }
+                let name = iter
+                    .next()
+                    .ok_or_else(|| "--baseline requires a baseline name".to_owned())?;
+                tooling::validate_baseline_name(name)?;
+                options.baseline = Some(name.clone());
+            }
+            other => return Err(format!("unknown bench argument: {other}")),
+        }
+    }
+
+    if options.save_baseline.is_some() && options.baseline.is_some() {
+        return Err("specify only one of --save-baseline or --baseline".to_owned());
+    }
+    if options.no_run
+        && (options.quick || options.save_baseline.is_some() || options.baseline.is_some())
+    {
+        return Err(
+            "--no-run cannot be combined with --quick, --save-baseline, or --baseline".to_owned(),
+        );
+    }
+
+    Ok(options)
+}
+
 fn usage() {
     eprintln!(
-        "usage:\n  cargo xtask check\n  cargo xtask pr-policy <pr-number> <exact-pr-title>\n  cargo xtask change-summary\n  cargo xtask android-clippy\n  cargo xtask android-build\n  cargo xtask deploy --local [--target native|x86-64-v2]\n  cargo xtask deploy --ssh <host> --target <native|x86-64-v2|android>\n  cargo xtask deps-check [--strict]"
+        "usage:\n  cargo xtask check\n  cargo xtask pr-policy <pr-number> <exact-pr-title>\n  cargo xtask change-summary\n  cargo xtask android-clippy\n  cargo xtask android-build\n  cargo xtask deploy --local [--target native|x86-64-v2]\n  cargo xtask deploy --ssh <host> --target <native|x86-64-v2|android>\n  cargo xtask deps-check [--strict]\n  cargo xtask size-check\n  cargo xtask bench [--quick] [--save-baseline <name> | --baseline <name>] [--no-run]"
     );
 }
 
@@ -262,6 +308,14 @@ fn main() -> ExitCode {
             };
             repository_root().and_then(|root| tooling::deps_check(&root, strict))
         }
+        Some("size-check") if args.next().is_none() => {
+            repository_root().and_then(|root| tooling::size_check(&root, RELEASE_SIZE_BUDGETS))
+        }
+        Some("bench") => repository_root().and_then(|root| {
+            let rest: Vec<String> = args.collect();
+            let options = parse_bench_args(&rest)?;
+            tooling::bench(&root, &options)
+        }),
         _ => {
             usage();
             return ExitCode::from(2);
@@ -280,8 +334,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        DeployDest, DeployTarget, contains_private_key_material, forbidden_tracked_path,
-        parse_deploy_args,
+        BenchOptions, DeployDest, DeployTarget, contains_private_key_material,
+        forbidden_tracked_path, parse_bench_args, parse_deploy_args,
     };
 
     #[test]
@@ -356,5 +410,54 @@ mod tests {
             ssh_ok.ok(),
             Some((DeployDest::Ssh("host".to_owned()), DeployTarget::Android))
         );
+    }
+
+    #[test]
+    fn bench_args_parse_flags_and_reject_conflicts() {
+        assert_eq!(parse_bench_args(&[]).ok(), Some(BenchOptions::default()));
+        assert_eq!(
+            parse_bench_args(&[
+                "--quick".to_owned(),
+                "--save-baseline".to_owned(),
+                "before".to_owned()
+            ])
+            .ok(),
+            Some(BenchOptions {
+                quick: true,
+                no_run: false,
+                save_baseline: Some("before".to_owned()),
+                baseline: None,
+            })
+        );
+        assert_eq!(
+            parse_bench_args(&["--baseline".to_owned(), "before".to_owned()]).ok(),
+            Some(BenchOptions {
+                quick: false,
+                no_run: false,
+                save_baseline: None,
+                baseline: Some("before".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_bench_args(&["--no-run".to_owned()]).ok(),
+            Some(BenchOptions {
+                quick: false,
+                no_run: true,
+                save_baseline: None,
+                baseline: None,
+            })
+        );
+        assert!(
+            parse_bench_args(&[
+                "--save-baseline".to_owned(),
+                "a".to_owned(),
+                "--baseline".to_owned(),
+                "b".to_owned()
+            ])
+            .is_err()
+        );
+        assert!(parse_bench_args(&["--no-run".to_owned(), "--quick".to_owned()]).is_err());
+        assert!(parse_bench_args(&["--save-baseline".to_owned()]).is_err());
+        assert!(parse_bench_args(&["--unknown".to_owned()]).is_err());
     }
 }

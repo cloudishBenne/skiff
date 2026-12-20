@@ -1,0 +1,39 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Synthetic microbenchmarks (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Run synthetic workspace microbenchmarks
+        run: |
+          mkdir -p target/bench-artifacts
+          cargo xtask bench --quick | tee target/bench-artifacts/bench-summary.txt
+
+      - name: Archive benchmark results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-benchmarks-ubuntu-24.04
+          path: |
+            target/bench-artifacts/bench-summary.txt
+            target/criterion
+          if-no-files-found: error
+          retention-days: 30
