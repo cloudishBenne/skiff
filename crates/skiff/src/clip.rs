@@ -1,7 +1,8 @@
 use crate::config::SshConfig;
-use crate::redact::redact_secrets;
+use crate::redact::redact_secrets_cow;
 use crate::ssh::{NativeCommand, ShutdownSignal, WaitOutcome, build_clip_native_command};
 use clasp::backend::{ClipboardBackend, base64_encode};
+use std::borrow::Cow;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, Permissions};
@@ -134,32 +135,32 @@ pub fn format_transcript(
 ) -> Result<(String, usize), String> {
     let mut total_redactions = 0_usize;
 
-    let source_view = if no_source {
-        "SKIFF_CLIP_SOURCE_OMITTED: --no-source".to_owned()
+    let source_view: Cow<'_, str> = if no_source {
+        Cow::Borrowed("SKIFF_CLIP_SOURCE_OMITTED: --no-source")
     } else {
         let step1 = if redact {
-            let (redacted, n) = redact_secrets(source);
+            let (redacted, n) = redact_secrets_cow(source);
             total_redactions += n;
             redacted
         } else {
-            source.to_owned()
+            Cow::Borrowed(source)
         };
         if defang_urls {
-            sanitize_urls(&step1)
+            Cow::Owned(sanitize_urls(&step1))
         } else {
             step1
         }
     };
 
     let output_step1 = if redact {
-        let (redacted, n) = redact_secrets(output);
+        let (redacted, n) = redact_secrets_cow(output);
         total_redactions += n;
         redacted
     } else {
-        output.to_owned()
+        Cow::Borrowed(output)
     };
-    let output_view = if defang_urls {
-        sanitize_urls(&output_step1)
+    let output_view: Cow<'_, str> = if defang_urls {
+        Cow::Owned(sanitize_urls(&output_step1))
     } else {
         output_step1
     };

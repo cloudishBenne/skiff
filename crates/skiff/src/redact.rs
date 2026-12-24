@@ -5,6 +5,8 @@
 //! context-bound AWS secret/session credentials, and JWTs) without touching Git SHAs,
 //! SHA-256 digests, UUIDs, public certificates, file paths, or ordinary Base64 output.
 
+use std::borrow::Cow;
+
 // Keep PEM marker halves split so public-repository key-material scanners never flag this module.
 const PEM_BEGIN_PREFIX: &str = "-----BEGIN ";
 const PEM_END_PREFIX: &str = "-----END ";
@@ -12,81 +14,150 @@ const PEM_SUFFIX_KEY: &str = "PRIVATE KEY-----";
 const PEM_SUFFIX_PGP: &str = "PRIVATE KEY BLOCK-----";
 
 const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32_INVALID: u8 = 0xFF;
 const BECH32_CONST: u32 = 1;
 const BECH32M_CONST: u32 = 0x2bc8_30a3;
 const AGE_MIN_DATA_CHARS: usize = 58; // 32-byte key => 52 data chars + 6 checksum chars
 
+/// Compile-time dispatch table for the 8 ASCII lead bytes that can begin any supported secret:
+/// `-` (PEM), `A`/`a` (Authorization Bearer, AWS env, age, `AIza`, `AKIA`), `g` (GitHub/GitLab),
+/// `y` (Google OAuth), `s` (OpenAI/Anthropic), `x` (Slack), and `e` (JWT).
+///
+/// Every enabled entry is strictly ASCII (`< 0x80`), so any byte index `i` where this table hits
+/// is guaranteed to be a valid UTF-8 scalar boundary even when scanning raw bytes.
+const LEAD_BYTE_TABLE: [bool; 256] = {
+    let mut table = [false; 256];
+    table[b'-' as usize] = true;
+    table[b'A' as usize] = true;
+    table[b'a' as usize] = true;
+    table[b'g' as usize] = true;
+    table[b'y' as usize] = true;
+    table[b's' as usize] = true;
+    table[b'x' as usize] = true;
+    table[b'e' as usize] = true;
+    table
+};
+
+const BECH32_DECODE_LOWER: [u8; 256] = {
+    let mut table = [BECH32_INVALID; 256];
+    let mut i = 0_u8;
+    while (i as usize) < BECH32_CHARSET.len() {
+        table[BECH32_CHARSET[i as usize] as usize] = i;
+        i += 1;
+    }
+    table
+};
+
+const BECH32_DECODE_UPPER: [u8; 256] = {
+    let mut table = [BECH32_INVALID; 256];
+    let mut i = 0_u8;
+    while (i as usize) < BECH32_CHARSET.len() {
+        table[BECH32_CHARSET[i as usize].to_ascii_uppercase() as usize] = i;
+        i += 1;
+    }
+    table
+};
+
+const AGE_CLASSIC_HRP_CHK: u32 = bech32_polymod_hrp(b"age-secret-key-");
+const AGE_PQ_HRP_CHK: u32 = bech32_polymod_hrp(b"age-secret-key-pq-");
+
 /// Scans `text` in linear time and redacts unambiguous secret formats, returning
 /// `(redacted_text, redaction_count)`.
+///
+/// Returns `Cow::Borrowed(text)` with zero heap allocations when no secrets match.
 #[must_use]
-pub fn redact_secrets(text: &str) -> (String, usize) {
+pub fn redact_secrets_cow(text: &str) -> (Cow<'_, str>, usize) {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
+    let mut last_copied = 0_usize;
     let mut i = 0_usize;
     let mut count = 0_usize;
 
     while i < bytes.len() {
+        let b = bytes[i];
+        if !LEAD_BYTE_TABLE[usize::from(b)] {
+            i += 1;
+            continue;
+        }
+
         // 1. Multi-line Private Key blocks (complete or truncated to EOF).
-        if bytes[i] == b'-'
-            && let Some(end_idx) = match_private_key_block(text, i)
-        {
-            out.push_str("[REDACTED:private-key]");
-            count += 1;
-            i = end_idx;
+        if b == b'-' {
+            if let Some(end_idx) = match_private_key_block(text, i) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last_copied..i]);
+                buf.push_str("[REDACTED:private-key]");
+                count += 1;
+                last_copied = end_idx;
+                i = end_idx;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        if !is_left_boundary(bytes, i) {
+            i += 1;
             continue;
         }
 
         // 2. HTTP `Authorization: Bearer <token>` header (preserves prefix, redacts token only).
-        if matches!(bytes[i], b'A' | b'a')
-            && is_left_boundary(bytes, i)
-            && let Some((prefix_end, token_end)) = match_bearer_header(text, i)
-            && let Some(prefix) = text.get(i..prefix_end)
+        if matches!(b, b'A' | b'a')
+            && let Some((prefix_end, token_end)) = match_bearer_header(bytes, i)
         {
-            out.push_str(prefix);
-            out.push_str("[REDACTED:bearer]");
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_copied..prefix_end]);
+            buf.push_str("[REDACTED:bearer]");
             count += 1;
+            last_copied = token_end;
             i = token_end;
             continue;
         }
 
         // 3. Context-bound AWS secret / session credentials (preserves key/separator/quotes).
-        if bytes[i] == b'A'
-            && is_left_boundary(bytes, i)
-            && let Some((val_start, val_end, label)) = match_aws_env_assignment(text, i)
-            && let Some(prefix) = text.get(i..val_start)
+        if b == b'A'
+            && let Some((val_start, val_end, label)) = match_aws_env_assignment(bytes, i)
         {
-            out.push_str(prefix);
-            out.push_str("[REDACTED:");
-            out.push_str(label);
-            out.push(']');
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_copied..val_start]);
+            buf.push_str("[REDACTED:");
+            buf.push_str(label);
+            buf.push(']');
             count += 1;
+            last_copied = val_end;
             i = val_end;
             continue;
         }
 
         // 4. Unambiguous prefixed secret tokens & JWTs at token boundaries.
-        if is_left_boundary(bytes, i)
-            && let Some((end_idx, label)) = match_prefixed_token(text, i)
-        {
-            out.push_str("[REDACTED:");
-            out.push_str(label);
-            out.push(']');
+        if let Some((end_idx, label)) = match_prefixed_token(bytes, i) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last_copied..i]);
+            buf.push_str("[REDACTED:");
+            buf.push_str(label);
+            buf.push(']');
             count += 1;
+            last_copied = end_idx;
             i = end_idx;
             continue;
         }
 
-        // Advance cleanly by one UTF-8 scalar value. Every matcher returns an end index just past
-        // an ASCII byte, so `i` stays on a char boundary; `get` keeps that invariant panic-free.
-        if let Some(ch) = text.get(i..).and_then(|tail| tail.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        i += 1;
     }
 
-    (out, count)
+    if let Some(mut buf) = out {
+        buf.push_str(&text[last_copied..]);
+        (Cow::Owned(buf), count)
+    } else {
+        (Cow::Borrowed(text), 0)
+    }
+}
+
+/// Scans `text` in linear time and redacts unambiguous secret formats, returning
+/// `(redacted_text, redaction_count)`.
+#[must_use]
+pub fn redact_secrets(text: &str) -> (String, usize) {
+    let (cow, count) = redact_secrets_cow(text);
+    (cow.into_owned(), count)
 }
 
 /// Byte-level, case-insensitive ASCII prefix test at `idx`.
@@ -160,10 +231,9 @@ fn match_private_key_block(text: &str, start: usize) -> Option<usize> {
 
 /// Matches `Authorization:\s*Bearer\s+\S{12,}` (case-insensitive header/scheme).
 /// Returns `(token_start, token_end)` so the caller retains the header prefix.
-fn match_bearer_header(text: &str, start: usize) -> Option<(usize, usize)> {
+fn match_bearer_header(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     const HEADER: &[u8] = b"authorization:";
     const SCHEME: &[u8] = b"bearer";
-    let bytes = text.as_bytes();
     if !starts_with_ignore_ascii_case(bytes, start, HEADER) {
         return None;
     }
@@ -195,18 +265,17 @@ fn match_bearer_header(text: &str, start: usize) -> Option<(usize, usize)> {
 
 /// Matches context-bound `AWS_SECRET_ACCESS_KEY` or `AWS_SESSION_TOKEN` assignments
 /// (`KEY=value`, `KEY: "value"`, etc.), returning `(val_start, val_end, label)`.
-fn match_aws_env_assignment(text: &str, start: usize) -> Option<(usize, usize, &'static str)> {
-    let rest = text.get(start..)?;
+fn match_aws_env_assignment(bytes: &[u8], start: usize) -> Option<(usize, usize, &'static str)> {
+    let tail = bytes.get(start..)?;
     let (key_len, min_val_len, pred, label): (usize, usize, fn(u8) -> bool, &'static str) =
-        if rest.starts_with("AWS_SECRET_ACCESS_KEY") {
+        if tail.starts_with(b"AWS_SECRET_ACCESS_KEY") {
             (21, 32, is_aws_secret_char, "aws-secret")
-        } else if rest.starts_with("AWS_SESSION_TOKEN") {
+        } else if tail.starts_with(b"AWS_SESSION_TOKEN") {
             (17, 20, is_aws_session_char, "aws-session-token")
         } else {
             return None;
         };
 
-    let bytes = text.as_bytes();
     let mut idx = start + key_len;
     // Key must end cleanly before separator/whitespace.
     if idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
@@ -284,203 +353,227 @@ const fn is_aws_session_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'=' | b'_' | b'-')
 }
 
-fn bech32_char_value(byte: u8, uppercase_only: bool) -> Option<u8> {
-    if uppercase_only && byte.is_ascii_lowercase() {
-        return None;
+const fn bech32_char_value(byte: u8, uppercase_only: bool) -> Option<u8> {
+    let table = if uppercase_only {
+        &BECH32_DECODE_UPPER
+    } else {
+        &BECH32_DECODE_LOWER
+    };
+    let val = table[byte as usize];
+    if val == BECH32_INVALID {
+        None
+    } else {
+        Some(val)
     }
-    if !uppercase_only && byte.is_ascii_uppercase() {
-        return None;
-    }
-    let lower = byte.to_ascii_lowercase();
-    BECH32_CHARSET
-        .iter()
-        .position(|&c| c == lower)
-        .and_then(|pos| u8::try_from(pos).ok())
 }
 
-fn bech32_polymod(values: &[u8]) -> u32 {
+#[allow(clippy::cast_lossless)]
+const fn bech32_polymod_step(mut chk: u32, v: u8) -> u32 {
     #[allow(clippy::unreadable_literal)]
     const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
-    let mut chk = 1_u32;
-    for &v in values {
-        let top = chk >> 25;
-        chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(v);
-        for (bit, &g) in GEN.iter().enumerate() {
-            if ((top >> bit) & 1) != 0 {
-                chk ^= g;
-            }
+    let top = chk >> 25;
+    chk = ((chk & 0x01ff_ffff) << 5) ^ (v as u32);
+    let mut bit = 0;
+    while bit < GEN.len() {
+        if ((top >> bit) & 1) != 0 {
+            chk ^= GEN[bit];
         }
+        bit += 1;
     }
     chk
 }
 
-fn verify_bech32_checksum(hrp_lower: &str, data: &[u8]) -> bool {
-    let mut values = Vec::with_capacity(hrp_lower.len() * 2 + 1 + data.len());
-    for b in hrp_lower.bytes() {
-        values.push(b >> 5);
+const fn bech32_polymod_hrp(hrp_lower: &[u8]) -> u32 {
+    let mut chk = 1_u32;
+    let mut i = 0;
+    while i < hrp_lower.len() {
+        chk = bech32_polymod_step(chk, hrp_lower[i] >> 5);
+        i += 1;
     }
-    values.push(0);
-    for b in hrp_lower.bytes() {
-        values.push(b & 31);
+    chk = bech32_polymod_step(chk, 0);
+    let mut i = 0;
+    while i < hrp_lower.len() {
+        chk = bech32_polymod_step(chk, hrp_lower[i] & 31);
+        i += 1;
     }
-    values.extend_from_slice(data);
-    let polymod = bech32_polymod(&values);
-    polymod == BECH32_CONST || polymod == BECH32M_CONST
+    chk
+}
+
+#[cfg(test)]
+fn bech32_polymod(values: &[u8]) -> u32 {
+    values
+        .iter()
+        .fold(1_u32, |chk, &v| bech32_polymod_step(chk, v))
 }
 
 /// Matches Bech32-verified Classic (`AGE-SECRET-KEY-1...`) and Post-Quantum
 /// (`AGE-SECRET-KEY-PQ-1...`) age secret keys (uniform uppercase or lowercase).
-fn match_age_secret_key(text: &str, start: usize) -> Option<usize> {
-    let rest = text.get(start..)?;
-    let (prefix_len, hrp_lower, uppercase_only) = if rest.starts_with("AGE-SECRET-KEY-PQ-1") {
-        (19, "age-secret-key-pq-", true)
-    } else if rest.starts_with("age-secret-key-pq-1") {
-        (19, "age-secret-key-pq-", false)
-    } else if rest.starts_with("AGE-SECRET-KEY-1") {
-        (16, "age-secret-key-", true)
-    } else if rest.starts_with("age-secret-key-1") {
-        (16, "age-secret-key-", false)
+fn match_age_secret_key(bytes: &[u8], start: usize) -> Option<usize> {
+    let tail = bytes.get(start..)?;
+    let (prefix_len, initial_chk, uppercase_only) = if tail.starts_with(b"AGE-SECRET-KEY-PQ-1") {
+        (19, AGE_PQ_HRP_CHK, true)
+    } else if tail.starts_with(b"age-secret-key-pq-1") {
+        (19, AGE_PQ_HRP_CHK, false)
+    } else if tail.starts_with(b"AGE-SECRET-KEY-1") {
+        (16, AGE_CLASSIC_HRP_CHK, true)
+    } else if tail.starts_with(b"age-secret-key-1") {
+        (16, AGE_CLASSIC_HRP_CHK, false)
     } else {
         return None;
     };
 
-    let bytes = text.as_bytes();
     let data_start = start + prefix_len;
     let mut idx = data_start;
-    let mut data_vals = Vec::new();
+    let mut chk = initial_chk;
     while idx < bytes.len() {
         if let Some(v) = bech32_char_value(bytes[idx], uppercase_only) {
-            data_vals.push(v);
+            chk = bech32_polymod_step(chk, v);
             idx += 1;
         } else {
             break;
         }
     }
-    if data_vals.len() < AGE_MIN_DATA_CHARS || !is_right_word_boundary(bytes, idx) {
+    if idx - data_start < AGE_MIN_DATA_CHARS || !is_right_word_boundary(bytes, idx) {
         return None;
     }
-    if verify_bech32_checksum(hrp_lower, &data_vals) {
+    if chk == BECH32_CONST || chk == BECH32M_CONST {
         Some(idx)
     } else {
         None
     }
 }
 
-fn match_prefixed_token(text: &str, start: usize) -> Option<(usize, &'static str)> {
-    let rest = text.get(start..)?;
-    let bytes = text.as_bytes();
+fn match_prefixed_token(bytes: &[u8], start: usize) -> Option<(usize, &'static str)> {
+    let tail = bytes.get(start..)?;
+    let lead = *tail.first()?;
 
-    // Classic & Post-Quantum age secret keys (Bech32-verified)
-    if (rest.starts_with("AGE-SECRET-KEY-") || rest.starts_with("age-secret-key-"))
-        && let Some(end) = match_age_secret_key(text, start)
-    {
-        return Some((end, "age-key"));
-    }
-
-    // GitHub classic + fine-grained PATs
-    for pfx in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
-        if rest.starts_with(pfx) {
-            let end = take_while(bytes, start + pfx.len(), is_alnum);
-            if end - (start + pfx.len()) >= 20 {
-                return Some((end, "github-token"));
+    match lead {
+        b'A' => {
+            // Classic & Post-Quantum uppercase age secret keys (Bech32-verified)
+            if tail.starts_with(b"AGE-SECRET-KEY-")
+                && let Some(end) = match_age_secret_key(bytes, start)
+            {
+                return Some((end, "age-key"));
+            }
+            // Google API Key: AIza[0-9A-Za-z_-]{35}
+            if tail.starts_with(b"AIza") {
+                let end = take_while(bytes, start + 4, is_url_safe_token);
+                if end - (start + 4) == 35 {
+                    return Some((end, "google-api-key"));
+                }
+            }
+            // AWS Access Key ID: AKIA[0-9A-Z]{16}
+            if tail.starts_with(b"AKIA") {
+                let end = take_while(bytes, start + 4, is_upper_alnum);
+                if end - (start + 4) == 16 && is_right_word_boundary(bytes, end) {
+                    return Some((end, "aws-key"));
+                }
             }
         }
-    }
-    if rest.starts_with("github_pat_") {
-        let end = take_while(bytes, start + 11, is_alnum_underscore);
-        if end - (start + 11) >= 20 {
-            return Some((end, "github-token"));
+        b'a' => {
+            // Classic & Post-Quantum lowercase age secret keys (Bech32-verified)
+            if tail.starts_with(b"age-secret-key-")
+                && let Some(end) = match_age_secret_key(bytes, start)
+            {
+                return Some((end, "age-key"));
+            }
         }
-    }
-
-    // GitLab PAT: glpat-[A-Za-z0-9_-]{20,}
-    if rest.starts_with("glpat-") {
-        let end = take_while(bytes, start + 6, is_url_safe_token);
-        if end - (start + 6) >= 20 {
-            return Some((end, "gitlab-token"));
+        b'g' => {
+            // GitHub classic + fine-grained PATs
+            for pfx in [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"] {
+                if tail.starts_with(pfx) {
+                    let end = take_while(bytes, start + pfx.len(), is_alnum);
+                    if end - (start + pfx.len()) >= 20 {
+                        return Some((end, "github-token"));
+                    }
+                }
+            }
+            if tail.starts_with(b"github_pat_") {
+                let end = take_while(bytes, start + 11, is_alnum_underscore);
+                if end - (start + 11) >= 20 {
+                    return Some((end, "github-token"));
+                }
+            }
+            // GitLab PAT: glpat-[A-Za-z0-9_-]{20,}
+            if tail.starts_with(b"glpat-") {
+                let end = take_while(bytes, start + 6, is_url_safe_token);
+                if end - (start + 6) >= 20 {
+                    return Some((end, "gitlab-token"));
+                }
+            }
         }
-    }
-
-    // Google API Key: AIza[0-9A-Za-z_-]{35}
-    if rest.starts_with("AIza") {
-        let end = take_while(bytes, start + 4, is_url_safe_token);
-        if end - (start + 4) == 35 {
-            return Some((end, "google-api-key"));
+        b'y' => {
+            // Google OAuth access token: ya29\.[0-9A-Za-z._-]{20,}
+            if tail.starts_with(b"ya29.") {
+                let end = take_while(bytes, start + 5, is_google_oauth_char);
+                if end - (start + 5) >= 20 {
+                    return Some((end, "google-oauth"));
+                }
+            }
         }
-    }
-
-    // Google OAuth access token: ya29\.[0-9A-Za-z._-]{20,}
-    if rest.starts_with("ya29.") {
-        let end = take_while(bytes, start + 5, is_google_oauth_char);
-        if end - (start + 5) >= 20 {
-            return Some((end, "google-oauth"));
+        b's' => {
+            // OpenAI / Anthropic API keys
+            if tail.starts_with(b"sk-proj-") {
+                let end = take_while(bytes, start + 8, is_url_safe_token);
+                if end - (start + 8) >= 20 {
+                    return Some((end, "api-key"));
+                }
+            }
+            if tail.starts_with(b"sk-ant-") {
+                let end = take_while(bytes, start + 7, is_url_safe_token);
+                if end - (start + 7) >= 20 {
+                    return Some((end, "api-key"));
+                }
+            }
+            if tail.starts_with(b"sk-") {
+                let end = take_while(bytes, start + 3, is_alnum);
+                if end - (start + 3) >= 32 && is_right_word_boundary(bytes, end) {
+                    return Some((end, "api-key"));
+                }
+            }
         }
-    }
-
-    // OpenAI / Anthropic API keys
-    if rest.starts_with("sk-proj-") {
-        let end = take_while(bytes, start + 8, is_url_safe_token);
-        if end - (start + 8) >= 20 {
-            return Some((end, "api-key"));
+        b'x' => {
+            // Slack tokens: xox[baprse]-..., xoxe.xox[baprs]-..., xapp-...
+            if let Some(end) = match_slack_token(bytes, start) {
+                return Some((end, "slack-token"));
+            }
         }
-    }
-    if rest.starts_with("sk-ant-") {
-        let end = take_while(bytes, start + 7, is_url_safe_token);
-        if end - (start + 7) >= 20 {
-            return Some((end, "api-key"));
+        b'e' => {
+            // JWT: eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
+            if tail.starts_with(b"eyJ")
+                && let Some(end) = match_jwt(bytes, start)
+            {
+                return Some((end, "jwt"));
+            }
         }
-    }
-    if rest.starts_with("sk-") {
-        let end = take_while(bytes, start + 3, is_alnum);
-        if end - (start + 3) >= 32 && is_right_word_boundary(bytes, end) {
-            return Some((end, "api-key"));
-        }
-    }
-
-    // Slack tokens: xox[baprse]-..., xoxe.xox[baprs]-..., xapp-...
-    if let Some(end) = match_slack_token(rest, bytes, start) {
-        return Some((end, "slack-token"));
-    }
-
-    // AWS Access Key ID: AKIA[0-9A-Z]{16}
-    if rest.starts_with("AKIA") {
-        let end = take_while(bytes, start + 4, is_upper_alnum);
-        if end - (start + 4) == 16 && is_right_word_boundary(bytes, end) {
-            return Some((end, "aws-key"));
-        }
-    }
-
-    // JWT: eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
-    if rest.starts_with("eyJ")
-        && let Some(end) = match_jwt(bytes, start)
-    {
-        return Some((end, "jwt"));
+        _ => {}
     }
 
     None
 }
 
-fn match_slack_token(rest: &str, bytes: &[u8], start: usize) -> Option<usize> {
-    if rest.starts_with("xapp-") {
+fn match_slack_token(bytes: &[u8], start: usize) -> Option<usize> {
+    let tail = bytes.get(start..)?;
+    if tail.starts_with(b"xapp-") {
         let end = take_while(bytes, start + 5, is_slack_char);
         if end - (start + 5) >= 10 {
             return Some(end);
         }
     }
-    if rest.len() >= 20
-        && rest.starts_with("xoxe.xox")
-        && matches!(bytes[start + 8], b'b' | b'a' | b'p' | b'r' | b's')
-        && bytes[start + 9] == b'-'
+    if tail.len() >= 20
+        && tail.starts_with(b"xoxe.xox")
+        && matches!(tail[8], b'b' | b'a' | b'p' | b'r' | b's')
+        && tail[9] == b'-'
     {
         let end = take_while(bytes, start + 10, is_slack_char);
         if end - (start + 10) >= 10 {
             return Some(end);
         }
     }
-    if rest.len() >= 15
-        && rest.starts_with("xox")
-        && matches!(bytes[start + 3], b'b' | b'a' | b'p' | b'r' | b's' | b'e')
-        && bytes[start + 4] == b'-'
+    if tail.len() >= 15
+        && tail.starts_with(b"xox")
+        && matches!(tail[3], b'b' | b'a' | b'p' | b'r' | b's' | b'e')
+        && tail[4] == b'-'
     {
         let end = take_while(bytes, start + 5, is_slack_char);
         if end - (start + 5) >= 10 {
@@ -513,7 +606,11 @@ fn match_jwt(bytes: &[u8], start: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BECH32_CHARSET, BECH32_CONST, bech32_polymod, redact_secrets};
+    use super::{
+        BECH32_CHARSET, BECH32_CONST, BECH32M_CONST, bech32_polymod, redact_secrets,
+        redact_secrets_cow,
+    };
+    use std::borrow::Cow;
 
     fn synthetic_pem(kind: &str, body: &str, closed: bool) -> String {
         let begin = format!("-----BEGIN {kind}PRIVATE KEY-----");
@@ -820,5 +917,149 @@ umlaut ÄÖÜäöüß ✓ → ! ✗ · ▎\n";
             assert_eq!(n, 0);
             assert_eq!(out, &styled[offset..]);
         }
+    }
+
+    #[test]
+    fn redact_secrets_cow_returns_borrowed_on_benign_ascii_and_utf8() {
+        let benign_ascii = "cargo test --workspace\nok 42 passed; 0 failed\n\
+                            commit a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\n\
+                            -A a g y s x e non-matching triggers";
+        let (out, n) = redact_secrets_cow(benign_ascii);
+        assert_eq!(n, 0);
+        assert!(matches!(out, Cow::Borrowed(_)));
+        assert_eq!(out.as_ref(), benign_ascii);
+
+        let benign_utf8 = "▎ skiff · Status ✓ → ✗ ÄÖÜäöüß — no secrets here";
+        let (out_utf8, n_utf8) = redact_secrets_cow(benign_utf8);
+        assert_eq!(n_utf8, 0);
+        assert!(matches!(out_utf8, Cow::Borrowed(_)));
+        assert_eq!(out_utf8.as_ref(), benign_utf8);
+
+        let with_secret = format!("tok={}{}", "ghp_", "AbCdEf0123456789GhIjKlMn");
+        let (out_secret, n_secret) = redact_secrets_cow(&with_secret);
+        assert_eq!(n_secret, 1);
+        assert!(matches!(out_secret, Cow::Owned(_)));
+        assert_eq!(out_secret.as_ref(), "tok=[REDACTED:github-token]");
+    }
+
+    #[test]
+    fn all_eight_lead_bytes_adjacent_to_utf8_symbols_are_safe_and_accurate() {
+        let pem = synthetic_pem("RSA ", "b3BlbnNzaC1rZXktdjE=", true);
+        let age_lower = synthetic_bech32_age_key("age-secret-key-", 52).to_ascii_lowercase();
+        let aws_key = ["AKIA", "0123456789ABCDEF"].concat();
+        let gh_token = ["ghp_", "AbCdEf0123456789GhIjKlMn"].concat();
+        let google_oauth = ["ya29.", "a0AfH6SMBxExampleTokenValue12345"].concat();
+        let api_key = ["sk-proj-", "abcdEFGH0123456789_xyz"].concat();
+        let slack_token = ["xoxb-", "1234567890-abcdef123456"].concat();
+        let jwt = [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkV4YW1wbGUifQ",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ]
+        .join(".");
+
+        let secret_cases: [(&str, &str); 8] = [
+            (&pem, "[REDACTED:private-key]"),
+            (&aws_key, "[REDACTED:aws-key]"),
+            (&age_lower, "[REDACTED:age-key]"),
+            (&gh_token, "[REDACTED:github-token]"),
+            (&google_oauth, "[REDACTED:google-oauth]"),
+            (&api_key, "[REDACTED:api-key]"),
+            (&slack_token, "[REDACTED:slack-token]"),
+            (&jwt, "[REDACTED:jwt]"),
+        ];
+
+        for sym in UTF8_SYMBOLS {
+            // Non-matching single lead bytes next to UTF-8 symbols must stay borrowed.
+            let benign = format!("{sym}-{sym}A{sym}a{sym}g{sym}y{sym}s{sym}x{sym}e{sym}");
+            let (out, n) = redact_secrets_cow(&benign);
+            assert_eq!(n, 0, "{benign:?}");
+            assert!(matches!(out, Cow::Borrowed(_)));
+            assert_eq!(out.as_ref(), benign);
+
+            // Real secrets starting with each of the 8 lead bytes next to UTF-8 symbols.
+            for (secret, expected) in secret_cases {
+                let sample = format!("{sym}{secret}{sym}");
+                let (out, n) = redact_secrets_cow(&sample);
+                assert_eq!(n, 1, "failed on {sample:?}");
+                assert!(matches!(out, Cow::Owned(_)));
+                assert_eq!(out.as_ref(), format!("{sym}{expected}{sym}"));
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_bech32_validates_classic_and_pq_age_keys_strictly() {
+        let classic_upper = synthetic_bech32_age_key("age-secret-key-", 52);
+        let classic_lower = classic_upper.to_ascii_lowercase();
+        let pq_upper = synthetic_bech32_age_key("age-secret-key-pq-", 103);
+        let pq_lower = pq_upper.to_ascii_lowercase();
+
+        for valid in [&classic_upper, &classic_lower, &pq_upper, &pq_lower] {
+            let input = format!("k={valid} ok");
+            let (out, n) = redact_secrets_cow(&input);
+            assert_eq!(n, 1, "expected valid key to redact: {valid}");
+            assert_eq!(out.as_ref(), "k=[REDACTED:age-key] ok");
+        }
+
+        // Flip the final checksum character -> invalid checksum must not redact.
+        for valid in [&classic_upper, &classic_lower, &pq_upper, &pq_lower] {
+            let mut corrupted = valid.clone();
+            let last = corrupted.pop().unwrap();
+            let replacement = if last.eq_ignore_ascii_case(&'q') {
+                if last.is_ascii_uppercase() { 'P' } else { 'p' }
+            } else if last.is_ascii_uppercase() {
+                'Q'
+            } else {
+                'q'
+            };
+            corrupted.push(replacement);
+
+            let (out, n) = redact_secrets_cow(&corrupted);
+            assert_eq!(n, 0, "corrupted checksum must not redact: {corrupted}");
+            assert!(matches!(out, Cow::Borrowed(_)));
+        }
+
+        // Mixed-case data must not redact.
+        let mut mixed = classic_upper.clone();
+        let last = mixed.pop().unwrap().to_ascii_lowercase();
+        mixed.push(last);
+        let (out_mixed, n_mixed) = redact_secrets_cow(&mixed);
+        assert_eq!(n_mixed, 0);
+        assert!(matches!(out_mixed, Cow::Borrowed(_)));
+
+        // Non-word right boundary (trailing ASCII alnum outside Bech32 charset) must not redact.
+        let bad_boundary = format!("{classic_upper}B");
+        let (out_bb, n_bb) = redact_secrets_cow(&bad_boundary);
+        assert_eq!(n_bb, 0);
+        assert!(matches!(out_bb, Cow::Borrowed(_)));
+
+        // Bech32m checksum variant is also accepted.
+        let hrp_lower = "age-secret-key-";
+        let data: Vec<u8> = (0..52)
+            .map(|i| u8::try_from((i * 5 + 1) % 32).unwrap())
+            .collect();
+        let mut values = Vec::with_capacity(hrp_lower.len() * 2 + 1 + data.len() + 6);
+        for b in hrp_lower.bytes() {
+            values.push(b >> 5);
+        }
+        values.push(0);
+        for b in hrp_lower.bytes() {
+            values.push(b & 31);
+        }
+        values.extend_from_slice(&data);
+        values.extend_from_slice(&[0; 6]);
+        let polymod = bech32_polymod(&values) ^ BECH32M_CONST;
+        let mut bech32m_key = format!("{}1", hrp_lower.to_ascii_uppercase());
+        for &v in &data {
+            bech32m_key.push(char::from(BECH32_CHARSET[usize::from(v)]).to_ascii_uppercase());
+        }
+        for i in 0..6 {
+            let v = ((polymod >> (5 * (5 - i))) & 31) as usize;
+            bech32m_key.push(char::from(BECH32_CHARSET[v]).to_ascii_uppercase());
+        }
+        let (out_m, n_m) = redact_secrets_cow(&bech32m_key);
+        assert_eq!(n_m, 1);
+        assert_eq!(out_m.as_ref(), "[REDACTED:age-key]");
     }
 }
