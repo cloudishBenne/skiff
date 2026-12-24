@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 105
+pr = 105
+subject = "fix(skiff): bound SSH banner reads and enforce deadline in probe_ssh_banner"
+changelog = "changes/105.security.md"
+breaking_evidence = []
+
+[[target]]
+name = "skiff"
+observed = "patch"
