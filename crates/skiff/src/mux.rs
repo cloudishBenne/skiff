@@ -12,10 +12,11 @@ use crate::ssh::{
 };
 use russh::{ChannelMsg, Disconnect};
 use std::env;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, Permissions};
 use std::io::{self, Read, Write as _};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -113,18 +114,27 @@ fn target_fingerprint(resolved: &ResolvedTarget) -> String {
     out
 }
 
-fn default_mux_dir(configured: Option<&Path>) -> PathBuf {
+fn default_mux_dir_from(
+    configured: Option<&Path>,
+    xdg_runtime_dir: Option<&OsStr>,
+    home: Option<&OsStr>,
+    tmpdir: Option<&OsStr>,
+    user: Option<&str>,
+) -> PathBuf {
     if let Some(dir) = configured {
         return dir.to_path_buf();
     }
-    if let Some(xdg) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+    if let Some(xdg) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("skiff-mux");
     }
-    let base = env::var_os("TMPDIR")
+    if let Some(home_dir) = home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(home_dir).join(".cache/skiff/mux");
+    }
+    let base = tmpdir
         .filter(|v| !v.is_empty())
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    let user = env::var("USER").unwrap_or_else(|_| "user".to_owned());
     let sanitized: String = user
+        .unwrap_or("user")
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -137,38 +147,18 @@ fn default_mux_dir(configured: Option<&Path>) -> PathBuf {
     base.join(format!("skiff-mux-{sanitized}"))
 }
 
-/// Ensures the mux socket directory exists, is not a symlink, and has strict `0700` permissions.
-fn verify_or_create_private_dir(dir: &Path) -> Result<(), String> {
-    if dir.exists() {
-        let meta = fs::symlink_metadata(dir)
-            .map_err(|err| format!("failed to stat mux dir {}: {err}", dir.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "refusing mux dir {} (must be a real directory, not a symlink)",
-                dir.display()
-            ));
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(format!(
-                "refusing group/world-accessible mux dir {} (mode {mode:03o}; expected 0700)",
-                dir.display()
-            ));
-        }
-        return Ok(());
-    }
-    let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder
-        .create(dir)
-        .map_err(|err| format!("failed to create mux dir {}: {err}", dir.display()))?;
-    let meta = fs::symlink_metadata(dir)
-        .map_err(|err| format!("failed to verify mux dir {}: {err}", dir.display()))?;
-    if (meta.permissions().mode() & 0o077) != 0 {
-        fs::set_permissions(dir, Permissions::from_mode(0o700))
-            .map_err(|err| format!("failed to chmod mux dir {}: {err}", dir.display()))?;
-    }
-    Ok(())
+fn default_mux_dir(configured: Option<&Path>) -> PathBuf {
+    let xdg = env::var_os("XDG_RUNTIME_DIR");
+    let home = env::var_os("HOME");
+    let tmpdir = env::var_os("TMPDIR");
+    let user = env::var("USER").ok();
+    default_mux_dir_from(
+        configured,
+        xdg.as_deref(),
+        home.as_deref(),
+        tmpdir.as_deref(),
+        user.as_deref(),
+    )
 }
 
 /// Removes a stale socket path only if it is an actual Unix socket (never symlinks or files).
@@ -201,7 +191,7 @@ fn evict_stale_socket(socket_path: &Path) -> Result<(), String> {
 /// Resolves the verified Unix socket path for a resolved target.
 fn socket_path_for(ssh: &SshConfig, resolved: &ResolvedTarget) -> Result<PathBuf, String> {
     let dir = default_mux_dir(ssh.control_dir.as_deref());
-    verify_or_create_private_dir(&dir)?;
+    skiff_fs::verify_or_create_private_dir(&dir).map_err(|err| err.to_string())?;
     Ok(dir.join(format!("m-{}.sock", target_fingerprint(resolved))))
 }
 
@@ -553,7 +543,7 @@ async fn serve_mux_daemon(spec: DaemonLaunchSpec) -> Result<(), String> {
         .socket_path
         .parent()
         .ok_or_else(|| "mux socket path missing parent".to_owned())?;
-    verify_or_create_private_dir(parent)?;
+    skiff_fs::verify_or_create_private_dir(parent).map_err(|err| err.to_string())?;
 
     // Refuse to steal a live daemon socket; only evict a stale socket.
     if let Ok(meta) = fs::symlink_metadata(&spec.socket_path) {
@@ -802,15 +792,16 @@ async fn handle_mux_client(
 #[cfg(test)]
 mod tests {
     use super::{
-        MUX_MAGIC, TAG_PING, TAG_PONG, evict_stale_socket, is_eligible, read_frame,
-        socket_path_for, target_fingerprint, verify_or_create_private_dir, write_frame,
+        MUX_MAGIC, TAG_PING, TAG_PONG, default_mux_dir_from, evict_stale_socket, is_eligible,
+        read_frame, socket_path_for, target_fingerprint, write_frame,
     };
     use crate::config::SshConfig;
     use crate::ssh::{NativeCommand, ResolvedTarget};
+    use std::ffi::OsStr;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn sample_target(host: &str) -> ResolvedTarget {
         ResolvedTarget {
@@ -836,12 +827,59 @@ mod tests {
     }
 
     #[test]
+    fn default_mux_dir_prefers_xdg_then_home_then_tmpdir() {
+        let configured = Path::new("/custom/mux");
+        assert_eq!(
+            default_mux_dir_from(
+                Some(configured),
+                Some(OsStr::new("/run/user/1000")),
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("/var/tmp")),
+                Some("alice"),
+            ),
+            PathBuf::from("/custom/mux")
+        );
+        assert_eq!(
+            default_mux_dir_from(
+                None,
+                Some(OsStr::new("/run/user/1000")),
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("/var/tmp")),
+                Some("alice"),
+            ),
+            PathBuf::from("/run/user/1000/skiff-mux")
+        );
+        assert_eq!(
+            default_mux_dir_from(
+                None,
+                None,
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("/var/tmp")),
+                Some("alice"),
+            ),
+            PathBuf::from("/home/alice/.cache/skiff/mux")
+        );
+        assert_eq!(
+            default_mux_dir_from(
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Some(OsStr::new("/var/tmp")),
+                Some("alice"),
+            ),
+            PathBuf::from("/var/tmp/skiff-mux-alice")
+        );
+    }
+
+    #[test]
     fn refuses_group_or_world_accessible_mux_directory() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("open");
         fs::create_dir(&dir).expect("mkdir");
         fs::set_permissions(&dir, Permissions::from_mode(0o755)).expect("chmod");
-        let err = verify_or_create_private_dir(&dir).unwrap_err();
+        let err = skiff_fs::verify_or_create_private_dir(&dir)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("group/world-accessible"));
     }
 

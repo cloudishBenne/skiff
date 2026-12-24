@@ -10,10 +10,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn current_euid() -> Option<u32> {
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
-}
-
 /// Verifies that the client socket path lives inside an owner-only `0700` real directory,
 /// resolves any symlink strictly within that same directory, and points to a private `0600` socket.
 ///
@@ -41,7 +37,7 @@ pub fn verify_client_socket_trust(socket_path: &Path) -> Result<(), ClaspError> 
             parent_mode
         )));
     }
-    if let Some(euid) = current_euid()
+    if let Some(euid) = skiff_fs::current_euid()
         && parent_meta.uid() != euid
     {
         return Err(ClaspError::InvalidConfig(format!(
@@ -89,7 +85,7 @@ pub fn verify_client_socket_trust(socket_path: &Path) -> Result<(), ClaspError> 
             sock_mode
         )));
     }
-    if let Some(euid) = current_euid()
+    if let Some(euid) = skiff_fs::current_euid()
         && sock_meta.uid() != euid
     {
         return Err(ClaspError::InvalidConfig(format!(

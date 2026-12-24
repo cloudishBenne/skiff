@@ -1,0 +1,20 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 110
+pr = 110
+subject = "fix(security): extract shared private path validation into skiff-fs"
+changelog = "changes/110.security.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "patch"
+
+[[target]]
+name = "repository"
+observed = "patch"
+
+[[target]]
+name = "skiff"
+observed = "patch"
