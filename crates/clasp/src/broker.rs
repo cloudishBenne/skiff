@@ -6,18 +6,21 @@ use crate::protocol::{
     WIRE_ERR_OPENER_FAILED, clamp_max_bytes, ct_eq, read_request_header, read_request_payload,
     write_response,
 };
+use std::collections::VecDeque;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
+use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_CONCURRENT_HANDLERS: usize = 8;
 const HEADER_DEADLINE: Duration = Duration::from_secs(2);
+const READ_TIMEOUT_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Security and resource policy for a Clasp Unix-socket broker.
 #[derive(Clone, Debug)]
@@ -205,18 +208,36 @@ fn bind_secure_socket(socket_path: &Path) -> Result<UnixListener, ClaspError> {
 struct DeadlineReader<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
+    last_timeout_update: Option<Instant>,
+}
+
+impl<'a> DeadlineReader<'a> {
+    fn new(stream: &'a mut UnixStream, deadline: Instant) -> Self {
+        Self {
+            stream,
+            deadline,
+            last_timeout_update: None,
+        }
+    }
 }
 
 impl io::Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let remaining = self.deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "request deadline exceeded",
             ));
         }
-        self.stream.set_read_timeout(Some(remaining))?;
+        let should_update = self
+            .last_timeout_update
+            .is_none_or(|last| now.saturating_duration_since(last) >= READ_TIMEOUT_UPDATE_INTERVAL);
+        if should_update {
+            self.stream.set_read_timeout(Some(remaining))?;
+            self.last_timeout_update = Some(now);
+        }
         self.stream.read(buf)
     }
 }
@@ -241,10 +262,7 @@ fn handle_connection(mut stream: UnixStream, runtime: &BrokerRuntime) {
     let header_max_bytes = clip_max_bytes.max(MAX_OPEN_URL_BYTES);
 
     let (response, extend_write_window) = {
-        let mut hdr_reader = DeadlineReader {
-            stream: &mut stream,
-            deadline: header_deadline,
-        };
+        let mut hdr_reader = DeadlineReader::new(&mut stream, header_deadline);
         match read_request_header(&mut hdr_reader, header_max_bytes) {
             Ok(header) => {
                 if ct_eq(&header.token, &policy.token) {
@@ -340,10 +358,7 @@ fn handle_set(
             payload: Vec::new(),
         };
     }
-    let mut body_reader = DeadlineReader {
-        stream,
-        deadline: body_deadline,
-    };
+    let mut body_reader = DeadlineReader::new(stream, body_deadline);
     match read_request_payload(&mut body_reader, payload_len, max_bytes) {
         Ok(payload) => match backend.set(&payload) {
             Ok(()) => ResponseFrame {
@@ -398,10 +413,7 @@ fn handle_open(
         };
     }
 
-    let mut body_reader = DeadlineReader {
-        stream,
-        deadline: body_deadline,
-    };
+    let mut body_reader = DeadlineReader::new(stream, body_deadline);
     let Ok(payload) = read_request_payload(&mut body_reader, payload_len, MAX_OPEN_URL_BYTES)
     else {
         return ResponseFrame {
@@ -502,26 +514,127 @@ fn handle_get(
     }
 }
 
-struct ActiveConnGuard(Arc<AtomicUsize>);
-impl Drop for ActiveConnGuard {
+struct WorkerPoolState {
+    queue: VecDeque<UnixStream>,
+    active: usize,
+    closed: bool,
+}
+
+struct ActiveSlotGuard<'a> {
+    state: &'a Mutex<WorkerPoolState>,
+    disarmed: bool,
+}
+
+impl Drop for ActiveSlotGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if !self.disarmed {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.active = state.active.saturating_sub(1);
+        }
     }
 }
 
-fn dispatch_bounded(stream: UnixStream, runtime: Arc<BrokerRuntime>, active: Arc<AtomicUsize>) {
-    let prev = active.fetch_add(1, Ordering::SeqCst);
-    if prev >= MAX_CONCURRENT_HANDLERS {
-        active.fetch_sub(1, Ordering::SeqCst);
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-        return;
+fn worker_loop(shared: &(Mutex<WorkerPoolState>, Condvar), runtime: &BrokerRuntime) {
+    let (lock, cvar) = shared;
+    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        let Some(stream) = state.queue.pop_front() else {
+            if state.closed {
+                return;
+            }
+            state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        drop(state);
+
+        let mut guard = ActiveSlotGuard {
+            state: lock,
+            disarmed: false,
+        };
+        handle_connection(stream, runtime);
+
+        state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.disarmed = true;
+        state.active = state.active.saturating_sub(1);
     }
-    let guard = ActiveConnGuard(active);
-    let _ = thread::spawn(move || {
-        let _guard = guard;
-        let _ = stream.set_nonblocking(false);
-        handle_connection(stream, &runtime);
-    });
+}
+
+struct WorkerPool {
+    state: Arc<(Mutex<WorkerPoolState>, Condvar)>,
+    runtime: Arc<BrokerRuntime>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl WorkerPool {
+    fn new(runtime: Arc<BrokerRuntime>) -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(WorkerPoolState {
+                    queue: VecDeque::with_capacity(MAX_CONCURRENT_HANDLERS),
+                    active: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            runtime,
+            workers: Vec::with_capacity(MAX_CONCURRENT_HANDLERS),
+        }
+    }
+
+    fn dispatch(&mut self, stream: UnixStream) {
+        let (lock, cvar) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.active >= MAX_CONCURRENT_HANDLERS {
+            drop(state);
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        state.active += 1;
+        let need_worker =
+            state.active > self.workers.len() && self.workers.len() < MAX_CONCURRENT_HANDLERS;
+        state.queue.push_back(stream);
+        cvar.notify_one();
+        drop(state);
+
+        if need_worker {
+            let shared = Arc::clone(&self.state);
+            let runtime = Arc::clone(&self.runtime);
+            let worker_index = self.workers.len();
+            match thread::Builder::new()
+                .name(format!("clasp-worker-{worker_index}"))
+                .spawn(move || worker_loop(&shared, &runtime))
+            {
+                Ok(handle) => self.workers.push(handle),
+                Err(_) if self.workers.is_empty() => {
+                    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(unhandled) = state.queue.pop_back() {
+                        state.active = state.active.saturating_sub(1);
+                        drop(state);
+                        let _ = unhandled.shutdown(Shutdown::Both);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        {
+            let (lock, cvar) = &*self.state;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            cvar.notify_all();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 fn resolve_policy_opener(
@@ -565,7 +678,6 @@ pub fn start_background_with_opener(
     policy.validate()?;
     let resolved_opener = resolve_policy_opener(&policy, opener)?;
     let listener = bind_secure_socket(&socket_path)?;
-    listener.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let runtime = Arc::new(BrokerRuntime {
@@ -575,23 +687,23 @@ pub fn start_background_with_opener(
         gets_used: AtomicU32::new(0),
         opens_used: AtomicU32::new(0),
     });
-    let active = Arc::new(AtomicUsize::new(0));
 
     let thread = thread::spawn(move || {
+        let mut pool = WorkerPool::new(runtime);
         while !stop_flag.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
                     if stop_flag.load(Ordering::SeqCst) {
+                        let _ = stream.shutdown(Shutdown::Both);
                         break;
                     }
-                    dispatch_bounded(stream, Arc::clone(&runtime), Arc::clone(&active));
+                    pool.dispatch(stream);
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(15));
-                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
         }
+        pool.shutdown();
     });
 
     Ok(BrokerHandle {
@@ -640,16 +752,17 @@ pub fn serve_forever_with_opener(
         gets_used: AtomicU32::new(0),
         opens_used: AtomicU32::new(0),
     });
-    let active = Arc::new(AtomicUsize::new(0));
+    let mut pool = WorkerPool::new(runtime);
     let _cleanup = SocketCleanup(socket_path);
 
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => dispatch_bounded(stream, Arc::clone(&runtime), Arc::clone(&active)),
+            Ok(stream) => pool.dispatch(stream),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => break,
             Err(err) => return Err(ClaspError::Io(err)),
         }
     }
+    pool.shutdown();
     Ok(())
 }
 
@@ -997,6 +1110,274 @@ mod tests {
 
         // Clipboard `set` <= 32 bytes still succeeds.
         client.set(b"within-32-bytes").expect("small set ok");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn sequential_requests_reuse_worker_threads() {
+        use crate::backend::ClipboardBackend;
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        use std::thread::{self, ThreadId};
+
+        struct RecordingBackend {
+            threads: Mutex<HashSet<ThreadId>>,
+        }
+
+        impl ClipboardBackend for RecordingBackend {
+            fn name(&self) -> &'static str {
+                "recording"
+            }
+
+            fn set(&self, _data: &[u8]) -> Result<(), ClaspError> {
+                self.threads.lock().unwrap().insert(thread::current().id());
+                Ok(())
+            }
+
+            fn get(&self, _max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("reuse.sock");
+        let tok = generate_token().expect("token");
+        let backend = Arc::new(RecordingBackend {
+            threads: Mutex::new(HashSet::new()),
+        });
+        let handle = start_background(
+            sock.clone(),
+            BrokerPolicy::set_only(tok),
+            Arc::clone(&backend) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("start broker");
+
+        let client = ClaspClient::new(sock, tok, DEFAULT_MAX_BYTES);
+        for _ in 0..30 {
+            client.set(b"reuse-check").expect("set ok");
+            client.ping().expect("ping ok");
+        }
+
+        let distinct_workers = backend.threads.lock().unwrap().len();
+        assert!(
+            (1..=2).contains(&distinct_workers),
+            "expected sequential requests to reuse worker threads, saw {distinct_workers} distinct threads"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn ninth_concurrent_connection_is_rejected_immediately_without_blocking_accept() {
+        use crate::backend::ClipboardBackend;
+        use std::sync::{Condvar, Mutex};
+        use std::thread;
+
+        struct BlockingBackend {
+            state: Mutex<(usize, bool)>,
+            cvar: Condvar,
+        }
+
+        impl ClipboardBackend for BlockingBackend {
+            fn name(&self) -> &'static str {
+                "blocking"
+            }
+
+            fn set(&self, _data: &[u8]) -> Result<(), ClaspError> {
+                let mut guard = self.state.lock().unwrap();
+                guard.0 += 1;
+                self.cvar.notify_all();
+                while !guard.1 {
+                    guard = self.cvar.wait(guard).unwrap();
+                }
+                Ok(())
+            }
+
+            fn get(&self, _max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("bounded.sock");
+        let tok = generate_token().expect("token");
+        let backend = Arc::new(BlockingBackend {
+            state: Mutex::new((0, false)),
+            cvar: Condvar::new(),
+        });
+        let handle = start_background(
+            sock.clone(),
+            BrokerPolicy::set_only(tok),
+            Arc::clone(&backend) as Arc<dyn ClipboardBackend>,
+        )
+        .expect("start broker");
+
+        let mut clients = Vec::new();
+        for _ in 0..super::MAX_CONCURRENT_HANDLERS {
+            let client = ClaspClient::new(sock.clone(), tok, DEFAULT_MAX_BYTES);
+            clients.push(thread::spawn(move || client.set(b"hold")));
+        }
+
+        // Wait until all 8 workers are actively inside backend.set().
+        {
+            let mut guard = backend.state.lock().unwrap();
+            while guard.0 < super::MAX_CONCURRENT_HANDLERS {
+                guard = backend.cvar.wait(guard).unwrap();
+            }
+        }
+
+        // 9th concurrent connection must be rejected immediately with Shutdown::Both.
+        let started = Instant::now();
+        let overflow_client = ClaspClient::new(sock.clone(), tok, DEFAULT_MAX_BYTES);
+        let overflow_res = overflow_client.ping();
+        assert!(
+            overflow_res.is_err(),
+            "9th concurrent connection must be rejected"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "9th connection rejection took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Release the 8 blocked handlers and verify recovery.
+        {
+            let mut guard = backend.state.lock().unwrap();
+            guard.1 = true;
+            backend.cvar.notify_all();
+        }
+        for t in clients {
+            t.join().expect("client thread").expect("blocked set ok");
+        }
+
+        let client = ClaspClient::new(sock, tok, DEFAULT_MAX_BYTES);
+        client.ping().expect("broker recovers after load clears");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn stalled_header_disconnects_at_header_deadline() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("hdr-deadline.sock");
+        let tok = generate_token().expect("token");
+        let handle = start_background(
+            sock.clone(),
+            BrokerPolicy::set_only(tok),
+            Arc::new(MemoryClipboard::default()),
+        )
+        .expect("start broker");
+
+        let started = Instant::now();
+        let mut slow = UnixStream::connect(&sock).expect("connect slow");
+        slow.set_read_timeout(Some(Duration::from_secs(4)))
+            .expect("read timeout");
+        slow.write_all(b"CL").expect("partial header");
+
+        let resp = read_response(&mut slow, DEFAULT_MAX_BYTES).expect("timeout response");
+        let elapsed = started.elapsed();
+        assert_eq!(resp.status, ResponseStatus::BadRequest);
+        assert!(
+            elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_millis(3000),
+            "expected header timeout near HEADER_DEADLINE (2s), got {elapsed:?}"
+        );
+
+        drop(slow);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn trickling_payload_cannot_extend_past_io_timeout_plus_update_interval() {
+        use crate::protocol::{HEADER_LEN, MAGIC, VERSION};
+        use std::thread;
+
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("trickle.sock");
+        let tok = generate_token().expect("token");
+        let mut policy = BrokerPolicy::set_only(tok);
+        policy.io_timeout = Duration::from_millis(400);
+
+        let handle = start_background(sock.clone(), policy, Arc::new(MemoryClipboard::default()))
+            .expect("start broker");
+
+        let started = Instant::now();
+        let mut stream = UnixStream::connect(&sock).expect("connect trickle");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+
+        let payload_len: u32 = 100;
+        let mut header = [0_u8; HEADER_LEN];
+        header[0..4].copy_from_slice(&MAGIC);
+        header[4] = VERSION;
+        header[5] = RequestOp::Set as u8;
+        header[6..38].copy_from_slice(&tok);
+        header[38..42].copy_from_slice(&payload_len.to_be_bytes());
+        stream.write_all(&header).expect("write header");
+
+        for _ in 0..payload_len {
+            thread::sleep(Duration::from_millis(50));
+            if stream.write_all(b"a").is_err() {
+                break;
+            }
+            if started.elapsed() > Duration::from_millis(900) {
+                break;
+            }
+        }
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "trickling client extended request too long: {elapsed:?}"
+        );
+
+        // Broker should have closed or returned BadRequest (not Ok).
+        if let Ok(resp) = read_response(&mut stream, DEFAULT_MAX_BYTES) {
+            assert_eq!(resp.status, ResponseStatus::BadRequest);
+        }
+
+        drop(stream);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn large_clipboard_set_and_idle_shutdown_succeed() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let tok = generate_token().expect("token");
+
+        // 1. Idle shutdown with zero requests removes socket promptly.
+        let idle_sock = dir.path().join("idle.sock");
+        let idle_handle = start_background(
+            idle_sock.clone(),
+            BrokerPolicy::set_only(tok),
+            Arc::new(MemoryClipboard::default()),
+        )
+        .expect("start idle broker");
+        let shutdown_start = Instant::now();
+        idle_handle.shutdown();
+        assert!(
+            shutdown_start.elapsed() < Duration::from_millis(500),
+            "idle shutdown took too long: {:?}",
+            shutdown_start.elapsed()
+        );
+        assert!(!idle_sock.exists(), "socket file should be removed");
+
+        // 2. Full DEFAULT_MAX_BYTES (1 MiB) Set transfer succeeds cleanly.
+        let sock = dir.path().join("large-set.sock");
+        let clip = Arc::new(MemoryClipboard::default());
+        let handle = start_background(
+            sock.clone(),
+            BrokerPolicy::set_only(tok),
+            Arc::clone(&clip) as Arc<dyn crate::backend::ClipboardBackend>,
+        )
+        .expect("start broker");
+        let payload = vec![b'z'; DEFAULT_MAX_BYTES];
+        let client = ClaspClient::new(sock, tok, DEFAULT_MAX_BYTES);
+        client.set(&payload).expect("1 MiB set ok");
+        assert_eq!(clip.snapshot().len(), DEFAULT_MAX_BYTES);
         handle.shutdown();
     }
 }
