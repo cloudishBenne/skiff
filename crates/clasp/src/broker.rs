@@ -120,37 +120,73 @@ impl Drop for BrokerHandle {
     }
 }
 
+fn current_euid() -> Option<u32> {
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
 /// Ensures the parent directory exists and is strictly owner-only (`0700`) without mutating
 /// pre-existing directory permissions.
 fn verify_or_create_private_parent(parent: &Path) -> Result<(), ClaspError> {
+    verify_or_create_private_parent_with_euid(parent, current_euid())
+}
+
+fn verify_or_create_private_parent_with_euid(
+    parent: &Path,
+    expected_euid: Option<u32>,
+) -> Result<(), ClaspError> {
     if parent.as_os_str().is_empty() {
         return Err(ClaspError::InvalidConfig(
             "socket path must have a private parent directory".to_owned(),
         ));
     }
-    if parent.exists() {
-        let meta = fs::symlink_metadata(parent)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(ClaspError::InvalidConfig(format!(
-                "socket parent {} must be a real directory (not a symlink)",
-                parent.display()
-            )));
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(ClaspError::InvalidConfig(format!(
+                    "socket parent {} must be a real directory (not a symlink)",
+                    parent.display()
+                )));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(ClaspError::InvalidConfig(format!(
+                    "refusing to bind in group/world-accessible directory {} (mode {:03o}); use an owner-only 0700 directory",
+                    parent.display(),
+                    mode
+                )));
+            }
+            if let Some(euid) = expected_euid
+                && meta.uid() != euid
+            {
+                return Err(ClaspError::InvalidConfig(format!(
+                    "refusing socket directory {} not owned by current user",
+                    parent.display()
+                )));
+            }
+            return Ok(());
         }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(ClaspError::InvalidConfig(format!(
-                "refusing to bind in group/world-accessible directory {} (mode {:03o}); use an owner-only 0700 directory",
-                parent.display(),
-                mode
-            )));
-        }
-        return Ok(());
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(ClaspError::Io(err)),
     }
     let mut builder = DirBuilder::new();
     builder.recursive(true).mode(0o700);
     builder.create(parent)?;
-    // Verify resulting leaf permissions are owner-only even under unexpected umask.
+    // Verify resulting leaf is a real directory owned by the current user before adjusting mode.
     let meta = fs::symlink_metadata(parent)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ClaspError::InvalidConfig(format!(
+            "socket parent {} must be a real directory (not a symlink)",
+            parent.display()
+        )));
+    }
+    if let Some(euid) = expected_euid
+        && meta.uid() != euid
+    {
+        return Err(ClaspError::InvalidConfig(format!(
+            "refusing socket directory {} not owned by current user",
+            parent.display()
+        )));
+    }
     if (meta.permissions().mode() & 0o077) != 0 {
         fs::set_permissions(parent, Permissions::from_mode(0o700))?;
     }
@@ -657,8 +693,17 @@ pub fn serve_forever_with_opener(
 /// and has no group/world access bits (`0o077`).
 ///
 /// # Errors
-/// Returns [`ClaspError::InvalidConfig`] if the file is group/world-accessible or not regular.
+/// Returns [`ClaspError::InvalidConfig`] if the file is group/world-accessible, not owned by the
+/// current user, or not regular.
 pub fn verify_private_file_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), ClaspError> {
+    verify_private_file_metadata_with_euid(path, meta, current_euid())
+}
+
+fn verify_private_file_metadata_with_euid(
+    path: &Path,
+    meta: &fs::Metadata,
+    expected_euid: Option<u32>,
+) -> Result<(), ClaspError> {
     if !meta.is_file() {
         return Err(ClaspError::InvalidConfig(format!(
             "{} must be a regular file",
@@ -671,6 +716,14 @@ pub fn verify_private_file_metadata(path: &Path, meta: &fs::Metadata) -> Result<
             "{} has unsafe permissions {:03o} (must be 0600)",
             path.display(),
             mode
+        )));
+    }
+    if let Some(euid) = expected_euid
+        && meta.uid() != euid
+    {
+        return Err(ClaspError::InvalidConfig(format!(
+            "{} is not owned by current user",
+            path.display()
         )));
     }
     let sym = fs::symlink_metadata(path)?;
@@ -998,5 +1051,55 @@ mod tests {
         // Clipboard `set` <= 32 bytes still succeeds.
         client.set(b"within-32-bytes").expect("small set ok");
         handle.shutdown();
+    }
+
+    #[test]
+    fn verify_or_create_private_parent_rejects_mismatched_uid_and_broken_symlink() {
+        use super::{verify_or_create_private_parent, verify_or_create_private_parent_with_euid};
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let tmp = tempdir().expect("tempdir");
+        let dir = tmp.path().join("private");
+        fs::create_dir(&dir).expect("mkdir");
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("chmod");
+        let owner_uid = fs::symlink_metadata(&dir).expect("stat").uid();
+
+        let err = verify_or_create_private_parent_with_euid(&dir, Some(owner_uid.wrapping_add(1)))
+            .unwrap_err();
+        assert!(matches!(err, ClaspError::InvalidConfig(_)));
+        assert!(err.to_string().contains("not owned by current user"));
+
+        let broken = tmp.path().join("broken-parent");
+        symlink(tmp.path().join("missing-target"), &broken).expect("symlink");
+        let err = verify_or_create_private_parent(&broken).unwrap_err();
+        assert!(matches!(err, ClaspError::InvalidConfig(_)));
+        assert!(err.to_string().contains("not a symlink"));
+    }
+
+    #[test]
+    fn verify_private_file_metadata_rejects_mismatched_uid() {
+        use super::{verify_private_file_metadata, verify_private_file_metadata_with_euid};
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempdir().expect("tempdir");
+        let token_file = tmp.path().join("session.tok");
+        fs::write(
+            &token_file,
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .expect("write");
+        fs::set_permissions(&token_file, Permissions::from_mode(0o600)).expect("chmod");
+        let meta = fs::metadata(&token_file).expect("stat");
+
+        verify_private_file_metadata(&token_file, &meta).expect("own file accepted");
+
+        let err = verify_private_file_metadata_with_euid(
+            &token_file,
+            &meta,
+            Some(meta.uid().wrapping_add(1)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ClaspError::InvalidConfig(_)));
+        assert!(err.to_string().contains("not owned by current user"));
     }
 }

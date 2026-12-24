@@ -8,7 +8,7 @@ use crate::queue::{QueuePolicy, TtsQueue};
 use crate::transport::{SpeakRequest, TtsTransport};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -404,8 +404,19 @@ fn finish_speaking(state: &SharedState) {
     }
 }
 
-/// Ensures the parent directory exists and is strictly owner-only (`0700`).
+fn current_euid() -> Option<u32> {
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Ensures the parent directory exists, is owned by the current user, and is strictly owner-only (`0700`).
 fn verify_or_create_private_parent(parent: &Path) -> Result<(), TtsError> {
+    verify_or_create_private_parent_with_euid(parent, current_euid())
+}
+
+fn verify_or_create_private_parent_with_euid(
+    parent: &Path,
+    expected_euid: Option<u32>,
+) -> Result<(), TtsError> {
     if parent.as_os_str().is_empty() {
         return Err(TtsError::InvalidConfig(
             "socket path must have a private parent directory".to_owned(),
@@ -426,6 +437,14 @@ fn verify_or_create_private_parent(parent: &Path) -> Result<(), TtsError> {
                     parent.display()
                 )));
             }
+            if let Some(euid) = expected_euid
+                && meta.uid() != euid
+            {
+                return Err(TtsError::InvalidConfig(format!(
+                    "refusing socket directory {} not owned by current user",
+                    parent.display()
+                )));
+            }
             return Ok(());
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -435,6 +454,20 @@ fn verify_or_create_private_parent(parent: &Path) -> Result<(), TtsError> {
     builder.recursive(true).mode(0o700);
     builder.create(parent)?;
     let meta = fs::symlink_metadata(parent)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(TtsError::InvalidConfig(format!(
+            "socket parent {} must be a real directory (not a symlink)",
+            parent.display()
+        )));
+    }
+    if let Some(euid) = expected_euid
+        && meta.uid() != euid
+    {
+        return Err(TtsError::InvalidConfig(format!(
+            "refusing socket directory {} not owned by current user",
+            parent.display()
+        )));
+    }
     if (meta.permissions().mode() & 0o077) != 0 {
         fs::set_permissions(parent, Permissions::from_mode(0o700))?;
     }
@@ -774,5 +807,28 @@ mod tests {
         assert_eq!(transport.call_count(), 0);
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn verify_or_create_private_parent_rejects_mismatched_uid_and_broken_symlink() {
+        use super::{verify_or_create_private_parent, verify_or_create_private_parent_with_euid};
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("private");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        let owner_uid = fs::symlink_metadata(&dir).unwrap().uid();
+
+        let err = verify_or_create_private_parent_with_euid(&dir, Some(owner_uid.wrapping_add(1)))
+            .unwrap_err();
+        assert!(matches!(err, TtsError::InvalidConfig(_)));
+        assert!(err.to_string().contains("not owned by current user"));
+
+        let broken = tmp.path().join("broken-parent");
+        symlink(tmp.path().join("missing-target"), &broken).unwrap();
+        let err = verify_or_create_private_parent(&broken).unwrap_err();
+        assert!(matches!(err, TtsError::InvalidConfig(_)));
+        assert!(err.to_string().contains("not a symlink"));
     }
 }
