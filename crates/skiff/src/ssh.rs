@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::{JoinHandle, JoinSet};
 
 const TRANSPORT_EXIT_CODE: i32 = 255;
@@ -963,7 +962,7 @@ fn proxy_jump_from_extra(args: &[String]) -> Option<String> {
 }
 
 pub(crate) struct NativeSession {
-    pub(crate) handle: Arc<AsyncMutex<Handle<ClientHandler>>>,
+    pub(crate) handle: Arc<Handle<ClientHandler>>,
     forward: Arc<RwLock<Option<ForwardBinding>>>,
     jump_handles: Vec<Handle<ClientHandler>>,
 }
@@ -1021,7 +1020,7 @@ impl NativeSession {
             .map_err(|err| format!("SSH connection through ProxyJump failed: {err}"))?;
             authenticate(&mut handle, &resolved).await?;
             return Ok(Self {
-                handle: Arc::new(AsyncMutex::new(handle)),
+                handle: Arc::new(handle),
                 forward,
                 jump_handles: vec![jump_handle],
             });
@@ -1044,7 +1043,7 @@ impl NativeSession {
         .map_err(|err| format!("SSH connection failed: {err}"))?;
         authenticate(&mut handle, &resolved).await?;
         Ok(Self {
-            handle: Arc::new(AsyncMutex::new(handle)),
+            handle: Arc::new(handle),
             forward,
             jump_handles: Vec::new(),
         })
@@ -1054,8 +1053,6 @@ impl NativeSession {
         let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, async {
             let _ = self
                 .handle
-                .lock()
-                .await
                 .disconnect(Disconnect::ByApplication, "", "en")
                 .await;
             for handle in &mut self.jump_handles {
@@ -1225,12 +1222,7 @@ async fn run_native(
     }
     if let Some(socket) = remote_clasp_socket {
         let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, async {
-            let _ = session
-                .handle
-                .lock()
-                .await
-                .cancel_streamlocal_forward(socket)
-                .await;
+            let _ = session.handle.cancel_streamlocal_forward(socket).await;
         })
         .await;
         if let Ok(mut guard) = session.forward.write() {
@@ -1280,8 +1272,6 @@ async fn prepare_native_clasp(
     }
     session
         .handle
-        .lock()
-        .await
         .streamlocal_forward(remote_socket.clone())
         .await
         .map_err(|err| format!("native Clasp streamlocal forwarding failed: {err}"))?;
@@ -1289,7 +1279,7 @@ async fn prepare_native_clasp(
 }
 
 async fn start_local_forwards(
-    handle: Arc<AsyncMutex<Handle<ClientHandler>>>,
+    handle: Arc<Handle<ClientHandler>>,
     forwards: &[LoopbackForward],
 ) -> Result<Vec<JoinHandle<()>>, String> {
     let mut tasks = Vec::new();
@@ -1316,8 +1306,6 @@ async fn start_local_forwards(
                 let remote_host = remote_host.clone();
                 tokio::spawn(async move {
                     let Ok(channel) = session
-                        .lock()
-                        .await
                         .channel_open_direct_tcpip(
                             remote_host,
                             u32::from(remote_port),
@@ -1338,7 +1326,7 @@ async fn start_local_forwards(
 }
 
 async fn exec_capture(
-    handle: Arc<AsyncMutex<Handle<ClientHandler>>>,
+    handle: Arc<Handle<ClientHandler>>,
     remote_command: &str,
     input: Option<Vec<u8>>,
 ) -> Result<NativeOutput, String> {
@@ -1519,14 +1507,12 @@ async fn handle_remote_exit(
 }
 
 async fn run_channel(
-    handle: Arc<AsyncMutex<Handle<ClientHandler>>>,
+    handle: Arc<Handle<ClientHandler>>,
     command: &NativeCommand,
     mode: RunMode,
     signal: &ShutdownSignal,
 ) -> Result<NativeOutput, String> {
     let mut channel = handle
-        .lock()
-        .await
         .channel_open_session()
         .await
         .map_err(|err| format!("failed to open SSH session channel: {err}"))?;
@@ -1718,9 +1704,9 @@ fn is_transport_error(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        InteractiveInput, LiveSinks, LoopbackForward, NativeCommand, NativeSession, RunMode,
-        ShutdownSignal, WaitOutcome, configure_pty, pump_session_channel, quote_remote_argv,
-        shell_single_quote, validate_native_extra_args,
+        ClientHandler, Handle, InteractiveInput, LiveSinks, LoopbackForward, NativeCommand,
+        NativeSession, RunMode, ShutdownSignal, WaitOutcome, configure_pty, pump_session_channel,
+        quote_remote_argv, shell_single_quote, validate_native_extra_args,
     };
     use crate::clip::build_clip_tty_remote_wrapper;
     use crate::config::SshConfig;
@@ -1797,6 +1783,8 @@ mod tests {
         WaitForInputThenExit { code: u32 },
         ExitBeforeTrailingDataHalfClose { code: u32 },
         HoldOpenForSignal,
+        BarrierChannelOpens { expected: usize },
+        StallChannelOpens,
     }
 
     #[cfg(unix)]
@@ -1807,6 +1795,8 @@ mod tests {
         exec_commands: Mutex<Vec<String>>,
         received_stdin: Mutex<Vec<u8>>,
         received_signals: Mutex<Vec<String>>,
+        pending_channel_opens: Mutex<Vec<server::ChannelOpenHandle>>,
+        channel_open_notify: tokio::sync::Notify,
     }
 
     #[cfg(unix)]
@@ -1852,7 +1842,41 @@ mod tests {
             reply: server::ChannelOpenHandle,
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
-            reply.accept().await;
+            match self.behavior {
+                MockServerBehavior::BarrierChannelOpens { expected } => {
+                    let ready = {
+                        let mut pending = self
+                            .state
+                            .pending_channel_opens
+                            .lock()
+                            .expect("pending opens lock");
+                        pending.push(reply);
+                        if pending.len() >= expected {
+                            std::mem::take(&mut *pending)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    self.state.channel_open_notify.notify_waiters();
+                    for handle in ready {
+                        handle.accept().await;
+                    }
+                }
+                MockServerBehavior::StallChannelOpens => {
+                    self.state
+                        .pending_channel_opens
+                        .lock()
+                        .expect("pending opens lock")
+                        .push(reply);
+                    self.state.channel_open_notify.notify_waiters();
+                }
+                MockServerBehavior::ImmediateExit { .. }
+                | MockServerBehavior::WaitForInputThenExit { .. }
+                | MockServerBehavior::ExitBeforeTrailingDataHalfClose { .. }
+                | MockServerBehavior::HoldOpenForSignal => {
+                    reply.accept().await;
+                }
+            }
             Ok(())
         }
 
@@ -1898,7 +1922,9 @@ mod tests {
                         // handling exits without hanging when server awaits client EOF/CLOSE.
                     }
                     MockServerBehavior::WaitForInputThenExit { .. }
-                    | MockServerBehavior::HoldOpenForSignal => {}
+                    | MockServerBehavior::HoldOpenForSignal
+                    | MockServerBehavior::BarrierChannelOpens { .. }
+                    | MockServerBehavior::StallChannelOpens => {}
                 }
                 Ok(())
             })();
@@ -2088,8 +2114,6 @@ mod tests {
                             .expect("connect loopback ssh");
                         let channel = session
                             .handle
-                            .lock()
-                            .await
                             .channel_open_session()
                             .await
                             .expect("open session channel");
@@ -2180,8 +2204,6 @@ mod tests {
                         .expect("connect loopback ssh");
                     let channel = session
                         .handle
-                        .lock()
-                        .await
                         .channel_open_session()
                         .await
                         .expect("open session channel");
@@ -2252,8 +2274,6 @@ mod tests {
                         .expect("connect loopback ssh");
                     let channel = session
                         .handle
-                        .lock()
-                        .await
                         .channel_open_session()
                         .await
                         .expect("open session channel");
@@ -2317,8 +2337,6 @@ mod tests {
                         .expect("connect loopback ssh");
                     let channel = session
                         .handle
-                        .lock()
-                        .await
                         .channel_open_session()
                         .await
                         .expect("open session channel");
@@ -2396,8 +2414,6 @@ mod tests {
                         .expect("connect loopback ssh");
                     let mut channel = session
                         .handle
-                        .lock()
-                        .await
                         .channel_open_session()
                         .await
                         .expect("open session channel");
@@ -2463,5 +2479,92 @@ mod tests {
             WaitOutcome::Exited(status) => assert_eq!(status.code(), Some(9)),
             WaitOutcome::Interrupted(code) => panic!("unexpected interrupt {code}"),
         }
+    }
+
+    #[test]
+    fn native_session_and_handle_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Arc<Handle<ClientHandler>>>();
+        assert_send_sync::<NativeSession>();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_channel_opens_do_not_serialize_behind_shared_lock() {
+        run_with_bounded_timeout(
+            Duration::from_secs(5),
+            "concurrent channel_open_session calls",
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime");
+                runtime.block_on(async {
+                    let fixture =
+                        start_loopback_ssh_fixture(MockServerBehavior::BarrierChannelOpens {
+                            expected: 2,
+                        })
+                        .await;
+                    let mut session = NativeSession::connect(&fixture.ssh, &fixture.target)
+                        .await
+                        .expect("connect loopback ssh");
+                    let h1 = Arc::clone(&session.handle);
+                    let h2 = Arc::clone(&session.handle);
+                    let (ch1, ch2) =
+                        tokio::join!(h1.channel_open_session(), h2.channel_open_session());
+                    let ch1 = ch1.expect("first concurrent channel open");
+                    let ch2 = ch2.expect("second concurrent channel open");
+                    assert_ne!(ch1.id(), ch2.id());
+                    let _ = ch1.close().await;
+                    let _ = ch2.close().await;
+                    session.disconnect().await;
+                    fixture.shutdown_handle.shutdown("test complete".into());
+                });
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disconnect_does_not_block_on_stalled_channel_open() {
+        run_with_bounded_timeout(
+            Duration::from_secs(5),
+            "disconnect during stalled channel open",
+            || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime");
+                runtime.block_on(async {
+                    let fixture =
+                        start_loopback_ssh_fixture(MockServerBehavior::StallChannelOpens).await;
+                    let mut session = NativeSession::connect(&fixture.ssh, &fixture.target)
+                        .await
+                        .expect("connect loopback ssh");
+                    let notified = fixture.state.channel_open_notify.notified();
+                    let open_handle = Arc::clone(&session.handle);
+                    let stalled_open =
+                        tokio::spawn(async move { open_handle.channel_open_session().await });
+                    notified.await;
+
+                    session.disconnect().await;
+                    let open_result = tokio::time::timeout(Duration::from_secs(2), stalled_open)
+                        .await
+                        .expect("stalled open should exit after disconnect")
+                        .expect("stalled open task join");
+                    assert!(
+                        open_result.is_err(),
+                        "stalled channel open must fail after session disconnect"
+                    );
+                    fixture
+                        .state
+                        .pending_channel_opens
+                        .lock()
+                        .expect("pending opens lock")
+                        .clear();
+                    fixture.shutdown_handle.shutdown("test complete".into());
+                });
+            },
+        );
     }
 }
