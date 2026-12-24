@@ -7,8 +7,8 @@
 
 use crate::config::SshConfig;
 use crate::ssh::{
-    NativeCommand, NativeOutput, NativeSession, NativeStatus, ResolvedTarget, RunMode,
-    ShutdownSignal,
+    NativeCommand, NativeOutput, NativeSession, NativeStatus, ResolvedTarget, ResolvedWithConfig,
+    RunMode, ShutdownSignal,
 };
 use russh::{ChannelMsg, Disconnect};
 use std::env;
@@ -66,9 +66,9 @@ pub(crate) enum MuxAttempt {
     /// Command completed through the warm multiplexed session.
     Completed(NativeOutput),
     /// Multiplexer is disabled or not eligible for this command (use direct transport).
-    Skip,
+    Skip(Option<Box<ResolvedWithConfig>>),
     /// Warm session failed due to a dead/roamed transport; caller may fall back once directly.
-    Fallback,
+    Fallback(Box<ResolvedWithConfig>),
     /// Hard fail-closed error (host key mismatch, auth failure, invalid config, etc.).
     Fatal(String),
 }
@@ -139,23 +139,27 @@ fn default_mux_dir(configured: Option<&Path>) -> PathBuf {
 
 /// Ensures the mux socket directory exists, is not a symlink, and has strict `0700` permissions.
 fn verify_or_create_private_dir(dir: &Path) -> Result<(), String> {
-    if dir.exists() {
-        let meta = fs::symlink_metadata(dir)
-            .map_err(|err| format!("failed to stat mux dir {}: {err}", dir.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "refusing mux dir {} (must be a real directory, not a symlink)",
-                dir.display()
-            ));
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "refusing mux dir {} (must be a real directory, not a symlink)",
+                    dir.display()
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "refusing group/world-accessible mux dir {} (mode {mode:03o}; expected 0700)",
+                    dir.display()
+                ));
+            }
+            return Ok(());
         }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(format!(
-                "refusing group/world-accessible mux dir {} (mode {mode:03o}; expected 0700)",
-                dir.display()
-            ));
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("failed to stat mux dir {}: {err}", dir.display()));
         }
-        return Ok(());
     }
     let mut builder = DirBuilder::new();
     builder.recursive(true).mode(0o700);
@@ -365,17 +369,17 @@ pub(crate) async fn try_run_via_mux(
     signal: &ShutdownSignal,
 ) -> MuxAttempt {
     if !is_eligible(command) {
-        return MuxAttempt::Skip;
+        return MuxAttempt::Skip(None);
     }
-    let resolved = match ResolvedTarget::resolve(&command.ssh, &command.target) {
+    let resolved = match ResolvedTarget::resolve_with_config(&command.ssh, &command.target) {
         Ok(r) => r,
         Err(err) => return MuxAttempt::Fatal(err),
     };
-    if resolved.proxy_jump.is_some() {
-        return MuxAttempt::Skip;
+    if resolved.target.proxy_jump.is_some() {
+        return MuxAttempt::Skip(Some(Box::new(resolved)));
     }
-    let Ok(socket_path) = socket_path_for(&command.ssh, &resolved) else {
-        return MuxAttempt::Fallback;
+    let Ok(socket_path) = socket_path_for(&command.ssh, &resolved.target) else {
+        return MuxAttempt::Fallback(Box::new(resolved));
     };
 
     // Up to 2 attempts: if attempt #1 hits a dead/roamed warm daemon, evict & retry once via a
@@ -384,7 +388,7 @@ pub(crate) async fn try_run_via_mux(
         let mut stream = match connect_or_spawn(&command.ssh, &command.target, &socket_path).await {
             Ok(s) => s,
             Err(DaemonSpawnError::Fatal(msg)) => return MuxAttempt::Fatal(msg),
-            Err(DaemonSpawnError::Transient) => return MuxAttempt::Fallback,
+            Err(DaemonSpawnError::Transient) => return MuxAttempt::Fallback(Box::new(resolved)),
         };
         match execute_over_stream(&mut stream, command, mode, signal).await {
             StreamExecOutcome::Completed(output) => return MuxAttempt::Completed(output),
@@ -393,12 +397,12 @@ pub(crate) async fn try_run_via_mux(
                 if attempt == 0 {
                     continue;
                 }
-                return MuxAttempt::Fallback;
+                return MuxAttempt::Fallback(Box::new(resolved));
             }
             StreamExecOutcome::Fatal(err) => return MuxAttempt::Fatal(err),
         }
     }
-    MuxAttempt::Fallback
+    MuxAttempt::Fallback(Box::new(resolved))
 }
 
 enum StreamExecOutcome {

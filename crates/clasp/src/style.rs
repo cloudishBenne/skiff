@@ -6,6 +6,7 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 /// Semantic palette loaded from `~/.config/cloudishbenne/cli-style.toml` with
 /// built-in cloudishBenne Material You Dark defaults.
@@ -64,90 +65,106 @@ impl Palette {
         Self::parse_toml_str(&content, env_theme.as_deref())
     }
 
-    /// Parses a `cli-style.toml` document without requiring an external TOML parser crate.
+    /// Parses a `cli-style.toml` document in a single pass without requiring an external TOML
+    /// parser crate.
     #[must_use]
     pub fn parse_toml_str(content: &str, theme_override: Option<&str>) -> Self {
-        let mut palette = Self::default();
-        let mut file_theme: Option<String> = None;
+        #[derive(Default)]
+        struct ThemeOverrides {
+            primary: Option<RgbColor>,
+            secondary: Option<RgbColor>,
+            success: Option<RgbColor>,
+            next: Option<RgbColor>,
+            warn: Option<RgbColor>,
+            err: Option<RgbColor>,
+            muted: Option<RgbColor>,
+        }
 
-        // First pass: capture `[meta] theme` and `[symbols]`.
-        let mut section = String::new();
+        let mut palette = Self::default();
+        let mut file_theme: Option<&str> = None;
+        let mut section = "";
+        let mut themes: Vec<(&str, ThemeOverrides)> = Vec::new();
+        let mut active_theme_idx: Option<usize> = None;
+
         for raw_line in content.lines() {
             let line = strip_toml_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
             if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                hdr.trim().clone_into(&mut section);
+                section = hdr.trim();
+                active_theme_idx = section.strip_prefix("themes.").map(|name| {
+                    if let Some(idx) = themes.iter().position(|(existing, _)| *existing == name) {
+                        idx
+                    } else {
+                        themes.push((name, ThemeOverrides::default()));
+                        themes.len() - 1
+                    }
+                });
                 continue;
             }
-            let Some((key, val)) = parse_kv_string(line) else {
+            let Some((key, val)) = parse_kv_str(line) else {
                 continue;
             };
-            match section.as_str() {
-                "meta" if key == "theme" && !val.trim().is_empty() => {
-                    file_theme = Some(val.trim().to_owned());
+            if let Some(idx) = active_theme_idx {
+                if let Some(color) = parse_hex(val) {
+                    let overrides = &mut themes[idx].1;
+                    match key {
+                        "primary" => overrides.primary = Some(color),
+                        "secondary" => overrides.secondary = Some(color),
+                        "success" => overrides.success = Some(color),
+                        "next" => overrides.next = Some(color),
+                        "tertiary" => overrides.warn = Some(color),
+                        "destructive" => overrides.err = Some(color),
+                        "muted_foreground" => overrides.muted = Some(color),
+                        _ => {}
+                    }
                 }
-                "symbols" if is_safe_symbol(&val) => match key {
-                    "ok" => palette.sym_ok = val,
-                    "next" => palette.sym_next = val,
-                    "warn" => palette.sym_warn = val,
-                    "err" => palette.sym_err = val,
-                    "info" => palette.sym_info = val,
-                    "focus_bar" => palette.sym_focus_bar = val,
+                continue;
+            }
+            match section {
+                "meta" if key == "theme" && !val.trim().is_empty() => {
+                    file_theme = Some(val.trim());
+                }
+                "symbols" if is_safe_symbol(val) => match key {
+                    "ok" => val.clone_into(&mut palette.sym_ok),
+                    "next" => val.clone_into(&mut palette.sym_next),
+                    "warn" => val.clone_into(&mut palette.sym_warn),
+                    "err" => val.clone_into(&mut palette.sym_err),
+                    "info" => val.clone_into(&mut palette.sym_info),
+                    "focus_bar" => val.clone_into(&mut palette.sym_focus_bar),
                     _ => {}
                 },
                 _ => {}
             }
         }
 
-        let target_theme = theme_override
-            .map(str::to_owned)
-            .or(file_theme)
-            .unwrap_or_else(|| "dark".to_owned());
-        let target_section = format!("themes.{target_theme}");
-        let has_target_section = content.lines().any(|raw| {
-            strip_toml_comment(raw)
-                .trim()
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .is_some_and(|hdr| hdr.trim() == target_section)
-        });
-        let active_section = if has_target_section {
-            target_section
-        } else {
-            "themes.dark".to_owned()
-        };
-
-        // Second pass: capture colors from the resolved theme table.
-        section.clear();
-        for raw_line in content.lines() {
-            let line = strip_toml_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
+        let target_theme = theme_override.or(file_theme).unwrap_or("dark");
+        let chosen = themes
+            .iter()
+            .find(|(name, _)| *name == target_theme)
+            .or_else(|| themes.iter().find(|(name, _)| *name == "dark"));
+        if let Some((_, overrides)) = chosen {
+            if let Some(c) = overrides.primary {
+                palette.primary = c;
             }
-            if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                hdr.trim().clone_into(&mut section);
-                continue;
+            if let Some(c) = overrides.secondary {
+                palette.secondary = c;
             }
-            if section != active_section {
-                continue;
+            if let Some(c) = overrides.success {
+                palette.success = c;
             }
-            let Some((key, val)) = parse_kv_string(line) else {
-                continue;
-            };
-            let Some(color) = parse_hex(&val) else {
-                continue;
-            };
-            match key {
-                "primary" => palette.primary = color,
-                "secondary" => palette.secondary = color,
-                "success" => palette.success = color,
-                "next" => palette.next = color,
-                "tertiary" => palette.warn = color,
-                "destructive" => palette.err = color,
-                "muted_foreground" => palette.muted = color,
-                _ => {}
+            if let Some(c) = overrides.next {
+                palette.next = c;
+            }
+            if let Some(c) = overrides.warn {
+                palette.warn = c;
+            }
+            if let Some(c) = overrides.err {
+                palette.err = c;
+            }
+            if let Some(c) = overrides.muted {
+                palette.muted = c;
             }
         }
 
@@ -225,50 +242,135 @@ pub fn render_clap_error(err: &clap::Error, enable_color: bool) -> String {
     }
 }
 
+/// Per-invocation terminal/color context that queries TTY and environment color suppression
+/// once and loads `~/.config/cloudishbenne/cli-style.toml` lazily only when color is enabled
+/// and styled output or a styled `clap` error is actually rendered.
+#[derive(Clone, Debug)]
+pub struct StyleContext {
+    stdout_tty: bool,
+    stderr_tty: bool,
+    env_suppressed: bool,
+    palette: Arc<OnceLock<Palette>>,
+    loader: fn() -> Palette,
+}
+
+impl StyleContext {
+    /// Probes `stdout`/`stderr` TTY status and color suppression environment variables once.
+    #[must_use]
+    pub fn detect() -> Self {
+        let (no_color_env, term_dumb) = env_color_suppression();
+        Self::with_caps_and_loader(
+            io::stdout().is_terminal(),
+            io::stderr().is_terminal(),
+            no_color_env || term_dumb,
+            Palette::load_default,
+        )
+    }
+
+    /// Constructs a `StyleContext` with explicit terminal/environment capabilities and palette loader.
+    #[must_use]
+    pub fn with_caps_and_loader(
+        stdout_tty: bool,
+        stderr_tty: bool,
+        env_suppressed: bool,
+        loader: fn() -> Palette,
+    ) -> Self {
+        Self {
+            stdout_tty,
+            stderr_tty,
+            env_suppressed,
+            palette: Arc::new(OnceLock::new()),
+            loader,
+        }
+    }
+
+    fn palette(&self) -> &Palette {
+        self.palette.get_or_init(self.loader)
+    }
+
+    /// Parses a `clap::Parser` from `argv`, deferring `cli-style.toml` loading until a styled
+    /// help/version/error message is actually rendered to a color-capable TTY.
+    ///
+    /// # Errors
+    /// Returns the intended process exit code (`0` for `--help`/`--version`, `2` for usage errors)
+    /// after writing the formatted output to the appropriate stream (`stdout` or `stderr`).
+    pub fn parse_cli<T: clap::Parser>(&self, argv: &[String]) -> Result<T, i32> {
+        let no_color = argv_has_no_color(argv) || self.env_suppressed;
+        let plain_cmd = T::command()
+            .styles(Styles::plain())
+            .color(clap::ColorChoice::Never);
+
+        let err = match plain_cmd.try_get_matches_from(argv) {
+            Ok(matches) => match T::from_arg_matches(&matches) {
+                Ok(parsed) => return Ok(parsed),
+                Err(err) => err,
+            },
+            Err(err) => err,
+        };
+
+        let target_tty = if err.use_stderr() {
+            self.stderr_tty
+        } else {
+            self.stdout_tty
+        };
+        let allow = color_enabled(target_tty, no_color, false);
+        if allow {
+            let styled_cmd = style_clap_command(T::command(), self.palette(), true);
+            let styled_err = match styled_cmd.try_get_matches_from(argv) {
+                Ok(matches) => match T::from_arg_matches(&matches) {
+                    Ok(parsed) => return Ok(parsed),
+                    Err(styled_err) => styled_err,
+                },
+                Err(styled_err) => styled_err,
+            };
+            emit_clap_error(&styled_err, true);
+            Err(styled_err.exit_code())
+        } else {
+            emit_clap_error(&err, false);
+            Err(err.exit_code())
+        }
+    }
+
+    /// Constructs a `stderr` renderer sharing this context's TTY/env probes and lazy palette.
+    #[must_use]
+    pub fn renderer_stderr(&self, no_color_flag: bool) -> Renderer {
+        self.renderer_for(self.stderr_tty, no_color_flag)
+    }
+
+    /// Constructs a `stdout` renderer sharing this context's TTY/env probes and lazy palette.
+    #[must_use]
+    pub fn renderer_stdout(&self, no_color_flag: bool) -> Renderer {
+        self.renderer_for(self.stdout_tty, no_color_flag)
+    }
+
+    fn renderer_for(&self, is_tty: bool, no_color_flag: bool) -> Renderer {
+        let ansi_ok = color_enabled(is_tty, no_color_flag || self.env_suppressed, false);
+        if ansi_ok {
+            Renderer {
+                palette: PaletteSource::Lazy {
+                    cell: Arc::clone(&self.palette),
+                    loader: self.loader,
+                },
+                ansi_ok: true,
+            }
+        } else {
+            Renderer {
+                palette: PaletteSource::Eager(Palette::default()),
+                ansi_ok: false,
+            }
+        }
+    }
+}
+
 /// Parses a `clap::Parser` from `argv` with `cli-style.toml` colors and strict 0-ANSI fallback
 /// on `NO_COLOR`, `--no-color`, `TERM=dumb`, or non-TTY output streams.
 ///
 /// # Errors
 /// Returns the intended process exit code (`0` for `--help`/`--version`, `2` for usage errors)
 /// after writing the formatted output to the appropriate stream (`stdout` or `stderr`).
+#[allow(clippy::needless_pass_by_value)]
 pub fn parse_cli_styled<T: clap::Parser>(argv: Vec<String>) -> Result<T, i32> {
-    let palette = Palette::load_default();
-    let no_color_flag = argv_has_no_color(&argv);
-    let (no_color_env, term_dumb) = env_color_suppression();
-    let stdout_tty = io::stdout().is_terminal();
-    let stderr_tty = io::stderr().is_terminal();
-
-    // Only build styled clap output if at least one output stream can receive color.
-    let any_tty = stdout_tty || stderr_tty;
-    let no_color = no_color_flag || no_color_env;
-    let initial_color = color_enabled(any_tty, no_color, term_dumb);
-    let cmd = style_clap_command(T::command(), &palette, initial_color);
-
-    match cmd.try_get_matches_from(argv) {
-        Ok(matches) => match T::from_arg_matches(&matches) {
-            Ok(parsed) => Ok(parsed),
-            Err(err) => {
-                let target_tty = if err.use_stderr() {
-                    stderr_tty
-                } else {
-                    stdout_tty
-                };
-                let allow = color_enabled(target_tty, no_color, term_dumb);
-                emit_clap_error(&err, allow);
-                Err(err.exit_code())
-            }
-        },
-        Err(err) => {
-            let target_tty = if err.use_stderr() {
-                stderr_tty
-            } else {
-                stdout_tty
-            };
-            let allow = color_enabled(target_tty, no_color, term_dumb);
-            emit_clap_error(&err, allow);
-            Err(err.exit_code())
-        }
-    }
+    StyleContext::detect().parse_cli(&argv)
 }
 
 fn emit_clap_error(err: &clap::Error, enable_color: bool) {
@@ -289,10 +391,19 @@ fn emit_clap_error(err: &clap::Error, enable_color: bool) {
     }
 }
 
+#[derive(Clone, Debug)]
+enum PaletteSource {
+    Eager(Palette),
+    Lazy {
+        cell: Arc<OnceLock<Palette>>,
+        loader: fn() -> Palette,
+    },
+}
+
 /// Per-stream TTY/color-aware renderer obeying `cli-style.toml` and strict 0-ANSI suppression.
 #[derive(Clone, Debug)]
 pub struct Renderer {
-    palette: Palette,
+    palette: PaletteSource,
     ansi_ok: bool,
 }
 
@@ -301,27 +412,13 @@ impl Renderer {
     /// `TERM=dumb`, and actual TTY capability.
     #[must_use]
     pub fn for_stderr(no_color_flag: bool) -> Self {
-        let is_tty = io::stderr().is_terminal();
-        let (no_color_env, term_dumb) = env_color_suppression();
-        Self::with_caps(
-            Palette::load_default(),
-            is_tty,
-            no_color_flag || no_color_env,
-            term_dumb,
-        )
+        StyleContext::detect().renderer_stderr(no_color_flag)
     }
 
     /// Creates a renderer targeting `stdout`.
     #[must_use]
     pub fn for_stdout(no_color_flag: bool) -> Self {
-        let is_tty = io::stdout().is_terminal();
-        let (no_color_env, term_dumb) = env_color_suppression();
-        Self::with_caps(
-            Palette::load_default(),
-            is_tty,
-            no_color_flag || no_color_env,
-            term_dumb,
-        )
+        StyleContext::detect().renderer_stdout(no_color_flag)
     }
 
     /// Constructs a renderer with explicit capabilities (pure & deterministic for tests).
@@ -335,8 +432,15 @@ impl Renderer {
         term_dumb: bool,
     ) -> Self {
         Self {
-            palette,
+            palette: PaletteSource::Eager(palette),
             ansi_ok: is_tty && !no_color && !term_dumb,
+        }
+    }
+
+    fn palette(&self) -> &Palette {
+        match &self.palette {
+            PaletteSource::Eager(palette) => palette,
+            PaletteSource::Lazy { cell, loader } => cell.get_or_init(*loader),
         }
     }
 
@@ -366,15 +470,16 @@ impl Renderer {
 
     #[must_use]
     pub fn header(&self, title: &str, subtitle: &str) -> String {
+        let palette = self.palette();
         let bar = self.paint(
-            &self.palette.sym_focus_bar,
-            self.style_fg(self.palette.secondary, false),
+            &palette.sym_focus_bar,
+            self.style_fg(palette.secondary, false),
         );
-        let title_styled = self.paint(title, self.style_fg(self.palette.primary, true));
+        let title_styled = self.paint(title, self.style_fg(palette.primary, true));
         if subtitle.is_empty() {
             format!("{bar} {title_styled}")
         } else {
-            let sub_styled = self.paint(subtitle, self.style_fg(self.palette.muted, false));
+            let sub_styled = self.paint(subtitle, self.style_fg(palette.muted, false));
             format!("{bar} {title_styled} {sub_styled}")
         }
     }
@@ -391,52 +496,43 @@ impl Renderer {
 
     #[must_use]
     pub fn ok_line(&self, message: &str) -> String {
-        let sym = self.paint(
-            &self.palette.sym_ok,
-            self.style_fg(self.palette.success, false),
-        );
+        let palette = self.palette();
+        let sym = self.paint(&palette.sym_ok, self.style_fg(palette.success, false));
         format!("  {sym} {message}")
     }
 
     #[must_use]
     pub fn next_line(&self, message: &str) -> String {
-        let sym = self.paint(
-            &self.palette.sym_next,
-            self.style_fg(self.palette.next, false),
-        );
+        let palette = self.palette();
+        let sym = self.paint(&palette.sym_next, self.style_fg(palette.next, false));
         format!("  {sym} {message}")
     }
 
     #[must_use]
     pub fn warn_line(&self, message: &str) -> String {
-        let sym = self.paint(
-            &self.palette.sym_warn,
-            self.style_fg(self.palette.warn, false),
-        );
+        let palette = self.palette();
+        let sym = self.paint(&palette.sym_warn, self.style_fg(palette.warn, false));
         format!("  {sym} {message}")
     }
 
     #[must_use]
     pub fn err_line(&self, message: &str) -> String {
-        let sym = self.paint(
-            &self.palette.sym_err,
-            self.style_fg(self.palette.err, false),
-        );
+        let palette = self.palette();
+        let sym = self.paint(&palette.sym_err, self.style_fg(palette.err, false));
         format!("  {sym} {message}")
     }
 
     #[must_use]
     pub fn info_line(&self, message: &str) -> String {
-        let sym = self.paint(
-            &self.palette.sym_info,
-            self.style_fg(self.palette.muted, false),
-        );
+        let palette = self.palette();
+        let sym = self.paint(&palette.sym_info, self.style_fg(palette.muted, false));
         format!("  {sym} {message}")
     }
 
     #[must_use]
     pub fn dim(&self, text: &str) -> String {
-        self.paint(text, self.style_fg(self.palette.muted, false))
+        let palette = self.palette();
+        self.paint(text, self.style_fg(palette.muted, false))
     }
 
     /// Writes a single line to `stderr` through `anstream` respecting this renderer's ANSI policy.
@@ -502,12 +598,12 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_kv_string(line: &str) -> Option<(&str, String)> {
+fn parse_kv_str(line: &str) -> Option<(&str, &str)> {
     let (key, raw_val) = line.split_once('=')?;
     let key = key.trim();
     let raw_val = raw_val.trim();
     let inner = raw_val.strip_prefix('"')?.strip_suffix('"')?;
-    Some((key, inner.to_owned()))
+    Some((key, inner))
 }
 
 fn is_safe_symbol(s: &str) -> bool {
@@ -681,5 +777,100 @@ destructive = "#ffdedb"
         let r = Renderer::with_caps(pal, true, true, false);
         assert!(!r.ok_line("safe").contains('\x1b'));
         assert!(!r.header("skiff", "ws").contains('\x1b'));
+    }
+
+    #[test]
+    fn style_context_loads_palette_lazily_and_never_when_color_disabled() {
+        use super::StyleContext;
+        use clap::Parser;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Parser)]
+        #[command(name = "demo")]
+        struct DemoCli {
+            #[arg(long)]
+            no_color: bool,
+            #[arg(long)]
+            flag: bool,
+        }
+
+        static DISABLED_LOADS: AtomicUsize = AtomicUsize::new(0);
+        fn count_disabled_load() -> Palette {
+            DISABLED_LOADS.fetch_add(1, Ordering::SeqCst);
+            Palette::default()
+        }
+
+        static LAZY_LOADS: AtomicUsize = AtomicUsize::new(0);
+        fn count_lazy_load() -> Palette {
+            LAZY_LOADS.fetch_add(1, Ordering::SeqCst);
+            Palette::default()
+        }
+
+        // Disabled via env suppression, non-TTY, or --no-color: zero palette loads even on output.
+        for (stdout_tty, stderr_tty, env_suppressed, no_color_flag) in [
+            (false, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            let ctx = StyleContext::with_caps_and_loader(
+                stdout_tty,
+                stderr_tty,
+                env_suppressed,
+                count_disabled_load,
+            );
+            let argv = vec!["demo".to_owned(), "--flag".to_owned()];
+            let parsed: DemoCli = ctx.parse_cli(&argv).expect("parse ok");
+            assert!(parsed.flag);
+            let err_r = ctx.renderer_stderr(no_color_flag);
+            let out_r = ctx.renderer_stdout(no_color_flag);
+            assert!(!err_r.ansi_enabled());
+            assert!(!out_r.ansi_enabled());
+            assert!(!err_r.ok_line("ok").contains('\x1b'));
+            assert!(!out_r.header("demo", "sub").contains('\x1b'));
+        }
+        assert_eq!(DISABLED_LOADS.load(Ordering::SeqCst), 0);
+
+        // Enabled TTY: parsing + constructing renderers loads 0 times until styled output renders.
+        let ctx = StyleContext::with_caps_and_loader(true, true, false, count_lazy_load);
+        let argv = vec!["demo".to_owned(), "--flag".to_owned()];
+        let parsed: DemoCli = ctx.parse_cli(&argv).expect("parse ok");
+        assert!(parsed.flag);
+        let err_r = ctx.renderer_stderr(false);
+        let out_r = ctx.renderer_stdout(false);
+        assert!(err_r.ansi_enabled());
+        assert!(out_r.ansi_enabled());
+        assert_eq!(LAZY_LOADS.load(Ordering::SeqCst), 0);
+
+        // Rendering across both stderr and stdout renderers loads palette exactly once.
+        assert!(err_r.ok_line("ready").contains("38;2;74;222;128"));
+        assert!(out_r.header("demo", "ws").contains("38;2;115;154;255"));
+        assert_eq!(LAZY_LOADS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn single_pass_parse_toml_handles_section_order_and_fallbacks() {
+        let sample = r##"
+[themes.dark]
+primary = "#112233"
+
+[themes.custom]
+primary = "#abcdef"
+tertiary = "#fedcba"
+
+[meta]
+theme = "custom"
+"##;
+        let pal = Palette::parse_toml_str(sample, None);
+        assert_eq!(pal.primary, RgbColor(0xab, 0xcd, 0xef));
+        assert_eq!(pal.warn, RgbColor(0xfe, 0xdc, 0xba));
+
+        // Unknown theme falls back to themes.dark.
+        let fallback = Palette::parse_toml_str(sample, Some("nonexistent"));
+        assert_eq!(fallback.primary, RgbColor(0x11, 0x22, 0x33));
+
+        // Present but empty theme table does NOT fall back to themes.dark.
+        let empty_theme = "[themes.dark]\nprimary = \"#112233\"\n[themes.empty]\n";
+        let chosen = Palette::parse_toml_str(empty_theme, Some("empty"));
+        assert_eq!(chosen.primary, Palette::default().primary);
     }
 }

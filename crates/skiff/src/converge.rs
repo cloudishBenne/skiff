@@ -75,12 +75,34 @@ where
     let mut steps = Vec::new();
     let mut home_activated_by_skiff = false;
 
-    // 1. Home / private path prerequisite (absolute deadline covers activator + probe wait)
+    let candidates = profile
+        .target
+        .candidate_hosts(profile.ssh.host.as_deref().or(profile.ssh.alias.as_deref()));
+    let ssh_port = profile.ssh.port;
+    let probe_port = profile.target.probe_port.unwrap_or(ssh_port);
+    let mut initial_probe = None;
+
+    // 1. Home / private path prerequisite (absolute deadline covers activator + probe wait).
+    // Overlap the initial home check with the initial target probe while keeping WoL gated on
+    // home readiness.
     if profile.home.probe_kind != HomeProbeKind::None {
         let home_deadline = Instant::now() + Duration::from_secs(profile.timeouts.home_seconds);
         let first_slice =
             probe_timeout.min(home_deadline.saturating_duration_since(Instant::now()));
-        let mut ready = !first_slice.is_zero() && prober.probe_home(&profile.home, first_slice);
+        let (mut ready, overlapped_hosts) = if first_slice.is_zero() {
+            (false, None)
+        } else {
+            thread::scope(|scope| {
+                let target_handle = scope
+                    .spawn(|| prober.probe_hosts(&candidates, probe_port, ssh_port, first_slice));
+                let home_ok = prober.probe_home(&profile.home, first_slice);
+                let host_res = target_handle.join().unwrap_or(None);
+                (home_ok, Some(host_res))
+            })
+        };
+        if ready {
+            initial_probe = overlapped_hosts;
+        }
         if !ready && profile.home.activator == HomeActivatorKind::Command {
             if let Some(cmd) = &profile.home.activator_command
                 && let Some((program, args)) = cmd.split_first()
@@ -151,13 +173,12 @@ where
     }
 
     // 2. Concurrent host + SSH readiness probe
-    let candidates = profile
-        .target
-        .candidate_hosts(profile.ssh.host.as_deref().or(profile.ssh.alias.as_deref()));
-    let ssh_port = profile.ssh.port;
-    let probe_port = profile.target.probe_port.unwrap_or(ssh_port);
+    let initial = match initial_probe {
+        Some(res) => res,
+        None => prober.probe_hosts(&candidates, probe_port, ssh_port, probe_timeout),
+    };
 
-    if let Some(initial) = prober.probe_hosts(&candidates, probe_port, ssh_port, probe_timeout) {
+    if let Some(initial) = initial {
         if initial.ssh_ready {
             let detail = format!("SSH already ready on {}:{}", initial.host, ssh_port);
             on_event(&detail);
@@ -190,7 +211,6 @@ where
         let ssh_host = wait_for_ssh(
             prober,
             &candidates,
-            probe_port,
             ssh_port,
             probe_timeout,
             ssh_budget,
@@ -316,7 +336,6 @@ where
     let ssh_host = wait_for_ssh(
         prober,
         &candidates,
-        probe_port,
         ssh_port,
         probe_timeout,
         ssh_budget,
@@ -346,7 +365,6 @@ where
 fn wait_for_ssh<P, F>(
     prober: &P,
     candidates: &[String],
-    probe_port: u16,
     ssh_port: u16,
     probe_timeout: Duration,
     budget: Duration,
@@ -367,7 +385,7 @@ where
             ));
         }
         let slice = probe_timeout.min(rem);
-        if let Some(found) = prober.probe_hosts(candidates, probe_port, ssh_port, slice)
+        if let Some(found) = prober.probe_hosts(candidates, ssh_port, ssh_port, slice)
             && found.ssh_ready
             && Instant::now() <= deadline
         {
@@ -522,5 +540,155 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("home path probe failed"));
         assert_eq!(wol.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn overlaps_initial_home_and_target_probes_and_returns_immediately_on_success() {
+        use std::sync::Barrier;
+
+        struct BarrierProber {
+            barrier: Barrier,
+            home_ok: bool,
+            host_calls: AtomicUsize,
+        }
+
+        impl NetworkProber for BarrierProber {
+            fn probe_home(&self, _home: &HomeConfig, _timeout: Duration) -> bool {
+                self.barrier.wait();
+                self.home_ok
+            }
+
+            fn probe_hosts(
+                &self,
+                _hosts: &[String],
+                _probe_port: u16,
+                _ssh_port: u16,
+                _timeout: Duration,
+            ) -> Option<HostProbeResult> {
+                self.host_calls.fetch_add(1, Ordering::SeqCst);
+                self.barrier.wait();
+                Some(HostProbeResult {
+                    host: "workstation.home.arpa".to_owned(),
+                    host_reachable: true,
+                    ssh_ready: true,
+                })
+            }
+        }
+
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, mut profile) = cfg.resolve_profile(None).unwrap();
+        profile.home.probe_kind = HomeProbeKind::Tcp;
+
+        // If home and target probes were sequential, this 2-party barrier would deadlock.
+        let prober = BarrierProber {
+            barrier: Barrier::new(2),
+            home_ok: true,
+            host_calls: AtomicUsize::new(0),
+        };
+        let wol = CountingWol(AtomicUsize::new(0));
+        let outcome = converge(
+            "workstation",
+            &profile,
+            &prober,
+            &wol,
+            ConvergeOptions::default(),
+            |_| {},
+        )
+        .expect("overlapped converge ok");
+        assert!(!outcome.woke_host);
+        assert_eq!(wol.0.load(Ordering::SeqCst), 0);
+        assert_eq!(outcome.resolved_host, "workstation.home.arpa");
+        assert_eq!(
+            prober.host_calls.load(Ordering::SeqCst),
+            1,
+            "overlapped initial target probe result must be reused without re-probing"
+        );
+        let phases: Vec<&str> = outcome.steps.iter().map(|s| s.phase.as_str()).collect();
+        assert_eq!(phases, vec!["home", "ssh"]);
+
+        // When probe_home fails while overlapped with probe_hosts, WoL is never triggered.
+        let failing_prober = BarrierProber {
+            barrier: Barrier::new(2),
+            home_ok: false,
+            host_calls: AtomicUsize::new(0),
+        };
+        let wol_fail = CountingWol(AtomicUsize::new(0));
+        let err = converge(
+            "workstation",
+            &profile,
+            &failing_prober,
+            &wol_fail,
+            ConvergeOptions::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("home path probe failed"));
+        assert_eq!(wol_fail.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wait_for_ssh_passes_ssh_port_as_probe_port() {
+        struct RecordingProber {
+            recorded_ports: Mutex<Vec<(u16, u16)>>,
+            responses: Mutex<VecDeque<Option<HostProbeResult>>>,
+        }
+
+        impl NetworkProber for RecordingProber {
+            fn probe_home(&self, _home: &HomeConfig, _timeout: Duration) -> bool {
+                true
+            }
+
+            fn probe_hosts(
+                &self,
+                _hosts: &[String],
+                probe_port: u16,
+                ssh_port: u16,
+                _timeout: Duration,
+            ) -> Option<HostProbeResult> {
+                self.recorded_ports
+                    .lock()
+                    .unwrap()
+                    .push((probe_port, ssh_port));
+                self.responses.lock().unwrap().pop_front().flatten()
+            }
+        }
+
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, mut profile) = cfg.resolve_profile(None).unwrap();
+        profile.home.probe_kind = HomeProbeKind::None;
+        profile.ssh.port = 2222;
+        profile.target.probe_port = Some(8080);
+
+        let prober = RecordingProber {
+            recorded_ports: Mutex::new(Vec::new()),
+            responses: Mutex::new(VecDeque::from([
+                Some(HostProbeResult {
+                    host: "192.0.2.10".to_owned(),
+                    host_reachable: true,
+                    ssh_ready: false,
+                }),
+                Some(HostProbeResult {
+                    host: "192.0.2.10".to_owned(),
+                    host_reachable: true,
+                    ssh_ready: true,
+                }),
+            ])),
+        };
+        let wol = CountingWol(AtomicUsize::new(0));
+        let outcome = converge(
+            "workstation",
+            &profile,
+            &prober,
+            &wol,
+            ConvergeOptions {
+                poll_interval: Duration::from_millis(1),
+                ..ConvergeOptions::default()
+            },
+            |_| {},
+        )
+        .expect("converge ok");
+        assert_eq!(outcome.resolved_host, "192.0.2.10");
+        let ports = prober.recorded_ports.lock().unwrap().clone();
+        assert_eq!(ports, vec![(8080, 2222), (2222, 2222)]);
     }
 }

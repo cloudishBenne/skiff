@@ -16,7 +16,7 @@ use skiff::ssh::{
     build_list_sessions_ssh_command, run_command_with_signal, sleep_interruptible,
     validate_native_extra_args,
 };
-use skiff::style::{Renderer, parse_cli_styled};
+use skiff::style::{Renderer, StyleContext};
 use skiff::wakelock::WakeLockGuard;
 use skiff::wol::UdpWolSender;
 use std::env;
@@ -1146,6 +1146,10 @@ fn resolve_clip_remote_target(
     }
 }
 
+fn cmd_clip_needs_clipboard(args: &ClipArgs) -> bool {
+    !args.no_clipboard || (args.script.is_none() && args.file.is_none())
+}
+
 fn cmd_clip(
     config: Option<&Path>,
     args: &ClipArgs,
@@ -1163,11 +1167,15 @@ fn cmd_clip(
         ClipTarget::Local
     };
 
-    let backend_kind = BackendKind::from(args.clipboard_backend);
-    let clipboard_backend = match detect_backend(backend_kind) {
-        Ok(backend) => Some(backend),
-        Err(_) if args.clipboard_backend == ClipboardBackendArg::Auto => None,
-        Err(err) => return Err(format!("requested clipboard backend is unavailable: {err}")),
+    let clipboard_backend = if cmd_clip_needs_clipboard(args) {
+        let backend_kind = BackendKind::from(args.clipboard_backend);
+        match detect_backend(backend_kind) {
+            Ok(backend) => Some(backend),
+            Err(_) if args.clipboard_backend == ClipboardBackendArg::Auto => None,
+            Err(err) => return Err(format!("requested clipboard backend is unavailable: {err}")),
+        }
+    } else {
+        None
     };
     let (source, _from_clipboard) = acquire_source(
         args.script.as_deref(),
@@ -1700,15 +1708,16 @@ fn main() -> ExitCode {
         return code;
     }
     let raw_argv = rewrite_multicall_args(env::args().collect());
-    let cli = match parse_cli_styled::<Cli>(raw_argv) {
+    let style_ctx = StyleContext::detect();
+    let cli = match style_ctx.parse_cli::<Cli>(&raw_argv) {
         Ok(cli) => cli,
         Err(code) => {
             let byte = u8::try_from(code.clamp(0, 255)).unwrap_or(2);
             return ExitCode::from(byte);
         }
     };
-    let renderer = Renderer::for_stderr(cli.no_color);
-    let stdout_renderer = Renderer::for_stdout(cli.no_color);
+    let renderer = style_ctx.renderer_stderr(cli.no_color);
+    let stdout_renderer = style_ctx.renderer_stdout(cli.no_color);
 
     let result = match cli
         .command
@@ -2025,5 +2034,34 @@ mod tests {
             resolve_clasp_open_policy(true, false, None, false, 0, "--clasp").unwrap(),
             (false, 0)
         );
+    }
+
+    #[test]
+    fn cmd_clip_skips_clipboard_detection_with_no_clipboard_and_explicit_source() {
+        use super::cmd_clip_needs_clipboard;
+
+        let cli = Cli::parse_from(["skiff", "clip", "--no-clipboard", "echo ok"]);
+        let Some(Commands::Clip(args)) = cli.command else {
+            panic!("expected Clip");
+        };
+        assert!(!cmd_clip_needs_clipboard(&args));
+
+        let cli = Cli::parse_from(["skiff", "clip", "--no-clipboard", "--file", "run.sh"]);
+        let Some(Commands::Clip(args)) = cli.command else {
+            panic!("expected Clip");
+        };
+        assert!(!cmd_clip_needs_clipboard(&args));
+
+        let cli = Cli::parse_from(["skiff", "clip", "--no-clipboard"]);
+        let Some(Commands::Clip(args)) = cli.command else {
+            panic!("expected Clip");
+        };
+        assert!(cmd_clip_needs_clipboard(&args));
+
+        let cli = Cli::parse_from(["skiff", "clip", "echo ok"]);
+        let Some(Commands::Clip(args)) = cli.command else {
+            panic!("expected Clip");
+        };
+        assert!(cmd_clip_needs_clipboard(&args));
     }
 }

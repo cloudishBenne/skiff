@@ -1,0 +1,16 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 108
+pr = 108
+subject = "perf(core): lazy startup context, shared SSH resolution, and async probing"
+changelog = "changes/108.changed.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "internal"
+
+[[target]]
+name = "skiff"
+observed = "internal"

@@ -26,14 +26,14 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 /// # Errors
 /// Returns an error if the top-level file cannot be read or `Include` nesting is too deep.
 pub fn load_normalized(path: &Path, ssh_dir: &Path, home: &Path) -> Result<String, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let mut state = State {
         ssh_dir,
         home,
-        out: String::new(),
+        out: String::with_capacity(text.len()),
         in_block: false,
     };
-    let text = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     state.process(&text, 0)?;
     Ok(state.out)
 }
@@ -51,35 +51,31 @@ impl State<'_> {
             let Some((key, value)) = split_directive(raw) else {
                 continue;
             };
-            match key.to_ascii_lowercase().as_str() {
-                "include" => {
-                    if depth >= MAX_INCLUDE_DEPTH {
-                        return Err("ssh config Include nesting is too deep".to_owned());
-                    }
-                    for pattern in value.split_ascii_whitespace() {
-                        for file in self.expand_include(strip_quotes(pattern)) {
-                            // Missing or unreadable includes are skipped, like OpenSSH globs.
-                            if let Ok(included) = fs::read_to_string(&file) {
-                                self.process(&included, depth + 1)?;
-                            }
+            if key.eq_ignore_ascii_case("include") {
+                if depth >= MAX_INCLUDE_DEPTH {
+                    return Err("ssh config Include nesting is too deep".to_owned());
+                }
+                for pattern in value.split_ascii_whitespace() {
+                    for file in self.expand_include(strip_quotes(pattern)) {
+                        // Missing or unreadable includes are skipped, like OpenSSH globs.
+                        if let Ok(included) = fs::read_to_string(&file) {
+                            self.out.reserve(included.len());
+                            self.process(&included, depth + 1)?;
                         }
                     }
                 }
-                "host" => {
-                    self.push_line("Host", value);
+            } else if key.eq_ignore_ascii_case("host") {
+                self.push_line("Host", value);
+                self.in_block = true;
+            } else if key.eq_ignore_ascii_case("match") {
+                self.push_line("Host", "!*");
+                self.in_block = true;
+            } else {
+                if !self.in_block {
+                    self.push_line("Host", "*");
                     self.in_block = true;
                 }
-                "match" => {
-                    self.push_line("Host", "!*");
-                    self.in_block = true;
-                }
-                _ => {
-                    if !self.in_block {
-                        self.push_line("Host", "*");
-                        self.in_block = true;
-                    }
-                    self.push_line(key, value);
-                }
+                self.push_line(key, value);
             }
         }
         Ok(())
@@ -112,13 +108,14 @@ impl State<'_> {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
         };
+        let glob = CompiledGlob::new(name);
         let mut matches: Vec<PathBuf> = entries
             .filter_map(Result::ok)
             .filter(|entry| {
                 entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|candidate| wildcard_match(name, candidate))
+                    .is_some_and(|candidate| glob.matches(candidate))
             })
             .map(|entry| entry.path())
             .filter(|candidate| candidate.is_file())
@@ -219,35 +216,51 @@ fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
     tokens
 }
 
-/// fnmatch-style glob match (`*`, `?`, `[a-z]`, `[!x]`) for `Include` file names.
-fn wildcard_match(pattern: &str, candidate: &str) -> bool {
-    let tokens = tokenize_glob(pattern);
-    let candidate: Vec<char> = candidate.chars().collect();
-    let (mut t, mut c) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while c < candidate.len() {
-        match tokens.get(t) {
-            Some(GlobToken::Star) => {
-                star = Some((t, c));
-                t += 1;
-            }
-            Some(token) if token.matches(candidate[c]) => {
-                t += 1;
-                c += 1;
-            }
-            _ => match star {
-                Some((star_t, star_c)) => {
-                    t = star_t + 1;
-                    c = star_c + 1;
-                    star = Some((star_t, star_c + 1));
-                }
-                None => return false,
-            },
+struct CompiledGlob {
+    tokens: Vec<GlobToken>,
+}
+
+impl CompiledGlob {
+    fn new(pattern: &str) -> Self {
+        Self {
+            tokens: tokenize_glob(pattern),
         }
     }
-    tokens[t..]
-        .iter()
-        .all(|token| matches!(token, GlobToken::Star))
+
+    fn matches(&self, candidate: &str) -> bool {
+        let candidate: Vec<char> = candidate.chars().collect();
+        let (mut t, mut c) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while c < candidate.len() {
+            match self.tokens.get(t) {
+                Some(GlobToken::Star) => {
+                    star = Some((t, c));
+                    t += 1;
+                }
+                Some(token) if token.matches(candidate[c]) => {
+                    t += 1;
+                    c += 1;
+                }
+                _ => match star {
+                    Some((star_t, star_c)) => {
+                        t = star_t + 1;
+                        c = star_c + 1;
+                        star = Some((star_t, star_c + 1));
+                    }
+                    None => return false,
+                },
+            }
+        }
+        self.tokens[t..]
+            .iter()
+            .all(|token| matches!(token, GlobToken::Star))
+    }
+}
+
+/// fnmatch-style glob match (`*`, `?`, `[a-z]`, `[!x]`) for `Include` file names.
+#[cfg(test)]
+fn wildcard_match(pattern: &str, candidate: &str) -> bool {
+    CompiledGlob::new(pattern).matches(candidate)
 }
 
 #[cfg(test)]
@@ -351,5 +364,30 @@ mod tests {
         fs::write(&main, "Include config\n").unwrap();
         let err = load_normalized(&main, tmp.path(), tmp.path()).unwrap_err();
         assert!(err.contains("too deep"));
+    }
+
+    #[test]
+    fn normalizes_mixed_case_keywords_includes_top_level_and_match_identically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let ssh_dir = home.join(".ssh");
+        let conf_d = ssh_dir.join("conf.d");
+        fs::create_dir_all(&conf_d).unwrap();
+        fs::write(conf_d.join("02-b.conf"), "hOsT b\n  Port=2202\n").unwrap();
+        fs::write(conf_d.join("01-a.conf"), "HOST a\n  Port = 2201\n").unwrap();
+        fs::write(conf_d.join("skip.bak"), "Host skip\n").unwrap();
+
+        let main = ssh_dir.join("config");
+        fs::write(
+            &main,
+            "User=top\niNcLuDe conf.d/[0-9][0-9]-?.conf\nmAtCh host a\n  Port 9999\n",
+        )
+        .unwrap();
+
+        let text = load_normalized(&main, &ssh_dir, home).unwrap();
+        assert_eq!(
+            text,
+            "Host *\nUser top\nHost a\nPort 2201\nHost b\nPort 2202\nHost !*\nPort 9999\n"
+        );
     }
 }

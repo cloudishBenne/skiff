@@ -558,8 +558,10 @@ impl SkiffConfig {
             }
         }
 
-        let mut raw = String::new();
-        file.take(256 * 1024)
+        let max_config_bytes: u64 = 256 * 1024;
+        let initial_cap = usize::try_from(meta.len().min(max_config_bytes)).unwrap_or(0);
+        let mut raw = String::with_capacity(initial_cap);
+        file.take(max_config_bytes)
             .read_to_string(&mut raw)
             .map_err(|err| {
                 ConfigLoadError::Invalid(format!("failed to read config {}: {err}", path.display()))
@@ -618,10 +620,10 @@ impl SkiffConfig {
             (chosen, profile)
         };
 
-        profile.validate(&name)?;
+        let target_candidates = profile.validate_with_candidates(&name)?;
         let mut profile = profile;
         if profile.ssh.alias.is_some() {
-            profile.ssh.routes = profile.target.candidate_hosts(None);
+            profile.ssh.routes = target_candidates;
         }
         Ok((name, profile))
     }
@@ -633,6 +635,10 @@ impl ProfileConfig {
     /// # Errors
     /// Returns a human-readable validation failure.
     pub fn validate(&self, name: &str) -> Result<(), String> {
+        self.validate_with_candidates(name).map(|_| ())
+    }
+
+    fn validate_with_candidates(&self, name: &str) -> Result<Vec<String>, String> {
         if self.home.probe_kind != HomeProbeKind::None {
             let host = self.home.probe_host.as_deref().ok_or_else(|| {
                 format!("profile {name}: home.probe_host required when home.probe_kind is active")
@@ -654,17 +660,13 @@ impl ProfileConfig {
         if let Some(user) = &self.ssh.user {
             validate_host_token("ssh.user", user)?;
         }
-        for host in self.target.candidate_hosts(self.ssh.host.as_deref()) {
-            validate_host_token("target.hosts", &host)?;
+        let target_candidates = self.target.candidate_hosts(None);
+        for host in &target_candidates {
+            validate_host_token("target.hosts", host)?;
         }
         if self
             .ssh
-            .destination(
-                self.target
-                    .candidate_hosts(None)
-                    .first()
-                    .map(String::as_str),
-            )
+            .destination(target_candidates.first().map(String::as_str))
             .is_none()
         {
             return Err(format!(
@@ -700,7 +702,7 @@ impl ProfileConfig {
                 "profile {name}: timeouts.probe_ms and timeouts.ssh_seconds must be > 0"
             ));
         }
-        Ok(())
+        Ok(target_candidates)
     }
 }
 
