@@ -971,8 +971,9 @@ mod tests {
     use super::{
         MAX_FRAME_BYTES, MUX_IO_BUF_BYTES, MUX_MAGIC, MUX_RETAINED_BUF_CAP, MuxFrameReader,
         StreamExecOutcome, TAG_EXEC, TAG_EXIT, TAG_PING, TAG_PONG, TAG_STDERR, TAG_STDIN,
-        TAG_STDIN_EOF, TAG_STDOUT, evict_stale_socket, execute_over_stream_with_sink,
-        target_fingerprint, verify_or_create_private_dir, write_frame, write_frame_buffered,
+        TAG_STDIN_EOF, TAG_STDOUT, evict_stale_socket, execute_over_stream_with_sink, is_eligible,
+        socket_path_for, target_fingerprint, verify_or_create_private_dir, write_frame,
+        write_frame_buffered,
     };
     use crate::config::SshConfig;
     use crate::ssh::{NativeCommand, ResolvedTarget, RunMode, ShutdownSignal};
@@ -1274,5 +1275,42 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn mux_honors_ssh_config_control_master_persist_and_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mux_dir = tmp.path().join("custom-mux");
+        let ssh = SshConfig {
+            control_master: true,
+            control_persist_secs: 120,
+            control_dir: Some(mux_dir.clone()),
+            ..SshConfig::default()
+        };
+        let command = NativeCommand {
+            ssh: ssh.clone(),
+            target: "workstation".to_owned(),
+            remote_command: "true".to_owned(),
+            allocate_pty: false,
+            input: None,
+            local_forwards: Vec::new(),
+            clasp: None,
+        };
+        assert!(is_eligible(&command));
+
+        let mut disabled = command.clone();
+        disabled.ssh.control_master = false;
+        assert!(!is_eligible(&disabled));
+
+        let mut zero_persist = command;
+        zero_persist.ssh.control_persist_secs = 0;
+        assert!(!is_eligible(&zero_persist));
+
+        let resolved = sample_target("workstation.example.test");
+        let sock_path = socket_path_for(&ssh, &resolved).expect("socket path");
+        assert_eq!(
+            sock_path,
+            mux_dir.join(format!("m-{}.sock", target_fingerprint(&resolved)))
+        );
     }
 }

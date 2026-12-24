@@ -11,12 +11,10 @@ use skiff::config::{
 use skiff::converge::{ConvergeOptions, converge};
 use skiff::probe::{NetworkProber, SystemProber};
 use skiff::ssh::{
-    ClaspCommandSpec, ClaspSession, ClaspSessionOptions, ControlSocketState, ForwardAttachment,
-    LocalForwardGuard, LoopbackForward, ShutdownSignal, WaitOutcome,
-    build_exec_ssh_command_with_options, build_interactive_ssh_command_with_options,
-    build_list_sessions_ssh_command, prepare_control_socket, prepare_control_socket_state,
-    run_command_with_signal, sleep_interruptible, validate_clasp_ssh_extra_args,
-    validate_local_forward_ssh_extra_args,
+    ClaspCommandSpec, ClaspSession, ClaspSessionOptions, LoopbackForward, ShutdownSignal,
+    WaitOutcome, build_exec_ssh_command_with_options, build_interactive_ssh_command_with_options,
+    build_list_sessions_ssh_command, run_command_with_signal, sleep_interruptible,
+    validate_native_extra_args,
 };
 use skiff::style::{Renderer, parse_cli_styled};
 use skiff::wakelock::WakeLockGuard;
@@ -828,18 +826,7 @@ fn maybe_acquire_wake_lock(enabled: bool, r: &Renderer, json: bool) -> Option<Wa
     Some(guard)
 }
 
-fn teardown_session_guards(
-    mut forward_guard: Option<LocalForwardGuard>,
-    mut clasp_session: Option<ClaspSession>,
-    r: &Renderer,
-    json: bool,
-) {
-    if let Some(ref mut fg) = forward_guard
-        && let Err(err) = fg.close()
-        && !json
-    {
-        r.emit_stderr_line(&r.warn_line(&format!("local forward teardown warning: {err}")));
-    }
+fn teardown_session_guards(mut clasp_session: Option<ClaspSession>, r: &Renderer, json: bool) {
     if let Some(ref mut cs) = clasp_session
         && let Err(err) = cs.close()
         && !json
@@ -868,11 +855,8 @@ fn cmd_connect(
     let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
     let local_forwards = parse_local_forwards(&args.local_forward)?;
     let use_clasp = args.clasp || profile.clasp.enabled;
-    if use_clasp {
-        validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
-    }
-    if !local_forwards.is_empty() {
-        validate_local_forward_ssh_extra_args(&profile.ssh.extra_args)?;
+    if use_clasp || !local_forwards.is_empty() {
+        validate_native_extra_args(&profile.ssh.extra_args)?;
     }
     let allow_get = use_clasp && (args.allow_clasp_get || profile.clasp.allow_get);
     let max_gets = if allow_get {
@@ -969,7 +953,6 @@ fn cmd_connect(
                 args.session.as_deref(),
                 clasp_preview.as_ref(),
                 &local_forwards,
-                ForwardAttachment::Direct,
             )?;
             let forward_specs: Vec<String> = local_forwards
                 .iter()
@@ -1037,44 +1020,6 @@ fn cmd_connect(
         };
 
         let clasp_spec = clasp_session.as_ref().map(ClaspSession::command_spec);
-        let dest_for_ctrl = profile
-            .ssh
-            .destination(Some(&outcome.resolved_host))
-            .ok_or_else(|| "cannot determine SSH destination".to_owned())?;
-
-        // Native russh keeps Clasp, local forwards, and the foreground channel on one connection.
-        let (forward_guard, forward_attachment) = if local_forwards.is_empty() {
-            if clasp_session.is_none() {
-                let _ = prepare_control_socket(&profile.ssh, &dest_for_ctrl)?;
-            }
-            (None, ForwardAttachment::Direct)
-        } else if let Some(ctrl) = clasp_session
-            .as_ref()
-            .and_then(ClaspSession::control_socket)
-        {
-            let guard = LocalForwardGuard::attach(
-                ctrl,
-                profile.ssh.config_file.as_deref(),
-                &dest_for_ctrl,
-                &local_forwards,
-            )?;
-            (Some(guard), ForwardAttachment::ManagedOnLiveMaster)
-        } else {
-            match prepare_control_socket_state(&profile.ssh, &dest_for_ctrl)? {
-                ControlSocketState::Live(ctrl) => {
-                    let guard = LocalForwardGuard::attach(
-                        &ctrl,
-                        profile.ssh.config_file.as_deref(),
-                        &dest_for_ctrl,
-                        &local_forwards,
-                    )?;
-                    (Some(guard), ForwardAttachment::ManagedOnLiveMaster)
-                }
-                ControlSocketState::Fresh(_) | ControlSocketState::Disabled => {
-                    (None, ForwardAttachment::Direct)
-                }
-            }
-        };
 
         let (mut cmd, dest) = build_interactive_ssh_command_with_options(
             &profile,
@@ -1082,7 +1027,6 @@ fn cmd_connect(
             args.session.as_deref(),
             clasp_spec.as_ref(),
             &local_forwards,
-            forward_attachment,
         )?;
 
         if !json {
@@ -1094,7 +1038,7 @@ fn cmd_connect(
 
         ever_connected = true;
         let run_res = run_command_with_signal(&mut cmd, &signal);
-        teardown_session_guards(forward_guard, clasp_session, r, json);
+        teardown_session_guards(clasp_session, r, json);
 
         let code = match run_res {
             Ok(WaitOutcome::Interrupted(sig_code)) => {
@@ -1315,11 +1259,8 @@ fn cmd_exec(
     let (_, name, profile) = load_profile(config, args.profile.as_deref())?;
     let local_forwards = parse_local_forwards(&args.local_forward)?;
     let use_clasp = args.clasp;
-    if use_clasp {
-        validate_clasp_ssh_extra_args(&profile.ssh.extra_args)?;
-    }
-    if !local_forwards.is_empty() {
-        validate_local_forward_ssh_extra_args(&profile.ssh.extra_args)?;
+    if use_clasp || !local_forwards.is_empty() {
+        validate_native_extra_args(&profile.ssh.extra_args)?;
     }
     let (allow_open, max_opens) = resolve_clasp_open_policy(
         use_clasp,
@@ -1360,7 +1301,6 @@ fn cmd_exec(
             &args.command,
             clasp_preview.as_ref(),
             &local_forwards,
-            ForwardAttachment::Direct,
         )?;
         let forward_specs: Vec<String> = local_forwards
             .iter()
@@ -1434,39 +1374,6 @@ fn cmd_exec(
 
     let clasp_spec = clasp_session.as_ref().map(ClaspSession::command_spec);
 
-    let (forward_guard, forward_attachment) = if local_forwards.is_empty() {
-        if clasp_session.is_none() {
-            let _ = prepare_control_socket(&profile.ssh, &dest_for_ctrl)?;
-        }
-        (None, ForwardAttachment::Direct)
-    } else if let Some(ctrl) = clasp_session
-        .as_ref()
-        .and_then(ClaspSession::control_socket)
-    {
-        let guard = LocalForwardGuard::attach(
-            ctrl,
-            profile.ssh.config_file.as_deref(),
-            &dest_for_ctrl,
-            &local_forwards,
-        )?;
-        (Some(guard), ForwardAttachment::ManagedOnLiveMaster)
-    } else {
-        match prepare_control_socket_state(&profile.ssh, &dest_for_ctrl)? {
-            ControlSocketState::Live(ctrl) => {
-                let guard = LocalForwardGuard::attach(
-                    &ctrl,
-                    profile.ssh.config_file.as_deref(),
-                    &dest_for_ctrl,
-                    &local_forwards,
-                )?;
-                (Some(guard), ForwardAttachment::ManagedOnLiveMaster)
-            }
-            ControlSocketState::Fresh(_) | ControlSocketState::Disabled => {
-                (None, ForwardAttachment::Direct)
-            }
-        }
-    };
-
     let (mut cmd, _, _) = build_exec_ssh_command_with_options(
         &profile,
         resolved_host.as_deref(),
@@ -1474,11 +1381,10 @@ fn cmd_exec(
         &args.command,
         clasp_spec.as_ref(),
         &local_forwards,
-        forward_attachment,
     )?;
 
     let run_res = run_command_with_signal(&mut cmd, &signal);
-    teardown_session_guards(forward_guard, clasp_session, r, json);
+    teardown_session_guards(clasp_session, r, json);
     teardown_wake_lock(wake_lock, r, json);
 
     match run_res? {
@@ -1660,7 +1566,6 @@ fn cmd_sessions(
         None
     };
     let (mut cmd, dest) = build_list_sessions_ssh_command(&profile, resolved_host.as_deref())?;
-    let _ = prepare_control_socket(&profile.ssh, &dest)?;
     let output = cmd
         .output()
         .map_err(|err| format!("failed to run ssh: {err}"))?;
