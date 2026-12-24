@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 107
+pr = 107
+subject = "fix(clasp): verify peer UID with SO_PEERCRED on Android abstract sockets"
+changelog = "changes/107.security.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "patch"
