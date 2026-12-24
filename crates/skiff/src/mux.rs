@@ -6,6 +6,7 @@
 //! full TCP + KEX + host-key + auth + remote PAM startup on every invocation.
 
 use crate::config::SshConfig;
+use crate::live_output::{LiveOutputSink, OutputStream};
 use crate::ssh::{
     NativeCommand, NativeOutput, NativeSession, NativeStatus, ResolvedTarget, RunMode,
     ShutdownSignal,
@@ -23,7 +24,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -37,6 +38,8 @@ const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(4);
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DAEMON_PAYLOAD: usize = 256 * 1024;
+const MUX_IO_BUF_BYTES: usize = 64 * 1024;
+const MUX_RETAINED_BUF_CAP: usize = 256 * 1024;
 
 // Frame tags (client -> daemon)
 const TAG_EXEC: u8 = 1;
@@ -205,7 +208,8 @@ fn socket_path_for(ssh: &SshConfig, resolved: &ResolvedTarget) -> Result<PathBuf
     Ok(dir.join(format!("m-{}.sock", target_fingerprint(resolved))))
 }
 
-async fn write_frame<W: AsyncWriteExt + Unpin>(
+/// Writes a 5-byte `SKM1` frame header and payload into a buffered writer without flushing.
+async fn write_frame_buffered<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     tag: u8,
     payload: &[u8],
@@ -219,29 +223,121 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(
     if !payload.is_empty() {
         writer.write_all(payload).await?;
     }
+    Ok(())
+}
+
+/// Writes a complete `SKM1` frame into a buffered writer and flushes at the message boundary.
+async fn write_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    tag: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    write_frame_buffered(writer, tag, payload).await?;
     writer.flush().await
 }
 
-async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
-    let mut header = [0_u8; 5];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err),
+/// Cancellation-safe `SKM1` frame reader that reuses a single payload buffer across frames
+/// and caps retained capacity after oversized frames.
+struct MuxFrameReader {
+    header: [u8; 5],
+    header_read: usize,
+    expected_len: Option<usize>,
+    payload: Vec<u8>,
+    payload_read: usize,
+}
+
+impl MuxFrameReader {
+    const fn new() -> Self {
+        Self {
+            header: [0_u8; 5],
+            header_read: 0,
+            expected_len: None,
+            payload: Vec::new(),
+            payload_read: 0,
+        }
     }
-    let tag = header[0];
-    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > MAX_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("mux frame exceeds {MAX_FRAME_BYTES} byte limit"),
-        ));
+
+    fn reset_frame_state(&mut self) {
+        self.header_read = 0;
+        self.expected_len = None;
+        self.payload_read = 0;
     }
-    let mut payload = vec![0_u8; len];
-    if len > 0 {
-        reader.read_exact(&mut payload).await?;
+
+    async fn read_frame<'a, R: AsyncReadExt + Unpin>(
+        &'a mut self,
+        reader: &mut R,
+    ) -> io::Result<Option<(u8, &'a [u8])>> {
+        if self.header_read == 0
+            && self.expected_len.is_none()
+            && self.payload.capacity() > MUX_RETAINED_BUF_CAP
+        {
+            self.payload.truncate(MUX_RETAINED_BUF_CAP);
+            self.payload.shrink_to(MUX_RETAINED_BUF_CAP);
+        }
+
+        while self.header_read < self.header.len() {
+            let n = reader.read(&mut self.header[self.header_read..]).await?;
+            if n == 0 {
+                if self.header_read == 0 {
+                    return Ok(None);
+                }
+                self.reset_frame_state();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated mux frame header",
+                ));
+            }
+            self.header_read += n;
+        }
+
+        let len = if let Some(len) = self.expected_len {
+            len
+        } else {
+            let len_u32 = u32::from_be_bytes([
+                self.header[1],
+                self.header[2],
+                self.header[3],
+                self.header[4],
+            ]);
+            let len = usize::try_from(len_u32).unwrap_or(usize::MAX);
+            if len > MAX_FRAME_BYTES {
+                self.reset_frame_state();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("mux frame exceeds {MAX_FRAME_BYTES} byte limit"),
+                ));
+            }
+            if self.payload.len() < len {
+                self.payload.resize(len, 0);
+            }
+            self.payload_read = 0;
+            self.expected_len = Some(len);
+            len
+        };
+
+        while self.payload_read < len {
+            let n = reader
+                .read(&mut self.payload[self.payload_read..len])
+                .await?;
+            if n == 0 {
+                self.reset_frame_state();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated mux frame payload",
+                ));
+            }
+            self.payload_read += n;
+        }
+
+        let tag = self.header[0];
+        self.reset_frame_state();
+        Ok(Some((tag, &self.payload[..len])))
     }
-    Ok(Some((tag, payload)))
+
+    #[cfg(test)]
+    fn buffer_ptr_and_cap(&self) -> (*const u8, usize) {
+        (self.payload.as_ptr(), self.payload.capacity())
+    }
 }
 
 fn spawn_mux_daemon(
@@ -413,60 +509,81 @@ async fn execute_over_stream(
     mode: RunMode,
     signal: &ShutdownSignal,
 ) -> StreamExecOutcome {
-    if stream.write_all(MUX_MAGIC).await.is_err() {
-        return StreamExecOutcome::TransportDead;
-    }
-    if write_frame(stream, TAG_EXEC, command.remote_command.as_bytes())
-        .await
-        .is_err()
-    {
-        return StreamExecOutcome::TransportDead;
-    }
+    let live_sink = if mode.is_live() {
+        match LiveOutputSink::spawn_stdio() {
+            Ok(sink) => Some(sink),
+            Err(err) => return StreamExecOutcome::Fatal(err),
+        }
+    } else {
+        None
+    };
+    execute_over_stream_with_sink(stream, command, mode, signal, live_sink).await
+}
+
+async fn write_mux_handshake<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    command: &NativeCommand,
+) -> io::Result<()> {
+    writer.write_all(MUX_MAGIC).await?;
+    write_frame_buffered(writer, TAG_EXEC, command.remote_command.as_bytes()).await?;
     if let Some(input) = command.input.as_deref() {
         for chunk in input.chunks(65_536) {
-            if write_frame(stream, TAG_STDIN, chunk).await.is_err() {
-                return StreamExecOutcome::TransportDead;
-            }
+            write_frame_buffered(writer, TAG_STDIN, chunk).await?;
         }
-        if write_frame(stream, TAG_STDIN_EOF, &[]).await.is_err() {
-            return StreamExecOutcome::TransportDead;
-        }
+        write_frame_buffered(writer, TAG_STDIN_EOF, &[]).await?;
+    }
+    writer.flush().await
+}
+
+async fn execute_over_stream_with_sink(
+    stream: &mut UnixStream,
+    command: &NativeCommand,
+    mode: RunMode,
+    signal: &ShutdownSignal,
+    mut live_sink: Option<LiveOutputSink>,
+) -> StreamExecOutcome {
+    let (read_half, write_half) = stream.split();
+    let mut reader = BufReader::with_capacity(MUX_IO_BUF_BYTES, read_half);
+    let mut writer = BufWriter::with_capacity(MUX_IO_BUF_BYTES, write_half);
+    let mut frame_reader = MuxFrameReader::new();
+
+    if write_mux_handshake(&mut writer, command).await.is_err() {
+        return StreamExecOutcome::TransportDead;
     }
 
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let mut combined_bytes = Vec::new();
-    let mut stdout = tokio::io::stdout();
-    let mut stderr = tokio::io::stderr();
     let mut tick = tokio::time::interval(Duration::from_millis(25));
 
     loop {
         tokio::select! {
-            frame = read_frame(stream) => {
+            frame = frame_reader.read_frame(&mut reader) => {
                 match frame {
                     Ok(Some((TAG_STDOUT, data))) => {
-                        if matches!(mode, RunMode::Live) {
-                            if let Err(err) = stdout.write_all(&data).await {
-                                return StreamExecOutcome::Fatal(err.to_string());
+                        if let Some(sink) = live_sink.as_mut() {
+                            if let Err(err) = sink.write(OutputStream::Stdout, data.to_vec(), signal).await {
+                                return StreamExecOutcome::Fatal(err);
                             }
-                            let _ = stdout.flush().await;
                         } else {
-                            stdout_bytes.extend_from_slice(&data);
-                            combined_bytes.extend_from_slice(&data);
+                            mode.record_stdout(data, &mut stdout_bytes, &mut combined_bytes);
                         }
                     }
                     Ok(Some((TAG_STDERR, data))) => {
-                        if matches!(mode, RunMode::Live) {
-                            if let Err(err) = stderr.write_all(&data).await {
-                                return StreamExecOutcome::Fatal(err.to_string());
+                        if let Some(sink) = live_sink.as_mut() {
+                            if let Err(err) = sink.write(OutputStream::Stderr, data.to_vec(), signal).await {
+                                return StreamExecOutcome::Fatal(err);
                             }
-                            let _ = stderr.flush().await;
                         } else {
-                            stderr_bytes.extend_from_slice(&data);
-                            combined_bytes.extend_from_slice(&data);
+                            mode.record_stderr(data, &mut stderr_bytes, &mut combined_bytes);
                         }
                     }
                     Ok(Some((TAG_EXIT, payload))) => {
+                        if let Some(sink) = live_sink.as_mut()
+                            && let Err(err) = sink.finish().await
+                        {
+                            return StreamExecOutcome::Fatal(err);
+                        }
                         let code = if payload.len() == 4 {
                             i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
                         } else {
@@ -480,10 +597,16 @@ async fn execute_over_stream(
                         });
                     }
                     Ok(Some((TAG_ERROR, payload))) => {
-                        let msg = String::from_utf8_lossy(&payload).into_owned();
+                        if let Some(sink) = live_sink.as_mut() {
+                            let _ = sink.finish().await;
+                        }
+                        let msg = String::from_utf8_lossy(payload).into_owned();
                         return StreamExecOutcome::Fatal(msg);
                     }
                     Ok(Some((TAG_TRANSPORT_DEAD, _)) | None) | Err(_) => {
+                        if let Some(sink) = live_sink.as_mut() {
+                            let _ = sink.finish().await;
+                        }
                         return StreamExecOutcome::TransportDead;
                     }
                     Ok(Some(_)) => {}
@@ -492,7 +615,12 @@ async fn execute_over_stream(
             _ = tick.tick() => {
                 if let Some(code) = signal.exit_code() {
                     let sig_byte = if code == 130 { 2_u8 } else { 15_u8 };
-                    let _ = write_frame(stream, TAG_SIGNAL, &[sig_byte]).await;
+                    let _ = write_frame(&mut writer, TAG_SIGNAL, &[sig_byte]).await;
+                    if let Some(sink) = live_sink.as_mut()
+                        && let Err(err) = sink.finish().await
+                    {
+                        return StreamExecOutcome::Fatal(err);
+                    }
                     return StreamExecOutcome::Completed(NativeOutput {
                         status: NativeStatus::from_code(code),
                         stdout: stdout_bytes,
@@ -641,8 +769,8 @@ async fn serve_mux_daemon(spec: DaemonLaunchSpec) -> Result<(), String> {
 }
 
 /// Opens a remote SSH session channel and starts `remote_cmd` with a strict roaming ceiling.
-async fn open_mux_channel(
-    stream: &mut UnixStream,
+async fn open_mux_channel<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
     handle: &Arc<AsyncMutex<russh::client::Handle<crate::ssh::ClientHandler>>>,
     remote_cmd: Vec<u8>,
 ) -> Result<russh::Channel<russh::client::Msg>, bool> {
@@ -656,12 +784,12 @@ async fn open_mux_channel(
         Ok(Ok(ch)) => ch,
         Ok(Err(err)) => {
             let msg = format!("mux SSH session dead (channel open failed: {err})");
-            let _ = write_frame(stream, TAG_TRANSPORT_DEAD, msg.as_bytes()).await;
+            let _ = write_frame(writer, TAG_TRANSPORT_DEAD, msg.as_bytes()).await;
             return Err(true);
         }
         Err(_) => {
             let _ = write_frame(
-                stream,
+                writer,
                 TAG_TRANSPORT_DEAD,
                 b"mux SSH session timed out opening channel (roaming blackhole)",
             )
@@ -676,7 +804,7 @@ async fn open_mux_channel(
         .and_then(|r| r.map_err(|e| e.to_string()))
     {
         let msg = format!("mux SSH exec failed: {err}");
-        let _ = write_frame(stream, TAG_TRANSPORT_DEAD, msg.as_bytes()).await;
+        let _ = write_frame(writer, TAG_TRANSPORT_DEAD, msg.as_bytes()).await;
         return Err(true);
     }
 
@@ -684,20 +812,26 @@ async fn open_mux_channel(
 }
 
 /// Pumps stdin/signals/stdout/stderr between a local mux client and its SSH channel.
-async fn pump_mux_channel(
-    stream: &mut UnixStream,
+async fn pump_mux_channel<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    frame_reader: &mut MuxFrameReader,
     mut channel: russh::Channel<russh::client::Msg>,
-) -> bool {
+) -> bool
+where
+    R: AsyncReadExt + Unpin,
+    W: AsyncWriteExt + Unpin,
+{
     let mut exit_code: Option<i32> = None;
     let mut client_open = true;
 
     loop {
         tokio::select! {
-            client_msg = read_frame(stream), if client_open => {
+            client_msg = frame_reader.read_frame(reader), if client_open => {
                 match client_msg {
                     Ok(Some((TAG_STDIN, data))) => {
-                        if channel.data(&data[..]).await.is_err() {
-                            let _ = write_frame(stream, TAG_TRANSPORT_DEAD, b"SSH stdin write failed").await;
+                        if channel.data(data).await.is_err() {
+                            let _ = write_frame(writer, TAG_TRANSPORT_DEAD, b"SSH stdin write failed").await;
                             return true;
                         }
                     }
@@ -721,40 +855,67 @@ async fn pump_mux_channel(
                 }
             }
             ssh_msg = channel.wait() => {
-                let Some(msg) = ssh_msg else {
+                let Some(first_msg) = ssh_msg else {
                     break;
                 };
-                match msg {
-                    ChannelMsg::Data { data } => {
-                        if write_frame(stream, TAG_STDOUT, &data).await.is_err() {
-                            let _ = channel.close().await;
-                            return false;
+                let mut channel_closed = false;
+                let mut wrote_output = false;
+                let mut current = Some(first_msg);
+                while let Some(msg) = current.take() {
+                    match msg {
+                        ChannelMsg::Data { data } => {
+                            if write_frame_buffered(writer, TAG_STDOUT, &data).await.is_err() {
+                                let _ = channel.close().await;
+                                return false;
+                            }
+                            wrote_output = true;
                         }
-                    }
-                    ChannelMsg::ExtendedData { data, .. } => {
-                        if write_frame(stream, TAG_STDERR, &data).await.is_err() {
-                            let _ = channel.close().await;
-                            return false;
+                        ChannelMsg::ExtendedData { data, .. } => {
+                            if write_frame_buffered(writer, TAG_STDERR, &data).await.is_err() {
+                                let _ = channel.close().await;
+                                return false;
+                            }
+                            wrote_output = true;
                         }
+                        ChannelMsg::ExitStatus { exit_status } => {
+                            exit_code = Some(i32::try_from(exit_status).unwrap_or(1));
+                        }
+                        ChannelMsg::ExitSignal { .. } => {
+                            exit_code = Some(128);
+                        }
+                        _ => {}
                     }
-                    ChannelMsg::ExitStatus { exit_status } => {
-                        exit_code = Some(i32::try_from(exit_status).unwrap_or(1));
+                    let next = tokio::select! {
+                        biased;
+                        ready = channel.wait() => Some(ready),
+                        () = std::future::ready(()) => None,
+                    };
+                    match next {
+                        Some(Some(msg)) => current = Some(msg),
+                        Some(None) => {
+                            channel_closed = true;
+                            break;
+                        }
+                        None => break,
                     }
-                    ChannelMsg::ExitSignal { .. } => {
-                        exit_code = Some(128);
-                    }
-                    _ => {}
+                }
+                if channel_closed {
+                    break;
+                }
+                if wrote_output && writer.flush().await.is_err() {
+                    let _ = channel.close().await;
+                    return false;
                 }
             }
         }
     }
 
     if let Some(code) = exit_code {
-        let _ = write_frame(stream, TAG_EXIT, &code.to_be_bytes()).await;
+        let _ = write_frame(writer, TAG_EXIT, &code.to_be_bytes()).await;
         false
     } else {
         let _ = write_frame(
-            stream,
+            writer,
             TAG_TRANSPORT_DEAD,
             b"SSH channel closed without exit status",
         )
@@ -769,8 +930,13 @@ async fn handle_mux_client(
     mut stream: UnixStream,
     handle: Arc<AsyncMutex<russh::client::Handle<crate::ssh::ClientHandler>>>,
 ) -> bool {
+    let (read_half, write_half) = stream.split();
+    let mut reader = BufReader::with_capacity(MUX_IO_BUF_BYTES, read_half);
+    let mut writer = BufWriter::with_capacity(MUX_IO_BUF_BYTES, write_half);
+    let mut frame_reader = MuxFrameReader::new();
+
     let mut magic = [0_u8; 4];
-    if tokio::time::timeout(REQUEST_HEADER_TIMEOUT, stream.read_exact(&mut magic))
+    if tokio::time::timeout(REQUEST_HEADER_TIMEOUT, reader.read_exact(&mut magic))
         .await
         .is_err()
         || &magic != MUX_MAGIC
@@ -778,23 +944,24 @@ async fn handle_mux_client(
         return false;
     }
 
-    let Ok(Ok(Some(first))) =
-        tokio::time::timeout(REQUEST_HEADER_TIMEOUT, read_frame(&mut stream)).await
+    let Ok(Ok(Some((tag, payload)))) =
+        tokio::time::timeout(REQUEST_HEADER_TIMEOUT, frame_reader.read_frame(&mut reader)).await
     else {
         return false;
     };
 
-    if first.0 == TAG_PING {
-        let _ = write_frame(&mut stream, TAG_PONG, &[]).await;
+    if tag == TAG_PING {
+        let _ = write_frame(&mut writer, TAG_PONG, &[]).await;
         return false;
     }
-    if first.0 != TAG_EXEC {
-        let _ = write_frame(&mut stream, TAG_ERROR, b"unexpected mux request frame").await;
+    if tag != TAG_EXEC {
+        let _ = write_frame(&mut writer, TAG_ERROR, b"unexpected mux request frame").await;
         return false;
     }
 
-    match open_mux_channel(&mut stream, &handle, first.1).await {
-        Ok(channel) => pump_mux_channel(&mut stream, channel).await,
+    let remote_cmd = payload.to_vec();
+    match open_mux_channel(&mut writer, &handle, remote_cmd).await {
+        Ok(channel) => pump_mux_channel(&mut reader, &mut writer, &mut frame_reader, channel).await,
         Err(dead) => dead,
     }
 }
@@ -802,15 +969,21 @@ async fn handle_mux_client(
 #[cfg(test)]
 mod tests {
     use super::{
-        MUX_MAGIC, TAG_PING, TAG_PONG, evict_stale_socket, is_eligible, read_frame,
+        MAX_FRAME_BYTES, MUX_IO_BUF_BYTES, MUX_MAGIC, MUX_RETAINED_BUF_CAP, MuxFrameReader,
+        StreamExecOutcome, TAG_EXEC, TAG_EXIT, TAG_PING, TAG_PONG, TAG_STDERR, TAG_STDIN,
+        TAG_STDIN_EOF, TAG_STDOUT, evict_stale_socket, execute_over_stream_with_sink, is_eligible,
         socket_path_for, target_fingerprint, verify_or_create_private_dir, write_frame,
+        write_frame_buffered,
     };
     use crate::config::SshConfig;
-    use crate::ssh::{NativeCommand, ResolvedTarget};
+    use crate::ssh::{NativeCommand, ResolvedTarget, RunMode, ShutdownSignal};
     use std::fs::{self, Permissions};
+    use std::io;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
     fn sample_target(host: &str) -> ResolvedTarget {
         ResolvedTarget {
@@ -871,24 +1044,236 @@ mod tests {
             .expect("rt");
         rt.block_on(async {
             let (mut client, mut server) = tokio::net::UnixStream::pair().expect("pair");
-            tokio::io::AsyncWriteExt::write_all(&mut client, MUX_MAGIC)
-                .await
-                .unwrap();
-            write_frame(&mut client, TAG_PING, b"hi").await.unwrap();
+            let (c_read, c_write) = client.split();
+            let (s_read, s_write) = server.split();
+            let mut c_reader = BufReader::with_capacity(MUX_IO_BUF_BYTES, c_read);
+            let mut c_writer = BufWriter::with_capacity(MUX_IO_BUF_BYTES, c_write);
+            let mut s_reader = BufReader::with_capacity(MUX_IO_BUF_BYTES, s_read);
+            let mut s_writer = BufWriter::with_capacity(MUX_IO_BUF_BYTES, s_write);
+            let mut c_frames = MuxFrameReader::new();
+            let mut s_frames = MuxFrameReader::new();
+
+            c_writer.write_all(MUX_MAGIC).await.unwrap();
+            write_frame(&mut c_writer, TAG_PING, b"hi").await.unwrap();
 
             let mut magic = [0_u8; 4];
-            tokio::io::AsyncReadExt::read_exact(&mut server, &mut magic)
-                .await
-                .unwrap();
+            s_reader.read_exact(&mut magic).await.unwrap();
             assert_eq!(&magic, MUX_MAGIC);
-            let (tag, payload) = read_frame(&mut server).await.unwrap().unwrap();
+            let (tag, payload) = s_frames.read_frame(&mut s_reader).await.unwrap().unwrap();
             assert_eq!(tag, TAG_PING);
             assert_eq!(payload, b"hi");
 
-            write_frame(&mut server, TAG_PONG, b"").await.unwrap();
-            let (tag, payload) = read_frame(&mut client).await.unwrap().unwrap();
+            write_frame(&mut s_writer, TAG_PONG, b"").await.unwrap();
+            let (tag, payload) = c_frames.read_frame(&mut c_reader).await.unwrap().unwrap();
             assert_eq!(tag, TAG_PONG);
             assert_eq!(payload, b"");
+        });
+    }
+
+    #[test]
+    fn mux_frame_reader_is_cancellation_safe_across_select() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (mut client, mut server) = tokio::net::UnixStream::pair().expect("pair");
+            let payload_bytes = b"cancellation-safe-payload-bytes";
+            let mut raw = Vec::with_capacity(5 + payload_bytes.len());
+            raw.push(TAG_STDOUT);
+            raw.extend_from_slice(&(u32::try_from(payload_bytes.len()).unwrap()).to_be_bytes());
+            raw.extend_from_slice(payload_bytes);
+
+            let writer_task = tokio::spawn(async move {
+                for byte in raw {
+                    client.write_all(&[byte]).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            });
+
+            let mut reader = BufReader::new(&mut server);
+            let mut frame_reader = MuxFrameReader::new();
+            let mut tick = tokio::time::interval(Duration::from_millis(1));
+            let mut cancellations = 0_usize;
+
+            let (tag, received) = loop {
+                tokio::select! {
+                    frame = frame_reader.read_frame(&mut reader) => {
+                        let (tag, data) = frame.unwrap().unwrap();
+                        break (tag, data.to_vec());
+                    }
+                    _ = tick.tick() => {
+                        cancellations += 1;
+                    }
+                }
+            };
+
+            writer_task.await.unwrap();
+            assert!(
+                cancellations > 0,
+                "expected select! cancellations mid-frame"
+            );
+            assert_eq!(tag, TAG_STDOUT);
+            assert_eq!(received, payload_bytes);
+        });
+    }
+
+    #[test]
+    fn mux_frame_reader_reuses_buffer_and_caps_retained_capacity() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (mut client, mut server) = tokio::net::UnixStream::pair().expect("pair");
+            let mut writer = BufWriter::with_capacity(MUX_IO_BUF_BYTES, &mut client);
+            let mut reader = BufReader::with_capacity(MUX_IO_BUF_BYTES, &mut server);
+            let mut frame_reader = MuxFrameReader::new();
+
+            let chunk_a = vec![b'a'; 16 * 1024];
+            let chunk_b = vec![b'b'; 16 * 1024];
+            write_frame_buffered(&mut writer, TAG_STDOUT, &chunk_a)
+                .await
+                .unwrap();
+            write_frame(&mut writer, TAG_STDOUT, &chunk_b)
+                .await
+                .unwrap();
+
+            let (tag1, data1) = frame_reader.read_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(tag1, TAG_STDOUT);
+            assert_eq!(data1, chunk_a.as_slice());
+            let (ptr_after_first, cap_after_first) = frame_reader.buffer_ptr_and_cap();
+
+            let (tag2, data2) = frame_reader.read_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(tag2, TAG_STDOUT);
+            assert_eq!(data2, chunk_b.as_slice());
+            let (ptr_after_second, cap_after_second) = frame_reader.buffer_ptr_and_cap();
+            assert_eq!(ptr_after_first, ptr_after_second);
+            assert_eq!(cap_after_first, cap_after_second);
+
+            // Oversized frame above MUX_RETAINED_BUF_CAP followed by a small frame must shrink.
+            let oversized = vec![b'x'; MUX_RETAINED_BUF_CAP + 64 * 1024];
+            let small = b"small";
+            let writer_task = tokio::spawn(async move {
+                let mut w = BufWriter::with_capacity(MUX_IO_BUF_BYTES, client);
+                write_frame_buffered(&mut w, TAG_STDOUT, &oversized)
+                    .await
+                    .unwrap();
+                write_frame(&mut w, TAG_STDOUT, small).await.unwrap();
+            });
+
+            let (_, data3) = frame_reader.read_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(data3.len(), MUX_RETAINED_BUF_CAP + 64 * 1024);
+            assert!(frame_reader.buffer_ptr_and_cap().1 > MUX_RETAINED_BUF_CAP);
+
+            let (_, data4) = frame_reader.read_frame(&mut reader).await.unwrap().unwrap();
+            assert_eq!(data4, small);
+            assert!(
+                frame_reader.buffer_ptr_and_cap().1 <= MUX_RETAINED_BUF_CAP,
+                "retained capacity should shrink to <= {MUX_RETAINED_BUF_CAP}"
+            );
+            writer_task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn mux_frame_reader_rejects_frames_above_max_frame_bytes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (mut client, mut server) = tokio::net::UnixStream::pair().expect("pair");
+            let too_big = u32::try_from(MAX_FRAME_BYTES + 1).expect("fits u32");
+            let mut header = [0_u8; 5];
+            header[0] = TAG_STDOUT;
+            header[1..5].copy_from_slice(&too_big.to_be_bytes());
+            client.write_all(&header).await.unwrap();
+            drop(client);
+
+            let mut reader = BufReader::new(&mut server);
+            let mut frame_reader = MuxFrameReader::new();
+            let err = frame_reader.read_frame(&mut reader).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        });
+    }
+
+    #[test]
+    fn execute_over_stream_coalesces_handshake_and_respects_capture_modes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            for mode in [RunMode::CaptureStreams, RunMode::CaptureCombined] {
+                let (mut client, mut server) = tokio::net::UnixStream::pair().expect("pair");
+                let cmd = NativeCommand {
+                    ssh: SshConfig::default(),
+                    target: "example".to_owned(),
+                    remote_command: "echo hi".to_owned(),
+                    allocate_pty: false,
+                    input: Some(b"stdin-payload".to_vec()),
+                    local_forwards: Vec::new(),
+                    clasp: None,
+                };
+
+                let server_task = tokio::spawn(async move {
+                    // Single read must receive coalesced MUX_MAGIC + TAG_EXEC + TAG_STDIN + TAG_STDIN_EOF.
+                    let mut burst = vec![0_u8; 512];
+                    let n = server.read(&mut burst).await.unwrap();
+                    burst.truncate(n);
+                    assert!(burst.starts_with(MUX_MAGIC));
+
+                    let mut slice = &burst[MUX_MAGIC.len()..];
+                    let mut fr = MuxFrameReader::new();
+                    let (tag1, p1) = fr.read_frame(&mut slice).await.unwrap().unwrap();
+                    assert_eq!((tag1, p1), (TAG_EXEC, b"echo hi".as_slice()));
+                    let (tag2, p2) = fr.read_frame(&mut slice).await.unwrap().unwrap();
+                    assert_eq!((tag2, p2), (TAG_STDIN, b"stdin-payload".as_slice()));
+                    let (tag3, p3) = fr.read_frame(&mut slice).await.unwrap().unwrap();
+                    assert_eq!((tag3, p3), (TAG_STDIN_EOF, b"".as_slice()));
+                    assert_eq!(slice, b"");
+
+                    let mut w = BufWriter::new(server);
+                    write_frame_buffered(&mut w, TAG_STDOUT, b"out1")
+                        .await
+                        .unwrap();
+                    write_frame_buffered(&mut w, TAG_STDERR, b"err1")
+                        .await
+                        .unwrap();
+                    write_frame(&mut w, TAG_EXIT, &0_i32.to_be_bytes())
+                        .await
+                        .unwrap();
+                });
+
+                let outcome = execute_over_stream_with_sink(
+                    &mut client,
+                    &cmd,
+                    mode,
+                    &ShutdownSignal::new(),
+                    None,
+                )
+                .await;
+                server_task.await.unwrap();
+
+                let StreamExecOutcome::Completed(output) = outcome else {
+                    panic!("expected Completed outcome");
+                };
+                assert_eq!(output.status.code(), Some(0));
+                match mode {
+                    RunMode::CaptureStreams => {
+                        assert_eq!(output.stdout, b"out1");
+                        assert_eq!(output.stderr, b"err1");
+                        assert_eq!(output.combined, b"");
+                    }
+                    RunMode::CaptureCombined => {
+                        assert_eq!(output.stdout, b"");
+                        assert_eq!(output.stderr, b"");
+                        assert_eq!(output.combined, b"out1err1");
+                    }
+                    _ => unreachable!(),
+                }
+            }
         });
     }
 

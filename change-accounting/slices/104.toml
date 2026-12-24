@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 104
+pr = 104
+subject = "perf(skiff): buffer mux codec, add live output sink, and select capture targets"
+changelog = "changes/104.changed.md"
+breaking_evidence = []
+
+[[target]]
+name = "skiff"
+observed = "internal"
