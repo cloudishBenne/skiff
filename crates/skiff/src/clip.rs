@@ -2,6 +2,7 @@ use crate::config::SshConfig;
 use crate::redact::redact_secrets;
 use crate::ssh::{NativeCommand, ShutdownSignal, WaitOutcome, build_clip_native_command};
 use clasp::backend::{ClipboardBackend, base64_encode};
+use std::borrow::Cow;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, Permissions};
@@ -10,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -22,6 +24,9 @@ pub const MAX_TTY_REMOTE_SCRIPT_BYTES: usize = 64 * 1024; // 64 KiB
 pub const INTERACTIVE_TTY_OUTPUT_MARKER: &str =
     "[SKIFF_CLIP_INTERACTIVE_TTY: live terminal I/O omitted to protect password/auth prompts]";
 const MAX_TILDE_FENCE: usize = 240;
+const PIPE_READ_CHUNK_BYTES: usize = 64 * 1024;
+const MIN_RULE_WIDTH: usize = 44;
+const MAX_RULE_WIDTH: usize = 160;
 
 /// Execution target for `skiff clip`.
 #[derive(Clone, Debug)]
@@ -59,27 +64,64 @@ pub struct ClipResult {
     pub transcript: String,
 }
 
+/// Single-pass byte-oriented URL defanger returning `Cow::Borrowed` when no URLs appear.
+fn sanitize_urls_cow(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copy = 0_usize;
+    let mut scan = 0_usize;
+
+    while let Some(rel) = text[scan..].find("://") {
+        let pos = scan + rel;
+        let replacement = if bytes[..pos].ends_with(b"https") {
+            Some((pos - 5, "[https]://"))
+        } else if bytes[..pos].ends_with(b"http") {
+            Some((pos - 4, "[http]://"))
+        } else {
+            None
+        };
+
+        if let Some((match_start, defanged)) = replacement {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
+            buf.push_str(&text[last_copy..match_start]);
+            buf.push_str(defanged);
+            last_copy = pos + 3;
+        }
+        scan = pos + 3;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last_copy..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
 /// Defangs `http://` and `https://` in the transcript ONLY (never mutates execution).
 #[must_use]
 pub fn sanitize_urls(text: &str) -> String {
-    text.replace("https://", "[https]://")
-        .replace("http://", "[http]://")
+    sanitize_urls_cow(text).into_owned()
 }
 
 /// Computes the longest contiguous run of `~` characters in `text`.
 #[must_use]
 pub fn max_tilde_run(text: &str) -> usize {
+    let bytes = text.as_bytes();
     let mut best = 0_usize;
-    let mut cur = 0_usize;
-    for ch in text.chars() {
-        if ch == '~' {
-            cur += 1;
-            if cur > best {
-                best = cur;
-            }
-        } else {
-            cur = 0;
+    let mut idx = 0_usize;
+    while let Some(rel) = text[idx..].find('~') {
+        let start = idx + rel;
+        let mut end = start + 1;
+        while end < bytes.len() && bytes[end] == b'~' {
+            end += 1;
         }
+        let run = end - start;
+        if run > best {
+            best = run;
+        }
+        idx = end;
     }
     best
 }
@@ -113,6 +155,55 @@ pub fn status_to_exit_code(status: ExitStatus) -> (i32, Option<i32>) {
     (1, None)
 }
 
+fn prepare_transcript_section<'a>(
+    text: &'a str,
+    defang_urls: bool,
+    redact: bool,
+    total_redactions: &mut usize,
+) -> Cow<'a, str> {
+    let step1: Cow<'a, str> = if redact {
+        let (redacted, n) = redact_secrets(text);
+        *total_redactions += n;
+        Cow::Owned(redacted)
+    } else {
+        Cow::Borrowed(text)
+    };
+    if defang_urls {
+        match step1 {
+            Cow::Borrowed(s) => sanitize_urls_cow(s),
+            Cow::Owned(s) => match sanitize_urls_cow(&s) {
+                Cow::Borrowed(_) => Cow::Owned(s),
+                Cow::Owned(defanged) => Cow::Owned(defanged),
+            },
+        }
+    } else {
+        step1
+    }
+}
+
+fn scan_max_line_width(sections: [&str; 3]) -> usize {
+    let mut max_line = MIN_RULE_WIDTH;
+    for section in sections {
+        for line in section.lines() {
+            if line.len() <= max_line {
+                continue;
+            }
+            let char_len = if line.is_ascii() {
+                line.len()
+            } else {
+                line.chars().count()
+            };
+            if char_len > max_line {
+                max_line = char_len;
+                if max_line >= MAX_RULE_WIDTH {
+                    return MAX_RULE_WIDTH;
+                }
+            }
+        }
+    }
+    max_line
+}
+
 /// Renders a collision-proof `CommonMark` tilde-fenced Bash transcript containing
 /// source (unless `no_source`), output, exit code, and duration.
 ///
@@ -134,73 +225,67 @@ pub fn format_transcript(
 ) -> Result<(String, usize), String> {
     let mut total_redactions = 0_usize;
 
-    let source_view = if no_source {
-        "SKIFF_CLIP_SOURCE_OMITTED: --no-source".to_owned()
+    let source_view: Cow<'_, str> = if no_source {
+        Cow::Borrowed("SKIFF_CLIP_SOURCE_OMITTED: --no-source")
     } else {
-        let step1 = if redact {
-            let (redacted, n) = redact_secrets(source);
-            total_redactions += n;
-            redacted
-        } else {
-            source.to_owned()
-        };
-        if defang_urls {
-            sanitize_urls(&step1)
-        } else {
-            step1
-        }
+        prepare_transcript_section(source, defang_urls, redact, &mut total_redactions)
     };
+    let output_view =
+        prepare_transcript_section(output, defang_urls, redact, &mut total_redactions);
 
-    let output_step1 = if redact {
-        let (redacted, n) = redact_secrets(output);
-        total_redactions += n;
-        redacted
-    } else {
-        output.to_owned()
-    };
-    let output_view = if defang_urls {
-        sanitize_urls(&output_step1)
-    } else {
-        output_step1
-    };
-
-    let footer = format!(
-        "\nEXIT_CODE: {exit_code}\nDURATION: {}.{:03}s\n",
+    let mut footer = String::with_capacity(48);
+    let _ = writeln!(footer, "\nEXIT_CODE: {exit_code}");
+    let _ = writeln!(
+        footer,
+        "DURATION: {}.{:03}s",
         duration_ms / 1000,
         duration_ms % 1000
     );
-    let combined_output = format!("{output_view}{footer}");
 
-    let max_tildes = max_tilde_run(&source_view).max(max_tilde_run(&combined_output));
+    let max_tildes = max_tilde_run(&source_view).max(max_tilde_run(&output_view));
     if max_tildes > MAX_TILDE_FENCE {
         return Err("SKIFF_CLIP_FENCE_TOO_LONG: clipboard unchanged".to_owned());
     }
     let fence_len = (max_tildes + 1).max(8);
     let fence: String = "~".repeat(fence_len);
 
-    let max_line = source_view
-        .lines()
-        .chain(combined_output.lines())
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(44);
-    let width = max_line.clamp(44, 160);
+    // Because `footer` begins with `\n`, a trailing `\r` on `output_view` forms a `\r\n`
+    // line terminator in the concatenated output; strip it when measuring line widths.
+    let output_for_lines = output_view.strip_suffix('\r').unwrap_or(&output_view);
+    let width = scan_max_line_width([&source_view, output_for_lines, &footer]);
     let rule = format!("# {}", "─".repeat(width.saturating_sub(2)));
 
-    let mut out = String::new();
+    let source_needs_nl = usize::from(!source_view.ends_with('\n'));
+    let footer_needs_nl = usize::from(!footer.ends_with('\n'));
+    let capacity = fence.len() * 2
+        + "bash\n".len()
+        + rule.len() * 3
+        + "\n# SKIFF_CLIP_SOURCE_BEGIN\n".len()
+        + source_view.len()
+        + source_needs_nl
+        + "# SKIFF_CLIP_SOURCE_END\n".len()
+        + "\n# SKIFF_CLIP_OUTPUT_BEGIN\n".len()
+        + output_view.len()
+        + footer.len()
+        + footer_needs_nl
+        + "# SKIFF_CLIP_OUTPUT_END\n".len()
+        + 2;
+
+    let mut out = String::with_capacity(capacity);
     out.push_str(&fence);
     out.push_str("bash\n");
     out.push_str(&rule);
     out.push_str("\n# SKIFF_CLIP_SOURCE_BEGIN\n");
     out.push_str(&source_view);
-    if !source_view.ends_with('\n') {
+    if source_needs_nl == 1 {
         out.push('\n');
     }
     out.push_str("# SKIFF_CLIP_SOURCE_END\n");
     out.push_str(&rule);
     out.push_str("\n# SKIFF_CLIP_OUTPUT_BEGIN\n");
-    out.push_str(&combined_output);
-    if !combined_output.ends_with('\n') {
+    out.push_str(&output_view);
+    out.push_str(&footer);
+    if footer_needs_nl == 1 {
         out.push('\n');
     }
     out.push_str("# SKIFF_CLIP_OUTPUT_END\n");
@@ -208,6 +293,7 @@ pub fn format_transcript(
     out.push('\n');
     out.push_str(&fence);
     out.push('\n');
+    debug_assert_eq!(out.len(), capacity);
     Ok((out, total_redactions))
 }
 
@@ -324,6 +410,15 @@ pub fn acquire_source(
     Ok((raw, from_clipboard))
 }
 
+/// Converts an owned byte buffer into a UTF-8 `String` without copying when valid UTF-8,
+/// falling back to lossy UTF-8 replacement on invalid byte sequences.
+fn bytes_to_string_lossy_in_place(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(valid) => valid,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
 /// Shared aggregate bounded buffer preserving chronological order across stdout and stderr.
 struct AggregateCapture {
     bytes: Vec<u8>,
@@ -334,13 +429,13 @@ struct AggregateCapture {
 impl AggregateCapture {
     fn new(max_bytes: usize) -> Self {
         Self {
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(max_bytes.min(PIPE_READ_CHUNK_BYTES)),
             max_bytes,
             truncated: false,
         }
     }
 
-    fn push(&mut self, chunk: &[u8]) {
+    fn push(&mut self, chunk: &[u8]) -> bool {
         if self.bytes.len() < self.max_bytes {
             let remaining = self.max_bytes - self.bytes.len();
             let take = chunk.len().min(remaining);
@@ -351,6 +446,7 @@ impl AggregateCapture {
         } else if !chunk.is_empty() {
             self.truncated = true;
         }
+        self.truncated
     }
 }
 
@@ -377,8 +473,9 @@ fn drain_pipe<R: Read, W: Write>(
     mut reader: R,
     mut sink: Option<W>,
     capture: &Mutex<AggregateCapture>,
+    truncated: &AtomicBool,
 ) -> io::Result<()> {
-    let mut buf = [0_u8; 8192];
+    let mut buf = vec![0_u8; PIPE_READ_CHUNK_BYTES];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
@@ -387,11 +484,17 @@ fn drain_pipe<R: Read, W: Write>(
         let chunk = &buf[..n];
         if let Some(out) = sink.as_mut() {
             let _ = out.write_all(chunk);
-            let _ = out.flush();
         }
-        if let Ok(mut guard) = capture.lock() {
-            guard.push(chunk);
+        if !truncated.load(Ordering::Relaxed) {
+            if let Ok(mut guard) = capture.lock() {
+                if guard.push(chunk) {
+                    truncated.store(true, Ordering::Relaxed);
+                }
+            }
         }
+    }
+    if let Some(out) = sink.as_mut() {
+        let _ = out.flush();
     }
     Ok(())
 }
@@ -487,7 +590,7 @@ fn run_remote_clip_batch(
     if truncated {
         combined.truncate(options.max_bytes);
     }
-    let mut combined = String::from_utf8_lossy(&combined).into_owned();
+    let mut combined = bytes_to_string_lossy_in_place(combined);
     if truncated {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
@@ -556,6 +659,23 @@ pub fn run_clip(
     clipboard: Option<&dyn ClipboardBackend>,
 ) -> Result<ClipResult, String> {
     run_clip_inner(source, options, clipboard, true)
+}
+
+fn take_captured_bytes(capture: Arc<Mutex<AggregateCapture>>) -> Result<(Vec<u8>, bool), String> {
+    match Arc::try_unwrap(capture) {
+        Ok(mutex) => {
+            let cap = mutex
+                .into_inner()
+                .map_err(|_| "capture buffer lock poisoned".to_owned())?;
+            Ok((cap.bytes, cap.truncated))
+        }
+        Err(shared) => {
+            let mut cap = shared
+                .lock()
+                .map_err(|_| "capture buffer lock poisoned".to_owned())?;
+            Ok((std::mem::take(&mut cap.bytes), cap.truncated))
+        }
+    }
 }
 
 fn validate_clip_request(
@@ -630,14 +750,17 @@ fn run_clip_inner(
 
     // Spawn BOTH output readers BEFORE feeding remote stdin to eliminate pipe deadlocks!
     let capture = Arc::new(Mutex::new(AggregateCapture::new(options.max_bytes)));
+    let truncated_flag = Arc::new(AtomicBool::new(false));
     let live = options.live_stream;
 
     let cap_out = Arc::clone(&capture);
+    let trunc_out = Arc::clone(&truncated_flag);
     let out_handle =
-        thread::spawn(move || drain_pipe(stdout_pipe, live.then(io::stdout), &cap_out));
+        thread::spawn(move || drain_pipe(stdout_pipe, live.then(io::stdout), &cap_out, &trunc_out));
     let cap_err = Arc::clone(&capture);
+    let trunc_err = Arc::clone(&truncated_flag);
     let err_handle =
-        thread::spawn(move || drain_pipe(stderr_pipe, live.then(io::stderr), &cap_err));
+        thread::spawn(move || drain_pipe(stderr_pipe, live.then(io::stderr), &cap_err, &trunc_err));
 
     let status = guard
         .wait()
@@ -654,13 +777,8 @@ fn run_clip_inner(
     let duration_ms = started.elapsed().as_millis();
     let (exit_code, signal) = status_to_exit_code(status);
 
-    let (raw_bytes, truncated) = {
-        let cap = capture
-            .lock()
-            .map_err(|_| "capture buffer lock poisoned".to_owned())?;
-        (cap.bytes.clone(), cap.truncated)
-    };
-    let mut combined = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let (raw_bytes, truncated) = take_captured_bytes(capture)?;
+    let mut combined = bytes_to_string_lossy_in_place(raw_bytes);
     if truncated {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
@@ -697,13 +815,20 @@ fn run_clip_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES, INTERACTIVE_TTY_OUTPUT_MARKER,
-        MAX_TTY_REMOTE_SCRIPT_BYTES, build_clip_remote_command, build_clip_tty_remote_wrapper,
-        format_transcript, run_clip_inner, run_clip_tty, sanitize_urls, validate_source,
+        AggregateCapture, ClipOptions, ClipTarget, DEFAULT_CLIP_MAX_BYTES,
+        INTERACTIVE_TTY_OUTPUT_MARKER, MAX_TILDE_FENCE, MAX_TTY_REMOTE_SCRIPT_BYTES,
+        build_clip_remote_command, build_clip_tty_remote_wrapper, bytes_to_string_lossy_in_place,
+        drain_pipe, format_transcript, max_tilde_run, run_clip_inner, run_clip_tty, sanitize_urls,
+        sanitize_urls_cow, validate_source,
     };
     use crate::config::SshConfig;
+    use crate::redact::redact_secrets;
     use clasp::backend::MemoryClipboard;
+    use std::borrow::Cow;
+    use std::io::Cursor;
     use std::process::Command;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn rejects_empty_and_fenced_sources() {
@@ -897,5 +1022,245 @@ mod tests {
         let res = run_clip_inner("kill -TERM $$", &opts, None, false).expect("signal run");
         assert_eq!(res.exit_code, 143);
         assert_eq!(res.signal, Some(15));
+    }
+
+    fn reference_format_transcript(
+        source: &str,
+        output: &str,
+        exit_code: i32,
+        duration_ms: u128,
+        no_source: bool,
+        defang_urls: bool,
+        redact: bool,
+    ) -> Result<(String, usize), String> {
+        let mut total_redactions = 0_usize;
+        let defang = |s: &str| {
+            s.replace("https://", "[https]://")
+                .replace("http://", "[http]://")
+        };
+        let source_view = if no_source {
+            "SKIFF_CLIP_SOURCE_OMITTED: --no-source".to_owned()
+        } else {
+            let step1 = if redact {
+                let (redacted, n) = redact_secrets(source);
+                total_redactions += n;
+                redacted
+            } else {
+                source.to_owned()
+            };
+            if defang_urls { defang(&step1) } else { step1 }
+        };
+        let output_step1 = if redact {
+            let (redacted, n) = redact_secrets(output);
+            total_redactions += n;
+            redacted
+        } else {
+            output.to_owned()
+        };
+        let output_view = if defang_urls {
+            defang(&output_step1)
+        } else {
+            output_step1
+        };
+        let footer = format!(
+            "\nEXIT_CODE: {exit_code}\nDURATION: {}.{:03}s\n",
+            duration_ms / 1000,
+            duration_ms % 1000
+        );
+        let combined_output = format!("{output_view}{footer}");
+        let ref_tilde = |s: &str| {
+            let mut best = 0_usize;
+            let mut cur = 0_usize;
+            for ch in s.chars() {
+                if ch == '~' {
+                    cur += 1;
+                    best = best.max(cur);
+                } else {
+                    cur = 0;
+                }
+            }
+            best
+        };
+        let max_tildes = ref_tilde(&source_view).max(ref_tilde(&combined_output));
+        if max_tildes > MAX_TILDE_FENCE {
+            return Err("SKIFF_CLIP_FENCE_TOO_LONG: clipboard unchanged".to_owned());
+        }
+        let fence = "~".repeat((max_tildes + 1).max(8));
+        let max_line = source_view
+            .lines()
+            .chain(combined_output.lines())
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(44);
+        let width = max_line.clamp(44, 160);
+        let rule = format!("# {}", "─".repeat(width.saturating_sub(2)));
+
+        let mut out = String::new();
+        out.push_str(&fence);
+        out.push_str("bash\n");
+        out.push_str(&rule);
+        out.push_str("\n# SKIFF_CLIP_SOURCE_BEGIN\n");
+        out.push_str(&source_view);
+        if !source_view.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("# SKIFF_CLIP_SOURCE_END\n");
+        out.push_str(&rule);
+        out.push_str("\n# SKIFF_CLIP_OUTPUT_BEGIN\n");
+        out.push_str(&combined_output);
+        if !combined_output.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("# SKIFF_CLIP_OUTPUT_END\n");
+        out.push_str(&rule);
+        out.push('\n');
+        out.push_str(&fence);
+        out.push('\n');
+        Ok((out, total_redactions))
+    }
+
+    #[test]
+    fn format_transcript_matches_reference_byte_for_byte() {
+        let utf8_over_160_bytes_under_160_chars = "🦀".repeat(55); // 220 bytes, 55 chars
+        let utf8_over_160_chars = "é".repeat(175); // 350 bytes, 175 chars
+        let ascii_long = "x".repeat(200);
+        let trailing_cr = format!("{}\r", "a".repeat(80));
+        let cases: &[(&str, &str, i32, u128)] = &[
+            ("", "", 0, 0),
+            ("echo hi\n", "hello world\n", 0, 1234),
+            ("echo hi", "no trailing newline", 1, 5),
+            ("echo cr", &trailing_cr, 0, 99),
+            ("echo utf8", &utf8_over_160_bytes_under_160_chars, 0, 42),
+            ("echo utf8_long", &utf8_over_160_chars, 0, 42),
+            ("echo ascii_long", &ascii_long, 2, 1000),
+            (
+                "curl https://a.test http://b.test ftp://c.test http: https:",
+                "http://https://nested https://http://nested hhttp://x 🦀https://u.test🦀",
+                0,
+                777,
+            ),
+            (
+                "printf '~~~~~~~~~~'\n",
+                "output ~~~~~~~~~~~~~~~~ end",
+                0,
+                10,
+            ),
+        ];
+
+        for &(src, out, code, dur) in cases {
+            for no_source in [false, true] {
+                for defang in [false, true] {
+                    for redact in [false, true] {
+                        let actual =
+                            format_transcript(src, out, code, dur, no_source, defang, redact);
+                        let expected = reference_format_transcript(
+                            src, out, code, dur, no_source, defang, redact,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for no_source={no_source} defang={defang} redact={redact} src={src:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_urls_cow_borrows_when_no_urls_and_defangs_edge_cases() {
+        assert!(matches!(
+            sanitize_urls_cow("plain log line with ftp://host and http: only"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            sanitize_urls_cow("visit https://example.com"),
+            Cow::Owned(_)
+        ));
+        assert_eq!(
+            sanitize_urls("http://https://a https://http://b hhttp://c"),
+            "[http]://[https]://a [https]://[http]://b h[http]://c"
+        );
+    }
+
+    #[test]
+    fn max_tilde_run_and_fence_boundaries_match_spec() {
+        assert_eq!(max_tilde_run(""), 0);
+        assert_eq!(max_tilde_run("no tildes 🦀"), 0);
+        assert_eq!(max_tilde_run("a~b~~~c~~"), 3);
+
+        for n in [0_usize, 1, 7, 8, 12, MAX_TILDE_FENCE] {
+            let tildes = "~".repeat(n);
+            assert_eq!(max_tilde_run(&tildes), n);
+            let (md, _) = format_transcript("echo ok", &tildes, 0, 1, false, false, false)
+                .expect("fence within limit");
+            let expected_fence = format!("{}bash\n", "~".repeat((n + 1).max(8)));
+            assert!(md.starts_with(&expected_fence), "failed for n={n}");
+        }
+
+        let too_many = "~".repeat(MAX_TILDE_FENCE + 1);
+        assert_eq!(max_tilde_run(&too_many), MAX_TILDE_FENCE + 1);
+        let err = format_transcript("echo ok", &too_many, 0, 1, false, false, false).unwrap_err();
+        assert_eq!(err, "SKIFF_CLIP_FENCE_TOO_LONG: clipboard unchanged");
+    }
+
+    #[test]
+    fn bytes_to_string_lossy_in_place_reuses_valid_utf8_and_matches_lossy_splits() {
+        let valid = b"hello world \xf0\x9f\xa6\x80".to_vec();
+        let ptr = valid.as_ptr();
+        let converted = bytes_to_string_lossy_in_place(valid);
+        assert_eq!(converted.as_ptr(), ptr, "valid UTF-8 must not copy");
+        assert_eq!(converted, "hello world 🦀");
+
+        let sample = "héllo🦀world".as_bytes();
+        for split in 0..=sample.len() {
+            let slice = &sample[..split];
+            assert_eq!(
+                bytes_to_string_lossy_in_place(slice.to_vec()),
+                String::from_utf8_lossy(slice).into_owned()
+            );
+        }
+    }
+
+    #[test]
+    fn drain_pipe_sets_atomic_truncation_flag_and_drains_remaining_bytes() {
+        let payload = vec![b'x'; 200_000];
+        let capture = Mutex::new(AggregateCapture::new(1024));
+        let truncated = AtomicBool::new(false);
+        let mut sink = Vec::new();
+
+        drain_pipe(Cursor::new(&payload), Some(&mut sink), &capture, &truncated)
+            .expect("drain pipe");
+
+        assert!(truncated.load(Ordering::Relaxed));
+        assert_eq!(
+            sink.len(),
+            payload.len(),
+            "live sink must receive full stream"
+        );
+        let guard = capture.lock().unwrap();
+        assert!(guard.truncated);
+        assert_eq!(guard.bytes.len(), 1024);
+    }
+
+    #[test]
+    fn local_truncation_mid_utf8_character_matches_lossy_behavior() {
+        let opts = ClipOptions {
+            target: ClipTarget::Local,
+            tty: false,
+            no_source: true,
+            sanitize_urls: false,
+            redact_secrets: false,
+            copy_to_clipboard: false,
+            live_stream: false,
+            print_transcript: false,
+            max_bytes: 3, // splits 4-byte UTF-8 sequence after 1 ASCII byte + 2 bytes of 🦀
+        };
+        let res = run_clip_inner("printf 'a🦀b'", &opts, None, false).expect("run clip");
+        assert!(res.truncated);
+        assert!(res.transcript.contains("a\u{FFFD}\n"));
+        assert!(
+            res.transcript
+                .contains("[SKIFF_CLIP_TRUNCATED: output exceeded 3 bytes]")
+        );
     }
 }
