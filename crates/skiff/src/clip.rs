@@ -1,8 +1,6 @@
 use crate::config::SshConfig;
 use crate::redact::redact_secrets_cow;
-use crate::ssh::{
-    ControlSocketSpec, NativeCommand, ShutdownSignal, WaitOutcome, build_clip_native_command,
-};
+use crate::ssh::{NativeCommand, ShutdownSignal, WaitOutcome, build_clip_native_command};
 use clasp::backend::{ClipboardBackend, base64_encode};
 use std::borrow::Cow;
 use std::env;
@@ -255,7 +253,6 @@ pub fn build_clip_remote_command(
     destination: &str,
     tty: bool,
     source: &str,
-    _control: Option<&ControlSocketSpec>,
 ) -> Result<NativeCommand, String> {
     if tty {
         let remote_wrapper = build_clip_tty_remote_wrapper(source)?;
@@ -439,7 +436,7 @@ fn run_clip_tty(
             status_to_exit_code(status)
         }
         ClipTarget::Remote { ssh, destination } => {
-            let mut command = build_clip_remote_command(ssh, destination, true, source, None)?;
+            let mut command = build_clip_remote_command(ssh, destination, true, source)?;
             let shutdown = ShutdownSignal::install()?;
             match command.run_live(&shutdown)? {
                 WaitOutcome::Exited(status) => (status.code().unwrap_or(1), None),
@@ -479,7 +476,7 @@ fn run_remote_clip_batch(
     destination: &str,
 ) -> Result<ClipResult, String> {
     let started = Instant::now();
-    let mut command = build_clip_remote_command(ssh, destination, false, source, None)?;
+    let mut command = build_clip_remote_command(ssh, destination, false, source)?;
     let output = command.run_capture()?;
     if options.live_stream {
         let mut stdout = io::stdout().lock();
@@ -756,7 +753,7 @@ mod tests {
             ..SshConfig::default()
         };
         let tricky_script = "echo \"hello 'world' $(id); `uname`\"\nexit 7\n";
-        let cmd = build_clip_remote_command(&ssh, "workstation", true, tricky_script, None)
+        let cmd = build_clip_remote_command(&ssh, "workstation", true, tricky_script)
             .expect("build tty command");
         let description = format!("{cmd:?}");
         assert!(description.contains("NativeRusshCommand"));
