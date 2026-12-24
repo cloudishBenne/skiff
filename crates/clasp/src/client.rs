@@ -1,17 +1,26 @@
 use crate::opener::validate_open_url;
 use crate::protocol::{
-    ClaspError, MAX_OPEN_URL_BYTES, RequestFrame, RequestOp, ResponseStatus, TOKEN_LEN,
-    WIRE_ERR_INVALID_URL, WIRE_ERR_OPEN_BUDGET_EXHAUSTED, WIRE_ERR_OPEN_DISABLED,
-    WIRE_ERR_OPENER_FAILED, clamp_max_bytes, read_response, write_request,
+    ClaspError, MAX_OPEN_URL_BYTES, RequestOp, ResponseStatus, TOKEN_LEN, WIRE_ERR_INVALID_URL,
+    WIRE_ERR_OPEN_BUDGET_EXHAUSTED, WIRE_ERR_OPEN_DISABLED, WIRE_ERR_OPENER_FAILED,
+    clamp_max_bytes, read_response, write_request_parts,
 };
+use std::borrow::Cow;
 use std::fs;
+use std::io::BufReader;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 fn current_euid() -> Option<u32> {
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
+    static EUID: OnceLock<Option<u32>> = OnceLock::new();
+    *EUID.get_or_init(|| fs::metadata("/proc/self").ok().map(|m| m.uid()))
+}
+
+fn is_single_normal_component(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 /// Verifies that the client socket path lives inside an owner-only `0700` real directory,
@@ -41,7 +50,8 @@ pub fn verify_client_socket_trust(socket_path: &Path) -> Result<(), ClaspError> 
             parent_mode
         )));
     }
-    if let Some(euid) = current_euid()
+    let euid = current_euid();
+    if let Some(euid) = euid
         && parent_meta.uid() != euid
     {
         return Err(ClaspError::InvalidConfig(format!(
@@ -51,30 +61,35 @@ pub fn verify_client_socket_trust(socket_path: &Path) -> Result<(), ClaspError> 
     }
 
     let link_meta = fs::symlink_metadata(socket_path)?;
-    let target_path = if link_meta.file_type().is_symlink() {
+    let (target_path, sock_meta) = if link_meta.file_type().is_symlink() {
         let raw_target = fs::read_link(socket_path)?;
-        let resolved = if raw_target.is_absolute() {
-            raw_target
+        let resolved = if is_single_normal_component(&raw_target) {
+            parent.join(&raw_target)
         } else {
-            parent.join(raw_target)
+            let resolved = if raw_target.is_absolute() {
+                raw_target
+            } else {
+                parent.join(raw_target)
+            };
+            let parent_canon = fs::canonicalize(parent)?;
+            let target_parent = resolved.parent().ok_or_else(|| {
+                ClaspError::InvalidConfig("socket symlink target has no parent".to_owned())
+            })?;
+            let target_parent_canon = fs::canonicalize(target_parent)?;
+            if target_parent_canon != parent_canon {
+                return Err(ClaspError::InvalidConfig(format!(
+                    "refusing socket symlink {} escaping private directory",
+                    socket_path.display()
+                )));
+            }
+            resolved
         };
-        let parent_canon = fs::canonicalize(parent)?;
-        let target_parent = resolved.parent().ok_or_else(|| {
-            ClaspError::InvalidConfig("socket symlink target has no parent".to_owned())
-        })?;
-        let target_parent_canon = fs::canonicalize(target_parent)?;
-        if target_parent_canon != parent_canon {
-            return Err(ClaspError::InvalidConfig(format!(
-                "refusing socket symlink {} escaping private directory",
-                socket_path.display()
-            )));
-        }
-        resolved
+        let sock_meta = fs::symlink_metadata(&resolved)?;
+        (Cow::Owned(resolved), sock_meta)
     } else {
-        socket_path.to_path_buf()
+        (Cow::Borrowed(socket_path), link_meta)
     };
 
-    let sock_meta = fs::symlink_metadata(&target_path)?;
     if sock_meta.file_type().is_symlink() || !sock_meta.file_type().is_socket() {
         return Err(ClaspError::InvalidConfig(format!(
             "refusing non-socket path {}",
@@ -89,7 +104,7 @@ pub fn verify_client_socket_trust(socket_path: &Path) -> Result<(), ClaspError> 
             sock_mode
         )));
     }
-    if let Some(euid) = current_euid()
+    if let Some(euid) = euid
         && sock_meta.uid() != euid
     {
         return Err(ClaspError::InvalidConfig(format!(
@@ -130,7 +145,7 @@ impl ClaspClient {
     fn exchange_with_timeout(
         &self,
         op: RequestOp,
-        payload: Vec<u8>,
+        payload: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, ClaspError> {
         verify_client_socket_trust(&self.socket_path)?;
@@ -143,13 +158,9 @@ impl ClaspClient {
         } else {
             self.max_bytes
         };
-        let req = RequestFrame {
-            op,
-            token: self.token,
-            payload,
-        };
-        write_request(&mut stream, &req, frame_limit)?;
-        let resp = read_response(&mut stream, frame_limit)?;
+        write_request_parts(&mut stream, op, &self.token, payload, frame_limit)?;
+        let mut reader = BufReader::new(&mut stream);
+        let resp = read_response(&mut reader, frame_limit)?;
 
         match resp.status {
             ResponseStatus::Ok => Ok(resp.payload),
@@ -193,7 +204,7 @@ impl ClaspClient {
         }
     }
 
-    fn exchange(&self, op: RequestOp, payload: Vec<u8>) -> Result<Vec<u8>, ClaspError> {
+    fn exchange(&self, op: RequestOp, payload: &[u8]) -> Result<Vec<u8>, ClaspError> {
         self.exchange_with_timeout(op, payload, self.io_timeout)
     }
 
@@ -202,7 +213,7 @@ impl ClaspClient {
     /// # Errors
     /// Returns [`ClaspError`] if connection or auth fails.
     pub fn ping(&self) -> Result<(), ClaspError> {
-        let _ = self.exchange(RequestOp::Ping, Vec::new())?;
+        let _ = self.exchange(RequestOp::Ping, &[])?;
         Ok(())
     }
 
@@ -217,7 +228,7 @@ impl ClaspClient {
                 limit: self.max_bytes,
             });
         }
-        let _ = self.exchange(RequestOp::Set, data.to_vec())?;
+        let _ = self.exchange(RequestOp::Set, data)?;
         Ok(())
     }
 
@@ -226,7 +237,7 @@ impl ClaspClient {
     /// # Errors
     /// Returns [`ClaspError::Denied`] if broker is set-only, or other [`ClaspError`].
     pub fn get(&self) -> Result<Vec<u8>, ClaspError> {
-        self.exchange(RequestOp::Get, Vec::new())
+        self.exchange(RequestOp::Get, &[])
     }
 
     /// Reads existing clipboard bytes from the broker, combines them with `data` using
@@ -263,8 +274,7 @@ impl ClaspClient {
     pub fn open(&self, url: &str) -> Result<(), ClaspError> {
         validate_open_url(url)?;
         let open_timeout = self.io_timeout.max(Duration::from_secs(12));
-        let _ =
-            self.exchange_with_timeout(RequestOp::Open, url.as_bytes().to_vec(), open_timeout)?;
+        let _ = self.exchange_with_timeout(RequestOp::Open, url.as_bytes(), open_timeout)?;
         Ok(())
     }
 }
@@ -283,11 +293,13 @@ pub fn append_get_denied_error() -> ClaspError {
 mod tests {
     use super::{ClaspClient, verify_client_socket_trust};
     use crate::backend::{ClipboardBackend, MemoryClipboard};
-    use crate::broker::{BrokerPolicy, start_background};
+    use crate::broker::{BrokerPolicy, start_background, start_background_with_opener};
+    use crate::opener::{RecordingUrlOpener, UrlOpener};
     use crate::protocol::{ClaspError, DEFAULT_MAX_BYTES, generate_token};
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use tempfile::tempdir;
 
@@ -378,5 +390,96 @@ mod tests {
         assert!(matches!(exhausted, ClaspError::Denied(_)));
         assert_eq!(allow_clip.snapshot(), b"first\n\nsecond");
         allow_handle.shutdown();
+    }
+
+    #[test]
+    fn trust_checks_handle_single_component_relative_parent_and_nested_symlinks() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("clasp.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(&sock, Permissions::from_mode(0o600)).unwrap();
+
+        // Single-component same-directory symlink (fast path, skips canonicalize).
+        let single_link = dir.path().join("clasp-current.sock");
+        symlink("clasp.sock", &single_link).unwrap();
+        assert!(verify_client_socket_trust(&single_link).is_ok());
+
+        // Nested symlink (symlink -> symlink -> socket) must still be rejected.
+        let nested_link = dir.path().join("nested.sock");
+        symlink("clasp-current.sock", &nested_link).unwrap();
+        assert!(matches!(
+            verify_client_socket_trust(&nested_link),
+            Err(ClaspError::InvalidConfig(_))
+        ));
+
+        // Relative current-dir symlink (`./clasp.sock`) falls back to canonicalize and succeeds.
+        let curdir_link = dir.path().join("curdir.sock");
+        symlink("./clasp.sock", &curdir_link).unwrap();
+        assert!(verify_client_socket_trust(&curdir_link).is_ok());
+
+        // Relative parent symlink (`../<same_dir>/clasp.sock`) falls back to canonicalize and succeeds.
+        let dir_name = dir.path().file_name().expect("dir name");
+        let rel_same_dir = PathBuf::from("..").join(dir_name).join("clasp.sock");
+        let rel_same_link = dir.path().join("rel-same.sock");
+        symlink(&rel_same_dir, &rel_same_link).unwrap();
+        assert!(verify_client_socket_trust(&rel_same_link).is_ok());
+
+        // Relative parent symlink escaping to another directory must be rejected.
+        let other = tempdir().expect("other");
+        fs::set_permissions(other.path(), Permissions::from_mode(0o700)).unwrap();
+        let other_sock = other.path().join("evil.sock");
+        let _other_listener = UnixListener::bind(&other_sock).unwrap();
+        fs::set_permissions(&other_sock, Permissions::from_mode(0o600)).unwrap();
+
+        let other_name = other.path().file_name().expect("other name");
+        let rel_escape = PathBuf::from("..").join(other_name).join("evil.sock");
+        let rel_escape_link = dir.path().join("rel-escape.sock");
+        symlink(&rel_escape, &rel_escape_link).unwrap();
+        assert!(matches!(
+            verify_client_socket_trust(&rel_escape_link),
+            Err(ClaspError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn client_zero_copy_set_get_and_open_roundtrip() {
+        let dir = tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+
+        let sock = dir.path().join("clasp-live.sock");
+        let link = dir.path().join("clasp-current.sock");
+        let tok = generate_token().expect("token");
+        let clip = Arc::new(MemoryClipboard::default());
+        let opener = Arc::new(RecordingUrlOpener::new());
+
+        let mut policy = BrokerPolicy::set_only(tok);
+        policy.allow_get = true;
+        policy.max_gets = Some(2);
+        policy.allow_open = true;
+        policy.max_opens = 2;
+
+        let handle = start_background_with_opener(
+            sock,
+            policy,
+            Arc::clone(&clip) as Arc<dyn ClipboardBackend>,
+            Some(Arc::clone(&opener) as Arc<dyn UrlOpener>),
+        )
+        .expect("start broker");
+        symlink("clasp-live.sock", &link).unwrap();
+
+        let client = ClaspClient::new(link, tok, DEFAULT_MAX_BYTES);
+        client.ping().expect("ping via symlink");
+
+        let payload = b"borrowed clipboard payload without cloning";
+        client.set(payload).expect("set borrowed payload");
+        assert_eq!(clip.snapshot(), payload);
+        assert_eq!(client.get().expect("get buffered response"), payload);
+
+        let url = "https://example.com/path?foo=bar";
+        client.open(url).expect("open borrowed url");
+        assert_eq!(opener.snapshot(), vec![url.to_owned()]);
+
+        handle.shutdown();
     }
 }
