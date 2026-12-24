@@ -365,6 +365,7 @@ dependencies = [
  "arboard",
  "clap",
  "getrandom",
+ "rustix",
  "tempfile",
  "wl-clipboard-rs",
 ]

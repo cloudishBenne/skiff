@@ -1,0 +1,12 @@
+schema = 1
+roadmap = 1
+workstream = 3
+slice = 102
+pr = 102
+subject = "perf(clasp): replace sleep polling with rustix poll and pidfd IPC loop"
+changelog = "changes/102.changed.md"
+breaking_evidence = []
+
+[[target]]
+name = "clasp"
+observed = "internal"

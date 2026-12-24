@@ -1,8 +1,9 @@
+use crate::process::{ChildReapGuard, ChildWaitError};
 use crate::protocol::{ClaspError, clamp_max_bytes};
 use std::env;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,54 +90,15 @@ impl ClipboardBackend for MemoryClipboard {
     }
 }
 
-/// RAII child-process guard ensuring spawned helpers are ALWAYS killed and reaped on every
-/// early-return or error path (eliminating zombie processes).
-struct ChildReapGuard(Option<Child>);
-
-impl ChildReapGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
-    }
-
-    fn as_mut(&mut self) -> Option<&mut Child> {
-        self.0.as_mut()
-    }
-
-    fn kill_and_reap(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+fn map_child_wait_error(err: ChildWaitError) -> ClaspError {
+    match err {
+        ChildWaitError::AlreadyReaped => {
+            ClaspError::ClipboardUnavailable("clipboard helper already reaped".to_owned())
         }
-    }
-
-    fn wait_until(&mut self, deadline: Instant) -> Result<ExitStatus, ClaspError> {
-        let Some(child) = self.0.as_mut() else {
-            return Err(ClaspError::ClipboardUnavailable(
-                "clipboard helper already reaped".to_owned(),
-            ));
-        };
-        let mut poll_ms = 1_u64;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                self.0 = None;
-                return Ok(status);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.kill_and_reap();
-                return Err(ClaspError::ClipboardUnavailable(
-                    "clipboard helper timed out".to_owned(),
-                ));
-            }
-            thread::sleep(remaining.min(Duration::from_millis(poll_ms)));
-            poll_ms = (poll_ms * 2).min(15);
+        ChildWaitError::TimedOut => {
+            ClaspError::ClipboardUnavailable("clipboard helper timed out".to_owned())
         }
-    }
-}
-
-impl Drop for ChildReapGuard {
-    fn drop(&mut self) {
-        self.kill_and_reap();
+        ChildWaitError::Io(io_err) => ClaspError::Io(io_err),
     }
 }
 
@@ -176,44 +138,44 @@ impl ClipboardBackend for CommandClipboard {
                 ClaspError::ClipboardUnavailable("missing helper stdout pipe".to_owned())
             })?;
 
-        let (tx, rx) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let cap = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
-            let res = stdout.take(cap).read_to_end(&mut buf).map(|_| buf);
-            let _ = tx.send(res);
-        });
-
-        let wait_time = deadline.saturating_duration_since(Instant::now());
-        let buf = match rx.recv_timeout(wait_time) {
-            Ok(Ok(data)) => data,
-            Ok(Err(err)) => {
-                guard.kill_and_reap();
-                let _ = reader.join();
-                return Err(ClaspError::Io(err));
-            }
-            Err(_) => {
-                guard.kill_and_reap();
-                let _ = reader.join();
-                return Err(ClaspError::ClipboardUnavailable(format!(
-                    "{} timed out reading clipboard",
-                    self.get_cmd.0
-                )));
-            }
-        };
-
-        if buf.len() > limit {
-            // Immediately kill & reap on oversize instead of waiting for helper exit.
-            guard.kill_and_reap();
-            let _ = reader.join();
-            return Err(ClaspError::PayloadTooLarge {
-                size: buf.len(),
-                limit,
+        let buf = thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || {
+                let mut buf = Vec::new();
+                let cap = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
+                let res = stdout.take(cap).read_to_end(&mut buf).map(|_| buf);
+                let _ = tx.send(res);
             });
-        }
 
-        let status = guard.wait_until(deadline)?;
-        let _ = reader.join();
+            let wait_time = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait_time) {
+                Ok(Ok(data)) => {
+                    if data.len() > limit {
+                        // Immediately kill & reap on oversize instead of waiting for helper exit.
+                        guard.kill_and_reap();
+                        Err(ClaspError::PayloadTooLarge {
+                            size: data.len(),
+                            limit,
+                        })
+                    } else {
+                        Ok(data)
+                    }
+                }
+                Ok(Err(err)) => {
+                    guard.kill_and_reap();
+                    Err(ClaspError::Io(err))
+                }
+                Err(_) => {
+                    guard.kill_and_reap();
+                    Err(ClaspError::ClipboardUnavailable(format!(
+                        "{} timed out reading clipboard",
+                        self.get_cmd.0
+                    )))
+                }
+            }
+        })?;
+
+        let status = guard.wait_until(deadline).map_err(map_child_wait_error)?;
         if !status.success() {
             return Err(ClaspError::ClipboardUnavailable(format!(
                 "{} exited with {status}",
@@ -242,34 +204,32 @@ impl ClipboardBackend for CommandClipboard {
             ClaspError::ClipboardUnavailable("missing helper stdin pipe".to_owned())
         })?;
 
-        let payload = data.to_vec();
-        let (tx, rx) = mpsc::channel();
-        let writer = thread::spawn(move || {
-            let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
-            drop(stdin);
-            let _ = tx.send(res);
-        });
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || {
+                let res = stdin.write_all(data).and_then(|()| stdin.flush());
+                drop(stdin);
+                let _ = tx.send(res);
+            });
 
-        let wait_time = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(wait_time) {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                guard.kill_and_reap();
-                let _ = writer.join();
-                return Err(ClaspError::Io(err));
+            let wait_time = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait_time) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => {
+                    guard.kill_and_reap();
+                    Err(ClaspError::Io(err))
+                }
+                Err(_) => {
+                    guard.kill_and_reap();
+                    Err(ClaspError::ClipboardUnavailable(format!(
+                        "{} timed out writing clipboard",
+                        self.set_cmd.0
+                    )))
+                }
             }
-            Err(_) => {
-                guard.kill_and_reap();
-                let _ = writer.join();
-                return Err(ClaspError::ClipboardUnavailable(format!(
-                    "{} timed out writing clipboard",
-                    self.set_cmd.0
-                )));
-            }
-        }
+        })?;
 
-        let status = guard.wait_until(deadline)?;
-        let _ = writer.join();
+        let status = guard.wait_until(deadline).map_err(map_child_wait_error)?;
         if !status.success() {
             return Err(ClaspError::ClipboardUnavailable(format!(
                 "{} exited with {status}",
@@ -291,20 +251,35 @@ fn command_exists(program: &str) -> bool {
 #[cfg(target_os = "android")]
 const ANDROID_CMD_BIN: &str = "/system/bin/cmd";
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 const TERMUX_API_RECEIVER: &str = "com.termux.api/.TermuxApiReceiver";
+
+/// Classification of failures from [`TermuxNativeClipboard::invoke_native`].
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+enum NativeInvokeError {
+    /// Permanent broadcast failure (`NotFound`, `PermissionDenied`, or non-zero command exit)
+    /// that trips the fallback latch when a fallback backend is available.
+    Permanent(ClaspError),
+    /// Transient I/O or deadline failure that falls back for the current call without latching.
+    Transient(ClaspError),
+    /// Output exceeded `max_output_bytes`; fails closed without fallback and without latching.
+    PayloadTooLarge { size: usize, limit: usize },
+}
 
 /// Direct Android/Termux clipboard backend using `/system/bin/cmd activity broadcast`
 /// and abstract Unix sockets, bypassing the `termux-clipboard-*` shell wrapper and the
 /// `$PREFIX/bin/am` ART-JVM cold start (~15 ms instead of ~350 ms). Falls back to
-/// `CommandClipboard` automatically if `/system/bin/cmd` fails on a given device.
-#[cfg(target_os = "android")]
+/// `CommandClipboard` automatically if `/system/bin/cmd` fails on a given device, latching
+/// permanent broadcast failures so long-lived brokers do not repeat failing broadcasts.
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 struct TermuxNativeClipboard {
-    fallback: Option<CommandClipboard>,
+    cmd_bin: std::borrow::Cow<'static, str>,
+    fallback: Option<Box<dyn ClipboardBackend>>,
     timeout: Duration,
+    native_disabled: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 impl TermuxNativeClipboard {
     fn random_socket_name(prefix: &str) -> Result<String, ClaspError> {
         use std::fmt::Write as _;
@@ -320,39 +295,75 @@ impl TermuxNativeClipboard {
     }
 
     fn bind_abstract(name: &str) -> Result<std::os::unix::net::UnixListener, ClaspError> {
+        #[cfg(target_os = "android")]
         use std::os::android::net::SocketAddrExt;
+        #[cfg(all(target_os = "linux", test))]
+        use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::{SocketAddr, UnixListener};
+
         let addr = SocketAddr::from_abstract_name(name.as_bytes()).map_err(|err| {
             ClaspError::ClipboardUnavailable(format!("abstract socket name error: {err}"))
         })?;
-        UnixListener::bind_addr(&addr).map_err(|err| {
+        let listener = UnixListener::bind_addr(&addr).map_err(|err| {
             ClaspError::ClipboardUnavailable(format!("abstract socket bind failed: {err}"))
-        })
+        })?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
     }
 
-    fn accept_within(
-        listener: &std::os::unix::net::UnixListener,
-        deadline: Instant,
-    ) -> Result<std::os::unix::net::UnixStream, ClaspError> {
-        listener.set_nonblocking(true)?;
-        let mut sleep_ms = 1_u64;
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    return Ok(stream);
+    fn flush_in_stream(
+        stream: &mut std::os::unix::net::UnixStream,
+        payload: &[u8],
+        offset: &mut usize,
+    ) -> Result<bool, ClaspError> {
+        while *offset < payload.len() {
+            match stream.write(&payload[*offset..]) {
+                Ok(0) => {
+                    return Err(ClaspError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "termux-api input socket write returned 0 bytes",
+                    )));
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return Err(ClaspError::ClipboardUnavailable(
-                            "termux-api abstract socket accept timed out".to_owned(),
-                        ));
-                    }
-                    thread::sleep(rem.min(Duration::from_millis(sleep_ms)));
-                    sleep_ms = (sleep_ms * 2).min(8);
-                }
+                Ok(written) => *offset += written,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
                 Err(err) => return Err(ClaspError::Io(err)),
+            }
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        Ok(true)
+    }
+
+    fn drain_out_stream(
+        stream: &mut std::os::unix::net::UnixStream,
+        buf: &mut Vec<u8>,
+        max_output_bytes: usize,
+    ) -> Result<bool, NativeInvokeError> {
+        let hard_cap = max_output_bytes.saturating_add(1);
+        let mut scratch = [0_u8; 8192];
+        loop {
+            let remaining = hard_cap.saturating_sub(buf.len());
+            if remaining == 0 {
+                return Err(NativeInvokeError::PayloadTooLarge {
+                    size: buf.len(),
+                    limit: max_output_bytes,
+                });
+            }
+            let chunk_len = remaining.min(scratch.len());
+            match stream.read(&mut scratch[..chunk_len]) {
+                Ok(0) => return Ok(true),
+                Ok(read) => {
+                    buf.extend_from_slice(&scratch[..read]);
+                    if buf.len() > max_output_bytes {
+                        return Err(NativeInvokeError::PayloadTooLarge {
+                            size: buf.len(),
+                            limit: max_output_bytes,
+                        });
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) => return Err(NativeInvokeError::Transient(ClaspError::Io(err))),
             }
         }
     }
@@ -362,26 +373,16 @@ impl TermuxNativeClipboard {
         extra_args: &[&str],
         stdin_payload: Option<&[u8]>,
         max_output_bytes: usize,
-    ) -> Result<Vec<u8>, ClaspError> {
+    ) -> Result<Vec<u8>, NativeInvokeError> {
         let deadline = Instant::now() + self.timeout;
-        let in_name = Self::random_socket_name("clasp_in_")?;
-        let out_name = Self::random_socket_name("clasp_out_")?;
-        let in_listener = Self::bind_abstract(&in_name)?;
-        let out_listener = Self::bind_abstract(&out_name)?;
+        let in_name =
+            Self::random_socket_name("clasp_in_").map_err(NativeInvokeError::Transient)?;
+        let out_name =
+            Self::random_socket_name("clasp_out_").map_err(NativeInvokeError::Transient)?;
+        let in_listener = Self::bind_abstract(&in_name).map_err(NativeInvokeError::Transient)?;
+        let out_listener = Self::bind_abstract(&out_name).map_err(NativeInvokeError::Transient)?;
 
-        let feeder = stdin_payload.map(|bytes| {
-            let payload = bytes.to_vec();
-            thread::spawn(move || -> Result<(), ClaspError> {
-                let mut stream = Self::accept_within(&in_listener, deadline)?;
-                let rem = deadline.saturating_duration_since(Instant::now());
-                let _ = stream.set_write_timeout(Some(rem.max(Duration::from_millis(1))));
-                stream.write_all(&payload)?;
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                Ok(())
-            })
-        });
-
-        let spawned = Command::new(ANDROID_CMD_BIN)
+        let spawned = Command::new(self.cmd_bin.as_ref())
             .args([
                 "activity",
                 "broadcast",
@@ -405,88 +406,371 @@ impl TermuxNativeClipboard {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|err| {
-                ClaspError::ClipboardUnavailable(format!(
-                    "failed to spawn {ANDROID_CMD_BIN}: {err}"
-                ))
+                let clasp_err = ClaspError::ClipboardUnavailable(format!(
+                    "failed to spawn {}: {err}",
+                    self.cmd_bin
+                ));
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) {
+                    NativeInvokeError::Permanent(clasp_err)
+                } else {
+                    NativeInvokeError::Transient(clasp_err)
+                }
             })?;
         let mut guard = ChildReapGuard::new(spawned);
 
-        let stream = match Self::accept_within(&out_listener, deadline) {
-            Ok(s) => s,
-            Err(err) => {
-                guard.kill_and_reap();
-                return Err(err);
-            }
+        self.run_ipc_loop(
+            in_listener,
+            out_listener,
+            &mut guard,
+            stdin_payload,
+            max_output_bytes,
+            deadline,
+        )
+    }
+
+    fn poll_ipc_ready(
+        input_listener: Option<&std::os::unix::net::UnixListener>,
+        input_stream: Option<&std::os::unix::net::UnixStream>,
+        output_listener: Option<&std::os::unix::net::UnixListener>,
+        output_stream: Option<&std::os::unix::net::UnixStream>,
+        pidfd: Option<std::os::fd::BorrowedFd<'_>>,
+        budget: Duration,
+    ) -> Result<Option<[bool; 5]>, ClaspError> {
+        use crate::process::duration_to_timespec;
+        use rustix::event::{PollFd, PollFlags, poll};
+        use rustix::io::Errno;
+
+        let mut fds = Vec::with_capacity(5);
+        let idx_in_accept = input_listener.map(|listener| {
+            let idx = fds.len();
+            fds.push(PollFd::new(listener, PollFlags::IN));
+            idx
+        });
+        let idx_in_write = input_stream.map(|stream| {
+            let idx = fds.len();
+            fds.push(PollFd::new(stream, PollFlags::OUT));
+            idx
+        });
+        let idx_out_accept = output_listener.map(|listener| {
+            let idx = fds.len();
+            fds.push(PollFd::new(listener, PollFlags::IN));
+            idx
+        });
+        let idx_out_read = output_stream.map(|stream| {
+            let idx = fds.len();
+            fds.push(PollFd::new(stream, PollFlags::IN));
+            idx
+        });
+        let idx_pidfd = pidfd.map(|fd| {
+            let idx = fds.len();
+            fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+            idx
+        });
+
+        let ts = duration_to_timespec(budget);
+        match poll(&mut fds, Some(&ts)) {
+            Ok(_) => {}
+            Err(Errno::INTR) => return Ok(None),
+            Err(err) => return Err(ClaspError::Io(std::io::Error::from(err))),
+        }
+
+        let is_ready = |idx: Option<usize>, mask: PollFlags| -> bool {
+            idx.is_some_and(|i| fds[i].revents().intersects(mask))
         };
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            guard.kill_and_reap();
-            return Err(ClaspError::ClipboardUnavailable(
-                "termux-api clipboard read timed out".to_owned(),
+        let rd_mask = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+        let wr_mask = PollFlags::OUT | PollFlags::HUP | PollFlags::ERR;
+        Ok(Some([
+            is_ready(idx_in_accept, rd_mask),
+            is_ready(idx_in_write, wr_mask),
+            is_ready(idx_out_accept, rd_mask),
+            is_ready(idx_out_read, rd_mask),
+            is_ready(idx_pidfd, rd_mask),
+        ]))
+    }
+
+    fn check_child_exit(
+        &self,
+        guard: &mut ChildReapGuard,
+        child_status: &mut Option<std::process::ExitStatus>,
+    ) -> Result<(), NativeInvokeError> {
+        if child_status.is_some() {
+            return Ok(());
+        }
+        if let Some(status) = guard
+            .try_wait()
+            .map_err(|err| NativeInvokeError::Transient(ClaspError::Io(err)))?
+        {
+            if !status.success() {
+                return Err(NativeInvokeError::Permanent(
+                    ClaspError::ClipboardUnavailable(format!(
+                        "{} exited with {status}",
+                        self.cmd_bin
+                    )),
+                ));
+            }
+            *child_status = Some(status);
+        }
+        Ok(())
+    }
+
+    fn accept_in_stream(
+        active_listener: &mut Option<std::os::unix::net::UnixListener>,
+        in_stream: &mut Option<std::os::unix::net::UnixStream>,
+        payload: &[u8],
+        in_offset: &mut usize,
+        in_done: &mut bool,
+    ) -> Result<(), NativeInvokeError> {
+        let Some(listener) = active_listener.as_ref() else {
+            return Ok(());
+        };
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|err| NativeInvokeError::Transient(ClaspError::Io(err)))?;
+                *active_listener = None;
+                match Self::flush_in_stream(&mut stream, payload, in_offset) {
+                    Ok(true) => *in_done = true,
+                    Ok(false) => *in_stream = Some(stream),
+                    Err(err) => return Err(NativeInvokeError::Transient(err)),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(NativeInvokeError::Transient(ClaspError::Io(err))),
+        }
+        Ok(())
+    }
+
+    fn accept_out_stream(
+        active_listener: &mut Option<std::os::unix::net::UnixListener>,
+        out_stream: &mut Option<std::os::unix::net::UnixStream>,
+        buf: &mut Vec<u8>,
+        max_output_bytes: usize,
+        out_done: &mut bool,
+    ) -> Result<(), NativeInvokeError> {
+        let Some(listener) = active_listener.as_ref() else {
+            return Ok(());
+        };
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|err| NativeInvokeError::Transient(ClaspError::Io(err)))?;
+                *active_listener = None;
+                if Self::drain_out_stream(&mut stream, buf, max_output_bytes)? {
+                    *out_done = true;
+                } else {
+                    *out_stream = Some(stream);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(NativeInvokeError::Transient(ClaspError::Io(err))),
+        }
+        Ok(())
+    }
+
+    fn finish_child_wait(
+        &self,
+        guard: &mut ChildReapGuard,
+        child_status: Option<std::process::ExitStatus>,
+        deadline: Instant,
+    ) -> Result<(), NativeInvokeError> {
+        let status = match child_status {
+            Some(status) => status,
+            None => guard
+                .wait_until(deadline)
+                .map_err(|err| NativeInvokeError::Transient(map_child_wait_error(err)))?,
+        };
+        if !status.success() {
+            return Err(NativeInvokeError::Permanent(
+                ClaspError::ClipboardUnavailable(format!("{} exited with {status}", self.cmd_bin)),
             ));
         }
-        let _ = stream.set_read_timeout(Some(rem));
+        Ok(())
+    }
+
+    fn run_ipc_loop(
+        &self,
+        in_listener: std::os::unix::net::UnixListener,
+        out_listener: std::os::unix::net::UnixListener,
+        guard: &mut ChildReapGuard,
+        stdin_payload: Option<&[u8]>,
+        max_output_bytes: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, NativeInvokeError> {
+        use std::os::unix::net::UnixStream;
+
+        let (_keep_in_listener, mut active_in_listener) = if stdin_payload.is_some() {
+            (None, Some(in_listener))
+        } else {
+            (Some(in_listener), None)
+        };
+        let mut in_stream: Option<UnixStream> = None;
+        let mut in_offset: usize = 0;
+        let mut in_done = stdin_payload.is_none();
+
+        let mut active_out_listener = Some(out_listener);
+        let mut out_stream: Option<UnixStream> = None;
+        let mut out_done = false;
         let mut buf = Vec::new();
-        let cap = u64::try_from(max_output_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-        if let Err(err) = stream.take(cap).read_to_end(&mut buf) {
-            guard.kill_and_reap();
-            return Err(ClaspError::Io(err));
-        }
-        if buf.len() > max_output_bytes {
-            guard.kill_and_reap();
-            return Err(ClaspError::PayloadTooLarge {
-                size: buf.len(),
-                limit: max_output_bytes,
-            });
-        }
-        if let Some(handle) = feeder {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
+
+        let mut child_status: Option<std::process::ExitStatus> = None;
+        let mut no_pidfd_cap = Duration::from_micros(250);
+
+        while !(in_done && out_done) {
+            self.check_child_exit(guard, &mut child_status)?;
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                guard.kill_and_reap();
+                return Err(NativeInvokeError::Transient(
+                    ClaspError::ClipboardUnavailable(
+                        "termux-api clipboard IPC timed out".to_owned(),
+                    ),
+                ));
+            }
+
+            let pidfd = child_status.is_none().then(|| guard.pidfd()).flatten();
+            let poll_budget = if child_status.is_none() && pidfd.is_none() {
+                let capped = remaining.min(no_pidfd_cap);
+                no_pidfd_cap = (no_pidfd_cap * 2).min(Duration::from_millis(2));
+                capped
+            } else {
+                remaining
+            };
+
+            let Some([accept_in, write_in, accept_out, read_out, child_ready]) =
+                Self::poll_ipc_ready(
+                    active_in_listener.as_ref(),
+                    in_stream.as_ref(),
+                    active_out_listener.as_ref(),
+                    out_stream.as_ref(),
+                    pidfd,
+                    poll_budget,
+                )
+                .map_err(|err| {
                     guard.kill_and_reap();
-                    return Err(err);
-                }
-                Err(_) => {
-                    guard.kill_and_reap();
-                    return Err(ClaspError::ClipboardUnavailable(
-                        "termux-api input feeder panicked".to_owned(),
-                    ));
-                }
+                    NativeInvokeError::Transient(err)
+                })?
+            else {
+                continue;
+            };
+
+            if child_ready {
+                self.check_child_exit(guard, &mut child_status)?;
+            }
+            if accept_in {
+                Self::accept_in_stream(
+                    &mut active_in_listener,
+                    &mut in_stream,
+                    stdin_payload.unwrap_or_default(),
+                    &mut in_offset,
+                    &mut in_done,
+                )
+                .inspect_err(|_| guard.kill_and_reap())?;
+            }
+            if write_in
+                && let Some(stream) = in_stream.as_mut()
+                && Self::flush_in_stream(stream, stdin_payload.unwrap_or_default(), &mut in_offset)
+                    .map_err(|err| {
+                        guard.kill_and_reap();
+                        NativeInvokeError::Transient(err)
+                    })?
+            {
+                in_stream = None;
+                in_done = true;
+            }
+            if accept_out {
+                Self::accept_out_stream(
+                    &mut active_out_listener,
+                    &mut out_stream,
+                    &mut buf,
+                    max_output_bytes,
+                    &mut out_done,
+                )
+                .inspect_err(|_| guard.kill_and_reap())?;
+            }
+            if read_out
+                && let Some(stream) = out_stream.as_mut()
+                && Self::drain_out_stream(stream, &mut buf, max_output_bytes)
+                    .inspect_err(|_| guard.kill_and_reap())?
+            {
+                out_stream = None;
+                out_done = true;
             }
         }
-        let status = guard.wait_until(deadline)?;
-        if !status.success() {
-            return Err(ClaspError::ClipboardUnavailable(format!(
-                "{ANDROID_CMD_BIN} exited with {status}"
-            )));
-        }
+
+        self.finish_child_wait(guard, child_status, deadline)?;
         Ok(buf)
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 impl ClipboardBackend for TermuxNativeClipboard {
     fn name(&self) -> &'static str {
         "termux-native"
     }
 
     fn get(&self, max_bytes: usize) -> Result<Vec<u8>, ClaspError> {
+        use std::sync::atomic::Ordering;
+
         let limit = clamp_max_bytes(max_bytes);
+        if self.native_disabled.load(Ordering::Acquire)
+            && let Some(fb) = self.fallback.as_deref()
+        {
+            return fb.get(limit);
+        }
         match self.invoke_native(&[], None, limit) {
             Ok(bytes) => Ok(bytes),
-            Err(err @ ClaspError::PayloadTooLarge { .. }) => Err(err),
-            Err(err) => self.fallback.as_ref().map_or(Err(err), |fb| fb.get(limit)),
+            Err(NativeInvokeError::PayloadTooLarge { size, limit }) => {
+                Err(ClaspError::PayloadTooLarge { size, limit })
+            }
+            Err(NativeInvokeError::Permanent(err)) => {
+                if let Some(fb) = self.fallback.as_deref() {
+                    self.native_disabled.store(true, Ordering::Release);
+                    fb.get(limit)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(NativeInvokeError::Transient(err)) => self
+                .fallback
+                .as_deref()
+                .map_or(Err(err), |fb| fb.get(limit)),
         }
     }
 
     fn set(&self, data: &[u8]) -> Result<(), ClaspError> {
+        use std::sync::atomic::Ordering;
+
+        if self.native_disabled.load(Ordering::Acquire)
+            && let Some(fb) = self.fallback.as_deref()
+        {
+            return fb.set(data);
+        }
         match self.invoke_native(
             &["--es", "api_version", "2", "--ez", "set", "true"],
             Some(data),
             4096,
         ) {
             Ok(_) => Ok(()),
-            Err(err) => self.fallback.as_ref().map_or(Err(err), |fb| fb.set(data)),
+            Err(NativeInvokeError::PayloadTooLarge { size, limit }) => {
+                Err(ClaspError::PayloadTooLarge { size, limit })
+            }
+            Err(NativeInvokeError::Permanent(err)) => {
+                if let Some(fb) = self.fallback.as_deref() {
+                    self.native_disabled.store(true, Ordering::Release);
+                    fb.set(data)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(NativeInvokeError::Transient(err)) => {
+                self.fallback.as_deref().map_or(Err(err), |fb| fb.set(data))
+            }
         }
     }
 }
@@ -496,15 +780,19 @@ fn make_termux() -> Result<Box<dyn ClipboardBackend>, ClaspError> {
         command_exists("termux-clipboard-get") && command_exists("termux-clipboard-set");
     #[cfg(target_os = "android")]
     if Path::new(ANDROID_CMD_BIN).is_file() {
-        let fallback = has_wrappers.then_some(CommandClipboard {
-            name: "termux",
-            get_cmd: ("termux-clipboard-get", &[]),
-            set_cmd: ("termux-clipboard-set", &[]),
-            timeout: HELPER_TIMEOUT,
+        let fallback: Option<Box<dyn ClipboardBackend>> = has_wrappers.then(|| {
+            Box::new(CommandClipboard {
+                name: "termux",
+                get_cmd: ("termux-clipboard-get", &[]),
+                set_cmd: ("termux-clipboard-set", &[]),
+                timeout: HELPER_TIMEOUT,
+            }) as Box<dyn ClipboardBackend>
         });
         return Ok(Box::new(TermuxNativeClipboard {
+            cmd_bin: std::borrow::Cow::Borrowed(ANDROID_CMD_BIN),
             fallback,
             timeout: HELPER_TIMEOUT,
+            native_disabled: std::sync::atomic::AtomicBool::new(false),
         }));
     }
     if !has_wrappers {
@@ -1130,5 +1418,301 @@ mod tests {
         let err = append_to_backend(&clip, b"fourth", 20).unwrap_err();
         assert!(matches!(err, ClaspError::PayloadTooLarge { .. }));
         assert_eq!(clip.snapshot(), b"first\n\nsecond\n\nthird");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_clipboard_set_streams_large_payload_and_enforces_timeout() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sink = dir.path().join("captured.bin");
+        let set_script = dir.path().join("capture.sh");
+        fs::write(
+            &set_script,
+            format!("#!/bin/sh\ncat > '{}'\n", sink.display()),
+        )
+        .expect("write capture script");
+        fs::set_permissions(&set_script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let script_path: &'static str = Box::leak(
+            set_script
+                .to_str()
+                .expect("utf8 path")
+                .to_owned()
+                .into_boxed_str(),
+        );
+        let backend = CommandClipboard {
+            name: "test-set",
+            get_cmd: ("true", &[]),
+            set_cmd: (script_path, &[]),
+            timeout: Duration::from_secs(2),
+        };
+        let payload = vec![b'x'; 256 * 1024];
+        backend.set(&payload).expect("set large payload");
+        assert_eq!(fs::read(&sink).expect("read sink"), payload);
+
+        let hung = CommandClipboard {
+            name: "test-set-timeout",
+            get_cmd: ("true", &[]),
+            set_cmd: ("sleep", &["5"]),
+            timeout: Duration::from_millis(80),
+        };
+        let started = Instant::now();
+        let err = hung.set(&payload).unwrap_err();
+        assert!(matches!(err, ClaspError::ClipboardUnavailable(_)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "hung set helper must be reaped at deadline; elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn termux_native_single_threaded_poll_loop_round_trips_large_payload() {
+        use super::TermuxNativeClipboard;
+        use std::borrow::Cow;
+        use std::fs;
+        use std::io::{Read as _, Write as _};
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{SocketAddr, UnixStream};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args_file = dir.path().join("socket_names.txt");
+        let script = dir.path().join("fake-cmd.sh");
+        // Parse --es socket_input <in> --es socket_output <out> and publish them atomically,
+        // then exit 0 immediately (just like Android `/system/bin/cmd activity broadcast`).
+        let body = format!(
+            "#!/bin/sh\nin_sock=''\nout_sock=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    socket_input) in_sock=\"$2\"; shift 2 ;;\n    socket_output) out_sock=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s\\n%s\\n' \"$in_sock\" \"$out_sock\" > '{tmp}'\nmv '{tmp}' '{dst}'\nexit 0\n",
+            tmp = dir.path().join("socket_names.tmp").display(),
+            dst = args_file.display()
+        );
+        fs::write(&script, body).expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let backend = TermuxNativeClipboard {
+            cmd_bin: Cow::Owned(script.to_string_lossy().into_owned()),
+            fallback: None,
+            timeout: Duration::from_secs(2),
+            native_disabled: AtomicBool::new(false),
+        };
+        assert_eq!(backend.name(), "termux-native");
+
+        let large_payload: Vec<u8> = (0..(256 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let expected_set = large_payload.clone();
+        let args_for_peer = args_file.clone();
+
+        // Simulate `com.termux.api/.TermuxApiReceiver` connecting to both abstract sockets.
+        let received = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let content = loop {
+                    if let Ok(text) = fs::read_to_string(&args_for_peer) {
+                        break text;
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for args file");
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let mut lines = content.lines();
+                let in_name = lines.next().expect("in_name");
+                let out_name = lines.next().expect("out_name");
+
+                let in_addr = SocketAddr::from_abstract_name(in_name.as_bytes()).expect("in addr");
+                let out_addr =
+                    SocketAddr::from_abstract_name(out_name.as_bytes()).expect("out addr");
+
+                let mut in_conn = UnixStream::connect_addr(&in_addr).expect("connect in");
+                let mut got = Vec::new();
+                in_conn.read_to_end(&mut got).expect("read payload");
+
+                let out_conn = UnixStream::connect_addr(&out_addr).expect("connect out");
+                drop(out_conn);
+                got
+            });
+
+            backend.set(&large_payload).expect("native set ok");
+            peer.join().expect("peer join")
+        });
+        assert_eq!(received, expected_set);
+
+        // Now test `get` returning bytes over `socket_output`.
+        let _ = fs::remove_file(&args_file);
+        let args_for_get = args_file.clone();
+        let fetched = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let content = loop {
+                    if let Ok(text) = fs::read_to_string(&args_for_get) {
+                        break text;
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for args file");
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let out_name = content.lines().nth(1).expect("out_name");
+                let out_addr =
+                    SocketAddr::from_abstract_name(out_name.as_bytes()).expect("out addr");
+                let mut out_conn = UnixStream::connect_addr(&out_addr).expect("connect out");
+                out_conn
+                    .write_all(b"clipboard-from-android")
+                    .expect("write clipboard");
+            });
+
+            let bytes = backend.get(DEFAULT_MAX_BYTES).expect("native get ok");
+            peer.join().expect("peer join");
+            bytes
+        });
+        assert_eq!(fetched, b"clipboard-from-android");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn termux_native_aborts_immediately_on_oversize_without_latching_or_fallback() {
+        use super::TermuxNativeClipboard;
+        use std::borrow::Cow;
+        use std::fs;
+        use std::io::Write as _;
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{SocketAddr, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args_file = dir.path().join("socket_names.txt");
+        let script = dir.path().join("hung-cmd.sh");
+        // Helper publishes socket names and then hangs for 5s; oversize read must kill it immediately.
+        let body = format!(
+            "#!/bin/sh\nout_sock=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    socket_output) out_sock=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf '%s\\n' \"$out_sock\" > '{tmp}'\nmv '{tmp}' '{dst}'\nexec sleep 5\n",
+            tmp = dir.path().join("socket_names.tmp").display(),
+            dst = args_file.display()
+        );
+        fs::write(&script, body).expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let backend = TermuxNativeClipboard {
+            cmd_bin: Cow::Owned(script.to_string_lossy().into_owned()),
+            fallback: Some(Box::new(MemoryClipboard::with_bytes(b"fallback-sentinel"))),
+            timeout: Duration::from_secs(3),
+            native_disabled: AtomicBool::new(false),
+        };
+
+        let args_for_peer = args_file.clone();
+        let started = Instant::now();
+        let err = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let out_name = loop {
+                    if let Ok(text) = fs::read_to_string(&args_for_peer) {
+                        break text.trim().to_owned();
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for args file");
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let out_addr =
+                    SocketAddr::from_abstract_name(out_name.as_bytes()).expect("out addr");
+                let mut out_conn = UnixStream::connect_addr(&out_addr).expect("connect out");
+                let _ = out_conn.write_all(b"0123456789abcdef");
+            });
+
+            let res = backend.get(4).unwrap_err();
+            peer.join().expect("peer join");
+            res
+        });
+
+        assert!(matches!(err, ClaspError::PayloadTooLarge { limit: 4, .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "oversize abort must kill hung helper immediately; elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !backend.native_disabled.load(Ordering::Acquire),
+            "PayloadTooLarge must never trip the native fallback latch"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn termux_native_latches_permanent_cmd_failure_and_enforces_deadline() {
+        use super::TermuxNativeClipboard;
+        use std::borrow::Cow;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let count_file = dir.path().join("invocations.txt");
+        let failing_script = dir.path().join("fail-cmd.sh");
+        fs::write(
+            &failing_script,
+            format!("#!/bin/sh\necho x >> '{}'\nexit 1\n", count_file.display()),
+        )
+        .expect("write failing script");
+        fs::set_permissions(&failing_script, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let backend = TermuxNativeClipboard {
+            cmd_bin: Cow::Owned(failing_script.to_string_lossy().into_owned()),
+            fallback: Some(Box::new(MemoryClipboard::with_bytes(b"from-fallback"))),
+            timeout: Duration::from_secs(2),
+            native_disabled: AtomicBool::new(false),
+        };
+
+        // First call invokes failing_script once, trips latch, and falls back.
+        assert_eq!(
+            backend.get(DEFAULT_MAX_BYTES).expect("fallback get"),
+            b"from-fallback"
+        );
+        assert!(backend.native_disabled.load(Ordering::Acquire));
+
+        // Subsequent set/get calls go straight to fallback without invoking failing_script again.
+        backend.set(b"updated").expect("latched fallback set");
+        assert_eq!(
+            backend
+                .get(DEFAULT_MAX_BYTES)
+                .expect("latched fallback get"),
+            b"updated"
+        );
+        let invocations = fs::read_to_string(&count_file)
+            .expect("read count")
+            .lines()
+            .count();
+        assert_eq!(
+            invocations, 1,
+            "permanent failure must latch after 1 attempt"
+        );
+
+        // Missing binary (NotFound) also trips the latch immediately without leaking threads.
+        let missing = TermuxNativeClipboard {
+            cmd_bin: Cow::Borrowed("/nonexistent/clasp-cmd-binary"),
+            fallback: Some(Box::new(MemoryClipboard::with_bytes(b"missing-fb"))),
+            timeout: Duration::from_secs(2),
+            native_disabled: AtomicBool::new(false),
+        };
+        assert_eq!(
+            missing.get(DEFAULT_MAX_BYTES).expect("missing fallback"),
+            b"missing-fb"
+        );
+        assert!(missing.native_disabled.load(Ordering::Acquire));
+
+        // Hung helper without fallback enforces hard wall-clock deadline and reaps child.
+        let hung = TermuxNativeClipboard {
+            cmd_bin: Cow::Borrowed("sleep"),
+            fallback: None,
+            timeout: Duration::from_millis(80),
+            native_disabled: AtomicBool::new(false),
+        };
+        let started = Instant::now();
+        let err = hung.get(DEFAULT_MAX_BYTES).unwrap_err();
+        assert!(matches!(err, ClaspError::ClipboardUnavailable(_)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "deadline must kill hung helper promptly; elapsed {:?}",
+            started.elapsed()
+        );
     }
 }
