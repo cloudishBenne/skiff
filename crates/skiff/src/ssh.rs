@@ -2464,4 +2464,209 @@ mod tests {
             WaitOutcome::Interrupted(code) => panic!("unexpected interrupt {code}"),
         }
     }
+
+    #[cfg(unix)]
+    fn spawn_crypto_loopback_server(
+        host_key: PrivateKey,
+        client_pub: PublicKey,
+        cipher_name: russh::cipher::Name,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Sender<()>,
+        thread::JoinHandle<()>,
+    ) {
+        use russh::Preferred;
+        use std::borrow::Cow;
+
+        let server_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build server runtime");
+        let (port_tx, port_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            server_rt.block_on(async {
+                let listener = TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .expect("bind loopback");
+                let port = listener.local_addr().expect("local addr").port();
+                let server_cfg = Arc::new(russh::server::Config {
+                    auth_rejection_time: Duration::from_millis(10),
+                    auth_rejection_time_initial: Some(Duration::ZERO),
+                    keys: vec![host_key],
+                    preferred: Preferred {
+                        cipher: Cow::Owned(vec![cipher_name]),
+                        ..Preferred::default()
+                    },
+                    ..Default::default()
+                });
+                let mut server = MockSshServer {
+                    behavior: MockServerBehavior::ImmediateExit { code: 0 },
+                    authorized_client_key: client_pub,
+                    state: Arc::new(MockServerState::default()),
+                };
+                let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let running = server.run_on_socket(server_cfg, &listener);
+                    let _ = handle_tx.send(running.handle());
+                    let _ = running.await;
+                });
+                let shutdown_handle = handle_rx.await.expect("receive shutdown handle");
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                let _ = port_tx.send((port, done_tx));
+                let _ = done_rx.await;
+                shutdown_handle.shutdown("test complete".into());
+            });
+        });
+        let (port, done_tx) = port_rx.recv().expect("receive port");
+        (port, done_tx, handle)
+    }
+
+    #[cfg(unix)]
+    fn assert_loopback_crypto_and_known_hosts(
+        label: &str,
+        algo: russh::keys::Algorithm,
+        cipher_name: russh::cipher::Name,
+    ) {
+        use russh::keys::ssh_key::rand_core::UnwrapErr;
+
+        let outcome = run_with_bounded_timeout(Duration::from_secs(15), label, move || {
+            let mut rng = UnwrapErr(getrandom::SysRng);
+            let (host_key, client_key) = if matches!(algo, russh::keys::Algorithm::Rsa { .. }) {
+                let rsa = PrivateKey::from(
+                    russh::keys::ssh_key::private::RsaKeypair::random(&mut rng, 2048)
+                        .expect("rsa key"),
+                );
+                (rsa.clone(), rsa)
+            } else {
+                (
+                    PrivateKey::random(&mut rng, algo.clone()).expect("host key"),
+                    PrivateKey::random(&mut rng, algo).expect("client key"),
+                )
+            };
+            let host_pub = host_key
+                .public_key()
+                .to_openssh()
+                .expect("encode host pubkey");
+            let client_pub = client_key.public_key().clone();
+
+            let temp_dir = tempfile::tempdir().expect("temp dir");
+            let client_key_path = temp_dir.path().join("id_test");
+            let known_hosts_path = temp_dir.path().join("known_hosts");
+            let ssh_config_path = temp_dir.path().join("ssh_config");
+            fs::write(
+                &client_key_path,
+                client_key
+                    .to_openssh(LineEnding::LF)
+                    .expect("encode client key")
+                    .as_bytes(),
+            )
+            .expect("write client key");
+
+            let (port, done_tx, server_thread) =
+                spawn_crypto_loopback_server(host_key, client_pub, cipher_name);
+            fs::write(
+                &known_hosts_path,
+                format!("[127.0.0.1]:{port} {host_pub}\n"),
+            )
+            .expect("write known_hosts");
+            fs::write(
+                &ssh_config_path,
+                format!(
+                    "Host synthetic-crypto\n  HostName 127.0.0.1\n  Port {port}\n  User tester\n  UserKnownHostsFile {}\n",
+                    known_hosts_path.display()
+                ),
+            )
+            .expect("write ssh config");
+
+            let ssh = SshConfig {
+                alias: Some("synthetic-crypto".to_owned()),
+                port,
+                user: Some("tester".to_owned()),
+                identity_file: Some(client_key_path.display().to_string()),
+                config_file: Some(ssh_config_path.display().to_string()),
+                control_master: false,
+                control_persist_secs: 0,
+                ..SshConfig::default()
+            };
+            let make_cmd = |cfg: SshConfig| NativeCommand {
+                ssh: cfg,
+                target: "synthetic-crypto".to_owned(),
+                remote_command: "true".to_owned(),
+                allocate_pty: false,
+                input: None,
+                local_forwards: Vec::new(),
+                clasp: None,
+            };
+
+            let ok_res = make_cmd(ssh.clone()).run_capture();
+
+            let wrong_pub = generate_ephemeral_ed25519()
+                .public_key()
+                .to_openssh()
+                .expect("wrong pubkey");
+            fs::write(
+                &known_hosts_path,
+                format!("[127.0.0.1]:{port} {wrong_pub}\n"),
+            )
+            .expect("write mismatched known_hosts");
+            let bad_res = make_cmd(ssh).run_capture();
+
+            let _ = done_tx.send(());
+            let _ = server_thread.join();
+            (ok_res, bad_res)
+        });
+
+        let output = outcome
+            .0
+            .unwrap_or_else(|err| panic!("{label}: expected SSH success, got: {err}"));
+        assert!(output.status.success(), "{label}: expected exit 0");
+        assert!(
+            outcome.1.is_err(),
+            "{label}: mismatched known_hosts key must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruned_russh_supports_modern_keys_ciphers_and_fail_closed_known_hosts() {
+        use russh::keys::Algorithm;
+        use russh::keys::ssh_key::{EcdsaCurve, HashAlg};
+        use russh::{Preferred, cipher};
+
+        let defaults = Preferred::default();
+        assert!(defaults.key.contains(&Algorithm::Ed25519));
+        assert!(defaults.key.contains(&Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        }));
+        assert!(defaults.key.contains(&Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        }));
+        assert!(defaults.cipher.contains(&cipher::CHACHA20_POLY1305));
+        assert!(defaults.cipher.contains(&cipher::AES_256_GCM));
+        assert!(defaults.cipher.contains(&cipher::AES_256_CTR));
+
+        for (label, algo, cipher_name) in [
+            (
+                "ed25519+chacha20",
+                Algorithm::Ed25519,
+                cipher::CHACHA20_POLY1305,
+            ),
+            (
+                "ecdsa-p256+aes256-gcm",
+                Algorithm::Ecdsa {
+                    curve: EcdsaCurve::NistP256,
+                },
+                cipher::AES_256_GCM,
+            ),
+            (
+                "rsa-sha2+aes256-gcm",
+                Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha256),
+                },
+                cipher::AES_256_GCM,
+            ),
+        ] {
+            assert_loopback_crypto_and_known_hosts(label, algo, cipher_name);
+        }
+    }
 }
