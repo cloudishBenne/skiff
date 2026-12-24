@@ -797,8 +797,8 @@ async fn handle_mux_client(
 mod tests {
     use super::{
         MUX_MAGIC, StreamExecOutcome, TAG_EXEC, TAG_EXIT, TAG_PING, TAG_PONG, TAG_STDERR,
-        TAG_STDOUT, evict_stale_socket, execute_over_stream, read_frame, target_fingerprint,
-        verify_or_create_private_dir, write_frame,
+        TAG_STDOUT, evict_stale_socket, execute_over_stream, is_eligible, read_frame,
+        socket_path_for, target_fingerprint, verify_or_create_private_dir, write_frame,
     };
     use crate::config::SshConfig;
     use crate::ssh::{NativeCommand, ResolvedTarget, RunMode, ShutdownSignal};
@@ -958,5 +958,43 @@ mod tests {
             assert!(output.stderr.len() <= 12);
             assert!(output.combined.len() <= 12);
         });
+    }
+
+    #[test]
+    fn mux_honors_ssh_config_control_master_persist_and_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mux_dir = tmp.path().join("custom-mux");
+        let ssh = SshConfig {
+            control_master: true,
+            control_persist_secs: 120,
+            control_dir: Some(mux_dir.clone()),
+            ..SshConfig::default()
+        };
+        let command = NativeCommand {
+            ssh: ssh.clone(),
+            target: "workstation".to_owned(),
+            remote_command: "true".to_owned(),
+            allocate_pty: false,
+            input: None,
+            local_forwards: Vec::new(),
+            clasp: None,
+            max_capture_bytes: None,
+        };
+        assert!(is_eligible(&command));
+
+        let mut disabled = command.clone();
+        disabled.ssh.control_master = false;
+        assert!(!is_eligible(&disabled));
+
+        let mut zero_persist = command;
+        zero_persist.ssh.control_persist_secs = 0;
+        assert!(!is_eligible(&zero_persist));
+
+        let resolved = sample_target("workstation.example.test");
+        let sock_path = socket_path_for(&ssh, &resolved).expect("socket path");
+        assert_eq!(
+            sock_path,
+            mux_dir.join(format!("m-{}.sock", target_fingerprint(&resolved)))
+        );
     }
 }

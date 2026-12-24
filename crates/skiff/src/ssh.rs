@@ -278,76 +278,6 @@ fn parse_forward_port(raw: &str) -> Result<u16, String> {
     Ok(port)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ForwardAttachment {
-    Direct,
-    ManagedOnLiveMaster,
-}
-
-#[derive(Clone, Debug)]
-pub struct ControlSocketSpec {
-    pub dir: PathBuf,
-    pub path: PathBuf,
-    pub persist_secs: u64,
-}
-
-#[derive(Clone, Debug)]
-pub enum ControlSocketState {
-    Disabled,
-    Fresh(ControlSocketSpec),
-    Live(ControlSocketSpec),
-}
-
-/// Compatibility shim retained for callers migrating from OpenSSH control sockets.
-///
-/// # Errors
-/// This native implementation currently cannot fail.
-pub fn prepare_control_socket(
-    _ssh: &SshConfig,
-    _destination: &str,
-) -> Result<Option<ControlSocketSpec>, String> {
-    Ok(None)
-}
-
-/// Reports that native sessions do not use an external control socket.
-///
-/// # Errors
-/// This native implementation currently cannot fail.
-pub fn prepare_control_socket_state(
-    _ssh: &SshConfig,
-    _destination: &str,
-) -> Result<ControlSocketState, String> {
-    Ok(ControlSocketState::Disabled)
-}
-
-pub struct LocalForwardGuard;
-
-impl LocalForwardGuard {
-    /// Rejects attempts to attach forwarding to a legacy control socket.
-    ///
-    /// # Errors
-    /// Always returns an error because native forwarding belongs to the live russh session.
-    pub fn attach(
-        _control: &ControlSocketSpec,
-        _config_file: Option<&str>,
-        _destination: &str,
-        _forwards: &[LoopbackForward],
-    ) -> Result<Self, String> {
-        Err(
-            "native russh forwarding is attached to the live session, not a control socket"
-                .to_owned(),
-        )
-    }
-
-    /// Closes the compatibility guard.
-    ///
-    /// # Errors
-    /// This no-op compatibility implementation currently cannot fail.
-    pub fn close(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct ClaspSessionOptions {
     pub allow_get: bool,
@@ -404,7 +334,7 @@ impl ClaspSession {
         _destination: &str,
         options: ClaspSessionOptions,
     ) -> Result<Self, String> {
-        validate_clasp_ssh_extra_args(&ssh.extra_args)?;
+        validate_native_extra_args(&ssh.extra_args)?;
         let backend: Arc<dyn ClipboardBackend> = Arc::from(
             detect_backend(BackendKind::Auto)
                 .map_err(|err| format!("cannot start Clasp bridge: {err}"))?,
@@ -457,11 +387,6 @@ impl ClaspSession {
         self.spec.clone()
     }
 
-    #[must_use]
-    pub const fn control_socket(&self) -> Option<&ControlSocketSpec> {
-        None
-    }
-
     /// Stops the local Clasp broker.
     ///
     /// # Errors
@@ -480,23 +405,11 @@ impl Drop for ClaspSession {
     }
 }
 
-/// Validates the legacy SSH option list accepted for a Clasp session.
+/// Validates the legacy SSH option list accepted by the native transport.
 ///
 /// # Errors
 /// Returns an error for options that cannot be represented safely by the native transport.
-pub fn validate_clasp_ssh_extra_args(extra_args: &[String]) -> Result<(), String> {
-    validate_native_extra_args(extra_args)
-}
-
-/// Validates the legacy SSH option list accepted for local forwarding.
-///
-/// # Errors
-/// Returns an error for options that cannot be represented safely by the native transport.
-pub fn validate_local_forward_ssh_extra_args(extra_args: &[String]) -> Result<(), String> {
-    validate_native_extra_args(extra_args)
-}
-
-fn validate_native_extra_args(extra_args: &[String]) -> Result<(), String> {
+pub fn validate_native_extra_args(extra_args: &[String]) -> Result<(), String> {
     let mut index = 0;
     while index < extra_args.len() {
         let arg = &extra_args[index];
@@ -696,7 +609,6 @@ pub fn build_interactive_ssh_command_with_options(
     session_override: Option<&str>,
     clasp: Option<&ClaspCommandSpec>,
     local_forwards: &[LoopbackForward],
-    _attachment: ForwardAttachment,
 ) -> Result<(NativeCommand, String), String> {
     validate_native_extra_args(&profile.ssh.extra_args)?;
     let destination = profile
@@ -729,14 +641,7 @@ pub fn build_interactive_ssh_command(
     session_override: Option<&str>,
     clasp: Option<&ClaspCommandSpec>,
 ) -> Result<(NativeCommand, String), String> {
-    build_interactive_ssh_command_with_options(
-        profile,
-        resolved_host,
-        session_override,
-        clasp,
-        &[],
-        ForwardAttachment::Direct,
-    )
+    build_interactive_ssh_command_with_options(profile, resolved_host, session_override, clasp, &[])
 }
 
 /// Builds a native remote-exec command with forwarding options.
@@ -750,7 +655,6 @@ pub fn build_exec_ssh_command_with_options(
     argv: &[String],
     clasp: Option<&ClaspCommandSpec>,
     local_forwards: &[LoopbackForward],
-    _attachment: ForwardAttachment,
 ) -> Result<(NativeCommand, String, String), String> {
     validate_native_extra_args(&profile.ssh.extra_args)?;
     let destination = profile
@@ -788,15 +692,8 @@ pub fn build_exec_ssh_command(
     allocate_pty: bool,
     argv: &[String],
 ) -> Result<(NativeCommand, String), String> {
-    let (command, destination, _) = build_exec_ssh_command_with_options(
-        profile,
-        resolved_host,
-        allocate_pty,
-        argv,
-        None,
-        &[],
-        ForwardAttachment::Direct,
-    )?;
+    let (command, destination, _) =
+        build_exec_ssh_command_with_options(profile, resolved_host, allocate_pty, argv, None, &[])?;
     Ok((command, destination))
 }
 
@@ -1900,7 +1797,7 @@ mod tests {
     use super::{
         CaptureBuffers, CaptureStream, InteractiveInput, LiveSinks, LoopbackForward, NativeCommand,
         NativeSession, RunMode, ShutdownSignal, WaitOutcome, configure_pty, pump_session_channel,
-        quote_remote_argv, shell_single_quote, write_live_or_capture,
+        quote_remote_argv, shell_single_quote, validate_native_extra_args, write_live_or_capture,
     };
     use crate::clip::build_clip_tty_remote_wrapper;
     use crate::config::SshConfig;
@@ -1953,6 +1850,21 @@ mod tests {
         let term = ShutdownSignal::new();
         term.trigger_sigterm();
         assert_eq!(term.exit_code(), Some(143));
+    }
+
+    #[test]
+    fn validate_native_extra_args_accepts_proxy_jump_and_rejects_invalid_args() {
+        assert!(validate_native_extra_args(&[]).is_ok());
+        assert!(validate_native_extra_args(&["-J".to_owned(), "bastion".to_owned()]).is_ok());
+        assert!(validate_native_extra_args(&["-Jbastion".to_owned()]).is_ok());
+        assert!(validate_native_extra_args(&["-oProxyJump=bastion".to_owned()]).is_ok());
+
+        let missing_jump = validate_native_extra_args(&["-J".to_owned()]).unwrap_err();
+        assert!(missing_jump.contains("-J requires a value"));
+
+        let unsupported =
+            validate_native_extra_args(&["-oControlMaster=auto".to_owned()]).unwrap_err();
+        assert!(unsupported.contains("unsupported by the native transport"));
     }
 
     #[cfg(unix)]
