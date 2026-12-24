@@ -1,8 +1,8 @@
 use crate::config::{HomeActivatorKind, HomeProbeKind, ProfileConfig};
 use crate::probe::NetworkProber;
+use crate::ssh::shared_runtime;
 use crate::wol::WolSender;
 use serde::Serialize;
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,32 +86,36 @@ where
                 && let Some((program, args)) = cmd.split_first()
             {
                 on_event("home path offline; running configured activator");
-                let mut child = Command::new(program)
-                    .args(args)
-                    .spawn()
-                    .map_err(|err| format!("home activator {program:?} failed to start: {err}"))?;
-                loop {
-                    if let Some(status) = child
-                        .try_wait()
-                        .map_err(|err| format!("home activator wait failed: {err}"))?
-                    {
-                        if !status.success() {
-                            return Err(format!("home activator {program:?} exited with {status}"));
+                let runtime = shared_runtime()?;
+                runtime.block_on(async {
+                    let mut child = tokio::process::Command::new(program)
+                        .args(args)
+                        .spawn()
+                        .map_err(|err| {
+                            format!("home activator {program:?} failed to start: {err}")
+                        })?;
+                    let deadline = tokio::time::Instant::from_std(home_deadline);
+                    match tokio::time::timeout_at(deadline, child.wait()).await {
+                        Ok(Ok(status)) => {
+                            if !status.success() {
+                                return Err(format!(
+                                    "home activator {program:?} exited with {status}"
+                                ));
+                            }
+                            Ok(())
                         }
-                        home_activated_by_skiff = true;
-                        break;
+                        Ok(Err(err)) => Err(format!("home activator wait failed: {err}")),
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            Err(format!(
+                                "home activator {program:?} exceeded home_seconds ({}s)",
+                                profile.timeouts.home_seconds
+                            ))
+                        }
                     }
-                    let rem = home_deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!(
-                            "home activator {program:?} exceeded home_seconds ({}s)",
-                            profile.timeouts.home_seconds
-                        ));
-                    }
-                    thread::sleep(rem.min(Duration::from_millis(50)));
-                }
+                })?;
+                home_activated_by_skiff = true;
             }
             while Instant::now() < home_deadline {
                 let rem = home_deadline.saturating_duration_since(Instant::now());
@@ -522,5 +526,101 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("home path probe failed"));
         assert_eq!(wol.0.load(Ordering::SeqCst), 0);
+    }
+
+    struct FlippingHomeProber {
+        home_calls: AtomicUsize,
+    }
+
+    impl NetworkProber for FlippingHomeProber {
+        fn probe_home(&self, _home: &HomeConfig, _timeout: Duration) -> bool {
+            self.home_calls.fetch_add(1, Ordering::SeqCst) >= 1
+        }
+
+        fn probe_hosts(
+            &self,
+            _hosts: &[String],
+            _probe_port: u16,
+            _ssh_port: u16,
+            _timeout: Duration,
+        ) -> Option<HostProbeResult> {
+            Some(HostProbeResult {
+                host: "workstation.home.arpa".to_owned(),
+                host_reachable: true,
+                ssh_ready: true,
+            })
+        }
+    }
+
+    #[test]
+    fn fast_home_activator_completes_without_polling_penalty() {
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, mut profile) = cfg.resolve_profile(None).unwrap();
+        profile.home.probe_kind = HomeProbeKind::Tcp;
+        profile.home.activator = crate::config::HomeActivatorKind::Command;
+        profile.home.activator_command = Some(vec!["true".to_owned()]);
+        profile.timeouts.home_seconds = 5;
+
+        let prober = FlippingHomeProber {
+            home_calls: AtomicUsize::new(0),
+        };
+        let wol = CountingWol(AtomicUsize::new(0));
+        let outcome = converge(
+            "workstation",
+            &profile,
+            &prober,
+            &wol,
+            ConvergeOptions {
+                poll_interval: Duration::from_millis(1),
+                ..ConvergeOptions::default()
+            },
+            |_| {},
+        )
+        .expect("fast activator should succeed");
+        assert!(outcome.home_activated_by_skiff);
+        assert!(
+            outcome.elapsed_ms < 250,
+            "fast activator should not incur polling sleep penalty, took {}ms",
+            outcome.elapsed_ms
+        );
+    }
+
+    #[test]
+    fn hanging_home_activator_is_killed_and_reaped_on_home_seconds_timeout() {
+        let cfg = SkiffConfig::parse_str(synthetic_config_template()).unwrap();
+        let (_, mut profile) = cfg.resolve_profile(None).unwrap();
+        profile.home.probe_kind = HomeProbeKind::Tcp;
+        profile.home.activator = crate::config::HomeActivatorKind::Command;
+        profile.home.activator_command = Some(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 30".to_owned(),
+        ]);
+        profile.timeouts.home_seconds = 1;
+        profile.timeouts.probe_ms = 50;
+
+        let prober = ScriptedProber {
+            home_ok: false,
+            responses: Mutex::new(VecDeque::new()),
+        };
+        let wol = CountingWol(AtomicUsize::new(0));
+        let started = std::time::Instant::now();
+        let err = converge(
+            "workstation",
+            &profile,
+            &prober,
+            &wol,
+            ConvergeOptions::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeded home_seconds (1s)"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hanging activator should be killed and reaped promptly at home_seconds"
+        );
     }
 }

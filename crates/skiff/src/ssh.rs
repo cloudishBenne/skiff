@@ -18,13 +18,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 
 const TRANSPORT_EXIT_CODE: i32 = 255;
@@ -37,13 +37,35 @@ const TCP_USER_TIMEOUT_SECS: u64 = 4;
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Upper bound for individual channel EOF/signal/close packets during teardown.
 const CHANNEL_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
-/// Upper bound when dropping the per-command Tokio runtime after session teardown finishes.
-const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+
+static SHARED_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+
+pub(crate) fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    SHARED_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| format!("failed to create async runtime: {err}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[cfg(unix)]
+async fn recv_unix_signal(stream: &mut Option<tokio::signal::unix::Signal>) -> Option<()> {
+    match stream.as_mut() {
+        Some(sig) => sig.recv().await,
+        None => std::future::pending().await,
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownSignal {
     sigint: Arc<AtomicBool>,
     sigterm: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    armed: bool,
 }
 
 impl ShutdownSignal {
@@ -57,7 +79,8 @@ impl ShutdownSignal {
     /// # Errors
     /// Returns an error when either signal handler cannot be registered.
     pub fn install() -> Result<Self, String> {
-        let signal = Self::new();
+        let mut signal = Self::new();
+        signal.armed = true;
         signal_hook::flag::register(SIGINT, Arc::clone(&signal.sigint))
             .map_err(|err| format!("failed to install SIGINT handler: {err}"))?;
         signal_hook::flag::register(SIGTERM, Arc::clone(&signal.sigterm))
@@ -67,10 +90,12 @@ impl ShutdownSignal {
 
     pub fn trigger_sigint(&self) {
         self.sigint.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     pub fn trigger_sigterm(&self) {
         self.sigterm.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     #[must_use]
@@ -81,6 +106,59 @@ impl ShutdownSignal {
             Some(130)
         } else {
             None
+        }
+    }
+
+    /// Awaits a shutdown signal (`SIGINT` or `SIGTERM`) without polling timers.
+    pub async fn notified(&self) -> i32 {
+        if let Some(code) = self.exit_code() {
+            return code;
+        }
+        #[cfg(unix)]
+        let (mut sigint_stream, mut sigterm_stream) = if self.armed {
+            (
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+            )
+        } else {
+            (None, None)
+        };
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(code) = self.exit_code() {
+                return code;
+            }
+            if !self.armed {
+                notified.await;
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    () = notified => {}
+                    ev = recv_unix_signal(&mut sigint_stream), if sigint_stream.is_some() => {
+                        if ev.is_some() {
+                            self.trigger_sigint();
+                            return self.exit_code().unwrap_or(130);
+                        }
+                        sigint_stream = None;
+                    }
+                    ev = recv_unix_signal(&mut sigterm_stream), if sigterm_stream.is_some() => {
+                        if ev.is_some() {
+                            self.trigger_sigterm();
+                            return 143;
+                        }
+                        sigterm_stream = None;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                notified.await;
+            }
         }
     }
 }
@@ -129,17 +207,22 @@ pub struct NativeOutput {
 
 #[must_use]
 pub fn sleep_interruptible(duration: Duration, signal: &ShutdownSignal) -> Option<i32> {
-    let deadline = Instant::now() + duration;
-    loop {
-        if let Some(code) = signal.exit_code() {
-            return Some(code);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        thread::sleep(remaining.min(Duration::from_millis(50)));
+    if let Some(code) = signal.exit_code() {
+        return Some(code);
     }
+    if duration.is_zero() {
+        return None;
+    }
+    let Ok(runtime) = shared_runtime() else {
+        thread::sleep(duration);
+        return signal.exit_code();
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            () = tokio::time::sleep(duration) => None,
+            code = signal.notified() => Some(code),
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -534,17 +617,8 @@ impl NativeCommand {
     /// # Errors
     /// Returns an error for runtime, connection, authentication, or channel failures.
     pub fn run_capture(&mut self) -> Result<NativeOutput, String> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("failed to create async runtime: {err}"))?;
-        let result = runtime.block_on(run_native(
-            self.clone(),
-            RunMode::Capture,
-            &ShutdownSignal::new(),
-        ));
-        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-        result
+        let runtime = shared_runtime()?;
+        runtime.block_on(run_native(self, RunMode::Capture, &ShutdownSignal::new()))
     }
     /// Executes the command with live terminal I/O and signal forwarding.
     ///
@@ -554,11 +628,8 @@ impl NativeCommand {
         if let Some(code) = signal.exit_code() {
             return Ok(WaitOutcome::Interrupted(code));
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|err| format!("failed to create async runtime: {err}"))?;
-        let outcome = match runtime.block_on(run_native(self.clone(), RunMode::Live, signal)) {
+        let runtime = shared_runtime()?;
+        match runtime.block_on(run_native(self, RunMode::Live, signal)) {
             Ok(output) => signal.exit_code().map_or_else(
                 || Ok(WaitOutcome::Exited(output.status)),
                 |code| Ok(WaitOutcome::Interrupted(code)),
@@ -567,11 +638,7 @@ impl NativeCommand {
                 code: TRANSPORT_EXIT_CODE,
             })),
             Err(err) => Err(err),
-        };
-        // Bound runtime teardown so any fallback blocking stdin read or stalled transport task
-        // cannot hang process exit once the SSH channel has closed and raw mode is restored.
-        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-        outcome
+        }
     }
 }
 
@@ -1203,11 +1270,11 @@ async fn authenticate(
 }
 
 async fn run_native(
-    command: NativeCommand,
+    command: &NativeCommand,
     mode: RunMode,
     signal: &ShutdownSignal,
 ) -> Result<NativeOutput, String> {
-    match crate::mux::try_run_via_mux(&command, mode, signal).await {
+    match crate::mux::try_run_via_mux(command, mode, signal).await {
         crate::mux::MuxAttempt::Completed(output) => return Ok(output),
         crate::mux::MuxAttempt::Fatal(err) => return Err(err),
         crate::mux::MuxAttempt::Skip | crate::mux::MuxAttempt::Fallback => {}
@@ -1219,7 +1286,7 @@ async fn run_native(
     }
     let forward_tasks =
         start_local_forwards(Arc::clone(&session.handle), &command.local_forwards).await?;
-    let result = run_channel(Arc::clone(&session.handle), &command, mode, signal).await;
+    let result = run_channel(Arc::clone(&session.handle), command, mode, signal).await;
     for task in forward_tasks {
         task.abort();
     }
@@ -1642,7 +1709,8 @@ where
         local_eof_sent: initial_input.is_some(),
     };
     let mut input_buf = [0_u8; 8192];
-    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    let shutdown = signal.notified();
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
             read = read_interactive_input(&mut interactive_input, &mut input_buf), if interactive_input.is_some() => {
@@ -1680,19 +1748,17 @@ where
                     break;
                 }
             }
-            _ = tick.tick() => {
-                if let Some(code) = signal.exit_code() {
-                    drop(interactive_input);
-                    let sig = if code == 130 { russh::Sig::INT } else { russh::Sig::TERM };
-                    let _ = tokio::time::timeout(CHANNEL_TEARDOWN_TIMEOUT, channel.signal(sig)).await;
-                    send_channel_close_bounded(&channel).await;
-                    return Ok(NativeOutput {
-                        status: NativeStatus { code },
-                        stdout: buffers.stdout,
-                        stderr: buffers.stderr,
-                        combined: buffers.combined,
-                    });
-                }
+            code = &mut shutdown => {
+                drop(interactive_input);
+                let sig = if code == 130 { russh::Sig::INT } else { russh::Sig::TERM };
+                let _ = tokio::time::timeout(CHANNEL_TEARDOWN_TIMEOUT, channel.signal(sig)).await;
+                send_channel_close_bounded(&channel).await;
+                return Ok(NativeOutput {
+                    status: NativeStatus { code },
+                    stdout: buffers.stdout,
+                    stderr: buffers.stderr,
+                    combined: buffers.combined,
+                });
             }
         }
     }
@@ -2463,5 +2529,69 @@ mod tests {
             WaitOutcome::Exited(status) => assert_eq!(status.code(), Some(9)),
             WaitOutcome::Interrupted(code) => panic!("unexpected interrupt {code}"),
         }
+    }
+
+    #[test]
+    fn shutdown_signal_notified_wakes_immediately_on_sigint_sigterm_and_preset_flags() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let preset_int = ShutdownSignal::new();
+            preset_int.trigger_sigint();
+            assert_eq!(preset_int.notified().await, 130);
+
+            let preset_term = ShutdownSignal::new();
+            preset_term.trigger_sigterm();
+            assert_eq!(preset_term.notified().await, 143);
+
+            let async_int = ShutdownSignal::new();
+            let trigger_int = async_int.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                trigger_int.trigger_sigint();
+            });
+            let code_int = tokio::time::timeout(Duration::from_secs(1), async_int.notified())
+                .await
+                .expect("sigint notified should not time out");
+            assert_eq!(code_int, 130);
+
+            let async_term = ShutdownSignal::new();
+            let trigger_term = async_term.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                trigger_term.trigger_sigterm();
+            });
+            let code_term = tokio::time::timeout(Duration::from_secs(1), async_term.notified())
+                .await
+                .expect("sigterm notified should not time out");
+            assert_eq!(code_term, 143);
+        });
+    }
+
+    #[test]
+    fn sleep_interruptible_wakes_immediately_on_signal() {
+        let signal = ShutdownSignal::new();
+        let trigger = signal.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            trigger.trigger_sigint();
+        });
+        let started = std::time::Instant::now();
+        let code = super::sleep_interruptible(Duration::from_secs(10), &signal);
+        handle.join().expect("trigger thread");
+        assert_eq!(code, Some(130));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "sleep_interruptible should wake promptly on signal"
+        );
+    }
+
+    #[test]
+    fn shared_runtime_reuses_same_instance() {
+        let first = super::shared_runtime().expect("first shared runtime");
+        let second = super::shared_runtime().expect("second shared runtime");
+        assert!(std::ptr::eq(first, second));
     }
 }
